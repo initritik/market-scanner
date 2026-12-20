@@ -168,6 +168,7 @@ class Instrument:
     sector: str | None = None
     sector_index_key: str | None = None
     active: bool = True
+    freeze_quantity: int | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str("instrument_key", self.instrument_key)
@@ -182,6 +183,7 @@ class Instrument:
         object.__setattr__(self, "tick_size", tick_size)
         if not isinstance(self.active, bool):
             raise DataValidationError("active must be a boolean.")
+        _validate_int("freeze_quantity", self.freeze_quantity, minimum=0, allow_none=True)
 
 
 @dataclass(frozen=True, slots=True)

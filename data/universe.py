@@ -1,0 +1,397 @@
+"""Dynamic Nifty 50 constituent refresh and target universe construction."""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import io
+import json
+import logging
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from common.clock import current_trading_date
+from common.errors import DataValidationError, UpstoxAPIError
+from common.models import Instrument
+from storage.repositories import ScannerRepository
+from upstox.instruments import select_nearest_futures
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_BENCHMARK = "Nifty 50"
+_DEFAULT_CORE_SECTOR_INDICES: tuple[str, ...] = ("Nifty Bank", "Nifty IT", "Nifty Auto")
+_DEFAULT_MAX_SUBSCRIPTIONS = 2000
+_REQUIRED_CSV_COLUMNS: tuple[str, ...] = ("Symbol", "Industry", "ISIN Code")
+
+
+def _looks_like_html(text: str, content_type: str = "") -> bool:
+    if "text/html" in content_type.lower():
+        return True
+    prefix = text.lstrip()[:64].lower()
+    return prefix.startswith(("<html", "<!doctype html", "<!doctype", "<head", "<body"))
+
+
+def _parse_constituents_csv(csv_text: str, source_label: str) -> list[dict[str, str]]:
+    if _looks_like_html(csv_text):
+        raise DataValidationError(f"{source_label} returned HTML instead of CSV.")
+
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    if not reader.fieldnames:
+        raise DataValidationError(f"{source_label} is missing CSV header row.")
+
+    normalized_headers = {name.strip() for name in reader.fieldnames if name}
+    missing = [col for col in _REQUIRED_CSV_COLUMNS if col not in normalized_headers]
+    if missing:
+        raise DataValidationError(
+            f"{source_label} is missing required CSV columns: {', '.join(missing)}."
+        )
+
+    constituents: list[dict[str, str]] = []
+    seen_isins: set[str] = set()
+    for row in reader:
+        cleaned = {k.strip(): (v.strip() if isinstance(v, str) else "") for k, v in row.items() if k}
+        symbol = cleaned.get("Symbol", "").upper()
+        industry = cleaned.get("Industry", "")
+        isin = cleaned.get("ISIN Code", "").upper()
+
+        if not symbol or not isin:
+            raise DataValidationError(f"Malformed constituent row in {source_label}: missing Symbol or ISIN Code.")
+        if isin in seen_isins:
+            continue
+        seen_isins.add(isin)
+        constituents.append({"symbol": symbol, "industry": industry, "isin": isin})
+
+    if not constituents:
+        raise DataValidationError(f"{source_label} contained no constituent rows.")
+    return constituents
+
+
+def _load_recent_cache(
+    cache_path: Path,
+    max_cache_age_hours: float,
+    now_utc: datetime,
+) -> list[dict[str, str]]:
+    if not cache_path.is_file():
+        raise DataValidationError("Failed to fetch Nifty 50 CSV and no cached copy exists.")
+
+    modified_at = datetime.fromtimestamp(cache_path.stat().st_mtime, tz=timezone.utc)
+    age_hours = (now_utc - modified_at).total_seconds() / 3600.0
+    if age_hours > max_cache_age_hours:
+        raise DataValidationError(
+            f"Cached Nifty 50 CSV is stale ({age_hours:.1f}h old; max allowed {max_cache_age_hours:.1f}h)."
+        )
+
+    cached_text = cache_path.read_text(encoding="utf-8")
+    constituents = _parse_constituents_csv(cached_text, str(cache_path))
+    logger.warning(
+        "Using recent cached Nifty 50 CSV (%s, age %.1fh) after remote fetch failure.",
+        cache_path.name,
+        age_hours,
+    )
+    return constituents
+
+
+async def refresh_nifty50_constituents(
+    url: str,
+    *,
+    cache_path: Path | None = None,
+    max_cache_age_hours: float = 24.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_seconds: float = 20.0,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Fetch Nifty 50 constituents CSV with bounded-age verified cache fallback."""
+    if not isinstance(url, str) or not url.strip():
+        raise DataValidationError("Nifty 50 CSV URL must be a non-empty string.")
+    if max_cache_age_hours < 0:
+        raise DataValidationError("max_cache_age_hours cannot be negative.")
+
+    now_utc = now.astimezone(timezone.utc) if now and now.tzinfo else datetime.now(tz=timezone.utc)
+    headers = {
+        "Accept": "text/csv,text/plain;q=0.9,*/*;q=0.8",
+        "User-Agent": "market-scanner/1.0",
+    }
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds),
+            follow_redirects=True,
+            headers=headers,
+            transport=transport,
+        ) as client:
+            response = await client.get(url.strip())
+        if not (200 <= response.status_code < 300):
+            raise UpstoxAPIError(f"Nifty 50 CSV download failed with HTTP {response.status_code}.")
+        if _looks_like_html(response.text, response.headers.get("Content-Type", "")):
+            raise DataValidationError("Nifty 50 CSV endpoint returned HTML instead of CSV.")
+        constituents = _parse_constituents_csv(response.text, url)
+    except (httpx.TimeoutException, httpx.TransportError, UpstoxAPIError, DataValidationError) as exc:
+        if cache_path is None:
+            raise
+        logger.warning("Nifty 50 CSV refresh failed (%s); attempting recent verified cache.", exc)
+        return _load_recent_cache(Path(cache_path), max_cache_age_hours, now_utc)
+
+    if cache_path is not None:
+        dest = Path(cache_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(f"{dest.suffix}.tmp")
+        tmp.write_text(response.text, encoding="utf-8")
+        tmp.replace(dest)
+
+    return constituents
+
+
+def load_json_settings(path: Path) -> dict[str, Any]:
+    """Load a JSON settings file and validate top-level object structure."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise DataValidationError(f"Expected JSON object in {path}.")
+    return data
+
+
+def _resolve_sector(
+    symbol: str,
+    industry: str | None,
+    industry_map: dict[str, str],
+    symbol_overrides: dict[str, str],
+    index_by_name: dict[str, Instrument],
+) -> tuple[str, str | None, str | None]:
+    """Return ``(sector_label, sector_index_name, sector_index_key)``."""
+    upper_symbol = symbol.strip().upper()
+    target_index_name = symbol_overrides.get(upper_symbol)
+    if target_index_name is None and industry:
+        target_index_name = industry_map.get(industry.strip())
+
+    if not target_index_name:
+        return "UNKNOWN", None, None
+
+    matched_index = index_by_name.get(target_index_name.strip().casefold())
+    sector_index_key = matched_index.instrument_key if matched_index is not None else None
+    return target_index_name, target_index_name, sector_index_key
+
+
+def build_target_universe(
+    instruments: list[Instrument],
+    nifty50_constituents: list[dict[str, str]],
+    sector_map: dict[str, Any],
+    *,
+    universe_config: dict[str, Any] | None = None,
+    max_subscriptions: int | None = None,
+    as_of: date | None = None,
+) -> dict[str, Any]:
+    """Build the deduplicated target universe bounded by max_subscriptions."""
+    effective_date = as_of or current_trading_date()
+
+    # Deduplicate and exclude inactive/suspended instruments.
+    active_by_key: dict[str, Instrument] = {}
+    for inst in instruments:
+        if not inst.active:
+            continue
+        if inst.instrument_key not in active_by_key:
+            active_by_key[inst.instrument_key] = inst
+    active_instruments = list(active_by_key.values())
+
+    # Resolve configured subscription cap.
+    configured_max = max_subscriptions
+    if configured_max is None and universe_config is not None:
+        streaming_cfg = universe_config.get("streaming")
+        if isinstance(streaming_cfg, dict) and streaming_cfg.get("max_stream_subscriptions") is not None:
+            configured_max = int(streaming_cfg["max_stream_subscriptions"])
+    if configured_max is None:
+        configured_max = _DEFAULT_MAX_SUBSCRIPTIONS
+    if configured_max <= 0:
+        raise DataValidationError("max_subscriptions must be greater than zero.")
+
+    # Index lookup maps (active NSE_INDEX instruments from BOD file).
+    index_by_name: dict[str, Instrument] = {}
+    eq_by_isin: dict[str, Instrument] = {}
+    eq_by_key: dict[str, Instrument] = {}
+    eq_by_symbol: dict[str, Instrument] = {}
+    option_underlyings: set[str] = set()
+
+    for inst in active_instruments:
+        if inst.segment == "NSE_INDEX" and inst.instrument_type == "INDEX":
+            index_by_name.setdefault(inst.name.strip().casefold(), inst)
+            index_by_name.setdefault(inst.trading_symbol.strip().casefold(), inst)
+        elif inst.segment == "NSE_EQ" and inst.instrument_type == "EQ":
+            eq_by_key[inst.instrument_key] = inst
+            eq_by_symbol.setdefault(inst.trading_symbol.strip().upper(), inst)
+            if inst.isin:
+                eq_by_isin.setdefault(inst.isin.strip().upper(), inst)
+        elif inst.segment == "NSE_FO" and inst.instrument_type in ("CE", "PE"):
+            if inst.underlying_key:
+                option_underlyings.add(inst.underlying_key)
+
+    # Sector mapping configuration (case-normalized symbol overrides).
+    raw_industry_map = sector_map.get("industry_to_sector_index", {})
+    industry_map: dict[str, str] = {
+        str(k).strip(): str(v).strip()
+        for k, v in raw_industry_map.items()
+        if isinstance(v, str) and v.strip()
+    }
+    raw_overrides = sector_map.get("fno_symbol_overrides", {})
+    symbol_overrides: dict[str, str] = {
+        str(k).strip().upper(): str(v).strip()
+        for k, v in raw_overrides.items()
+        if isinstance(v, str) and v.strip()
+    }
+
+    # Resolve Nifty 50 and sector index instruments from actual BOD records.
+    indices_cfg = (universe_config or {}).get("indices", {}) if isinstance(universe_config, dict) else {}
+    benchmark_name = indices_cfg.get("benchmark", _DEFAULT_BENCHMARK)
+    core_sectors = list(indices_cfg.get("core_sector_indices", _DEFAULT_CORE_SECTOR_INDICES))
+    additional_sectors = list(indices_cfg.get("additional_sector_indices", []))
+
+    desired_index_names = [benchmark_name, *core_sectors, *additional_sectors]
+    index_instruments_by_key: dict[str, Instrument] = {}
+    for name in desired_index_names:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        matched = index_by_name.get(name.strip().casefold())
+        if matched is not None:
+            index_instruments_by_key.setdefault(matched.instrument_key, matched)
+
+    # Select nearest valid futures and filter eligible stock-F&O underlyings.
+    all_nearest_futures = select_nearest_futures(active_instruments, effective_date)
+    stock_futures_raw: list[Instrument] = []
+    fno_underlyings_by_key: dict[str, Instrument] = {}
+
+    for fut in all_nearest_futures:
+        underlying_eq: Instrument | None = None
+        if fut.underlying_key and fut.underlying_key in eq_by_key:
+            underlying_eq = eq_by_key[fut.underlying_key]
+        elif fut.underlying_symbol and fut.underlying_symbol.upper() in eq_by_symbol:
+            underlying_eq = eq_by_symbol[fut.underlying_symbol.upper()]
+
+        if underlying_eq is None:
+            continue
+        stock_futures_raw.append(fut)
+        fno_underlyings_by_key.setdefault(underlying_eq.instrument_key, underlying_eq)
+
+    # Match Nifty 50 constituents strictly via ISIN.
+    nifty_industry_by_isin: dict[str, str] = {}
+    nifty_equities_by_key: dict[str, Instrument] = {}
+    for item in nifty50_constituents:
+        isin = str(item.get("isin", "")).strip().upper()
+        industry = str(item.get("industry", "")).strip()
+        if isin:
+            nifty_industry_by_isin[isin] = industry
+        matched_eq = eq_by_isin.get(isin)
+        if matched_eq is not None:
+            nifty_equities_by_key.setdefault(matched_eq.instrument_key, matched_eq)
+
+    # Union Nifty 50 equities with all eligible NSE stock-F&O underlyings.
+    equity_union_by_key: dict[str, Instrument] = {}
+    for key, inst in nifty_equities_by_key.items():
+        equity_union_by_key[key] = inst
+    for key, inst in fno_underlyings_by_key.items():
+        equity_union_by_key.setdefault(key, inst)
+
+    # Apply sector mapping and enrich Instrument records.
+    sector_mapping: dict[str, dict[str, str | None]] = {}
+    enriched_equities_by_key: dict[str, Instrument] = {}
+    for key, eq in equity_union_by_key.items():
+        industry = nifty_industry_by_isin.get(eq.isin.upper()) if eq.isin else None
+        sector_label, sector_index_name, sector_index_key = _resolve_sector(
+            eq.trading_symbol,
+            industry,
+            industry_map,
+            symbol_overrides,
+            index_by_name,
+        )
+        sector_mapping[eq.trading_symbol.upper()] = {
+            "sector": sector_label,
+            "sector_index_name": sector_index_name,
+            "sector_index_key": sector_index_key,
+        }
+        enriched_equities_by_key[key] = dataclasses.replace(
+            eq,
+            sector=sector_label,
+            sector_index_key=sector_index_key,
+        )
+
+    enriched_fno_underlyings = [
+        enriched_equities_by_key[key]
+        for key in sorted(fno_underlyings_by_key, key=lambda k: enriched_equities_by_key[k].trading_symbol)
+    ]
+
+    enriched_futures: list[Instrument] = []
+    for fut in stock_futures_raw:
+        underlying_key = fut.underlying_key
+        if underlying_key not in enriched_equities_by_key and fut.underlying_symbol:
+            eq_match = eq_by_symbol.get(fut.underlying_symbol.upper())
+            underlying_key = eq_match.instrument_key if eq_match else None
+        eq_info = enriched_equities_by_key.get(underlying_key) if underlying_key else None
+        enriched_futures.append(
+            dataclasses.replace(
+                fut,
+                sector=eq_info.sector if eq_info else "UNKNOWN",
+                sector_index_key=eq_info.sector_index_key if eq_info else None,
+            )
+        )
+
+    # Option-chain underlying keys: active stock-F&O underlyings + matched indices that have options.
+    option_chain_keys_set: set[str] = {eq.instrument_key for eq in enriched_fno_underlyings}
+    for idx_key in index_instruments_by_key:
+        if idx_key in option_underlyings:
+            option_chain_keys_set.add(idx_key)
+    option_chain_underlying_keys = sorted(option_chain_keys_set)
+
+    # Enforce maximum stream subscription count deterministically:
+    # priority = indices -> Nifty 50 equities -> remaining F&O equities -> nearest futures.
+    index_instruments = list(index_instruments_by_key.values())
+    nifty_priority = [enriched_equities_by_key[k] for k in sorted(nifty_equities_by_key)]
+    other_equities = [
+        inst
+        for key, inst in sorted(enriched_equities_by_key.items(), key=lambda pair: pair[1].trading_symbol)
+        if key not in nifty_equities_by_key
+    ]
+    prioritized_equities = [*nifty_priority, *other_equities]
+
+    remaining = configured_max
+    bounded_indices = index_instruments[:remaining]
+    remaining -= len(bounded_indices)
+
+    bounded_equities = prioritized_equities[:remaining]
+    remaining -= len(bounded_equities)
+
+    bounded_futures = enriched_futures[:remaining]
+    remaining -= len(bounded_futures)
+
+    subscription_keys = [
+        *[inst.instrument_key for inst in bounded_indices],
+        *[inst.instrument_key for inst in bounded_equities],
+        *[inst.instrument_key for inst in bounded_futures],
+    ]
+
+    truncated = (
+        len(bounded_indices) < len(index_instruments)
+        or len(bounded_equities) < len(prioritized_equities)
+        or len(bounded_futures) < len(enriched_futures)
+    )
+
+    return {
+        "equity_instruments": bounded_equities,
+        "index_instruments": bounded_indices,
+        "nearest_futures": bounded_futures,
+        "sector_mapping": sector_mapping,
+        "fno_underlyings": enriched_fno_underlyings,
+        "option_chain_underlying_keys": option_chain_underlying_keys,
+        "subscription_keys": subscription_keys,
+        "truncated": truncated,
+    }
+
+
+async def persist_universe_instruments(
+    repository: ScannerRepository,
+    universe: dict[str, Any],
+) -> int:
+    """Persist deduplicated universe instruments through ScannerRepository."""
+    deduped: dict[str, Instrument] = {}
+    for group_key in ("index_instruments", "equity_instruments", "nearest_futures"):
+        for inst in universe.get(group_key, ()):
+            deduped.setdefault(inst.instrument_key, inst)
+    return await repository.upsert_instruments(list(deduped.values()))
