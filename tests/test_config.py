@@ -1,0 +1,256 @@
+"""Tests for centralized configuration, clock, errors, and logging."""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+from datetime import date, datetime, time, timezone
+from logging.handlers import WatchedFileHandler
+from pathlib import Path
+
+import pytest
+
+from common.clock import (
+    IST,
+    current_trading_date,
+    is_weekday,
+    now_ist,
+    parse_exchange_timestamp,
+    to_ist,
+)
+from common.errors import (
+    ConfigurationError,
+    DataValidationError,
+    InsufficientMarketDataError,
+    UpstoxAPIError,
+    UpstoxAuthenticationError,
+    UpstoxRateLimitError,
+)
+from common.logging_config import configure_logging
+from config import PROJECT_ROOT, Settings, load_settings
+
+
+def _valid_env(**overrides: str) -> dict[str, str]:
+    env = {
+        "UPSTOX_ACCESS_TOKEN": "super-secret-upstox-token",
+        "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+        "TELEGRAM_BOT_TOKEN": "123456789:ABCDEFGHijklmnopqrstuvwxyz12345",
+        "TELEGRAM_CHAT_ID": "987654321",
+        "DATABASE_PATH": "storage/scanner.db",
+        "INTRADAY_RISK_INR": "1000",
+        "SWING_RISK_INR": "2500",
+        "FNO_MAX_LOT_RISK_INR": "2000",
+        "DAILY_MAX_LOSS_INR": "3000",
+        "FNO_POLL_INTERVAL_SECONDS": "300",
+        "UPSTOX_MIN_REQUEST_INTERVAL_SECONDS": "1.1",
+        "LOG_LEVEL": "INFO",
+    }
+    env.update(overrides)
+    return env
+
+
+def test_valid_configuration_and_defaults() -> None:
+    settings = load_settings(_valid_env())
+
+    assert isinstance(settings, Settings)
+    assert settings.timezone == "Asia/Kolkata"
+    assert settings.upstox_token_expires_at.tzinfo == IST
+    assert settings.upstox_token_expires_at == datetime(2027, 1, 15, 3, 30, tzinfo=IST)
+
+    # Storage and log paths resolved from project root
+    assert settings.database_path == (PROJECT_ROOT / "storage/scanner.db").resolve()
+    assert settings.log_path == (PROJECT_ROOT / "logs/scanner.log").resolve()
+
+    # Risk
+    assert settings.intraday_risk_inr == 1000.0
+    assert settings.swing_risk_inr == 2500.0
+    assert settings.fno_max_lot_risk_inr == 2000.0
+    assert settings.daily_max_loss_inr == 3000.0
+    assert settings.max_positions_per_sector == 2
+    assert settings.swing_max_position_value_inr == 100000.0
+
+    # Intraday defaults
+    assert settings.intraday_score_threshold == 4
+    assert settings.rvol_threshold == 1.5
+    assert settings.vwap_buffer_pct == 0.0015
+    assert settings.midday_start == time(11, 30)
+    assert settings.midday_end == time(13, 30)
+
+    # Swing defaults
+    assert settings.swing_score_threshold == 4
+    assert settings.swing_atr_multiplier == 1.5
+    assert settings.swing_max_atr_multiplier == 2.0
+    assert settings.swing_entry_zone_atr_multiplier == 0.15
+    assert settings.max_swing_gap_pct == 2.0
+    assert settings.swing_max_holding_sessions == 15
+
+    # F&O defaults
+    assert settings.fno_poll_interval_seconds == 300
+    assert settings.fno_bid_ask_spread_limit_pct == 0.015
+    assert settings.fno_min_option_volume == 500
+    assert settings.fno_pcr_bullish == 1.25
+    assert settings.fno_pcr_bearish == 0.75
+    assert settings.fno_high_iv_vix_threshold == 15.0
+    assert settings.fno_iv_rank_threshold == 70.0
+
+    # Runtime defaults
+    assert settings.market_open == time(9, 15)
+    assert settings.market_close == time(15, 30)
+    assert settings.feed_stale_seconds == 5
+    assert settings.api_min_interval_seconds == 1.1
+    assert settings.api_timeout_seconds == 10
+    assert settings.max_api_retries == 3
+    assert settings.log_level == "INFO"
+
+
+def test_settings_is_immutable() -> None:
+    settings = load_settings(_valid_env())
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        settings.intraday_risk_inr = 500.0  # type: ignore[misc]
+
+
+def test_secrets_hidden_from_repr() -> None:
+    env = _valid_env()
+    settings = load_settings(env)
+    rendered = repr(settings)
+    assert env["UPSTOX_ACCESS_TOKEN"] not in rendered
+    assert env["TELEGRAM_BOT_TOKEN"] not in rendered
+    assert env["TELEGRAM_CHAT_ID"] not in rendered
+
+
+@pytest.mark.parametrize(
+    "missing_key",
+    [
+        "UPSTOX_ACCESS_TOKEN",
+        "UPSTOX_TOKEN_EXPIRES_AT",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+    ],
+)
+def test_missing_or_blank_required_tokens(missing_key: str) -> None:
+    env = _valid_env()
+    del env[missing_key]
+    with pytest.raises(ConfigurationError, match=missing_key):
+        load_settings(env)
+
+    blank_env = _valid_env(**{missing_key: "   "})
+    with pytest.raises(ConfigurationError, match=missing_key):
+        load_settings(blank_env)
+
+
+@pytest.mark.parametrize(
+    "bad_date",
+    ["not-a-date", "2026-13-45", "15/01/2027", "2027-02-30T09:15:00+05:30"],
+)
+def test_invalid_token_expiration_dates(bad_date: str) -> None:
+    env = _valid_env(UPSTOX_TOKEN_EXPIRES_AT=bad_date)
+    with pytest.raises(ConfigurationError, match="UPSTOX_TOKEN_EXPIRES_AT"):
+        load_settings(env)
+
+
+def test_token_expiration_utc_converted_to_ist() -> None:
+    settings = load_settings(_valid_env(UPSTOX_TOKEN_EXPIRES_AT="2027-01-15T00:00:00Z"))
+    assert settings.upstox_token_expires_at.tzinfo == IST
+    assert settings.upstox_token_expires_at == datetime(2027, 1, 15, 5, 30, tzinfo=IST)
+
+
+@pytest.mark.parametrize("bad_tz", ["UTC", "Asia/Calcutta", "America/New_York", ""])
+def test_incorrect_timezone_rejected(bad_tz: str) -> None:
+    with pytest.raises(ConfigurationError, match="Asia/Kolkata"):
+        load_settings(_valid_env(TIMEZONE=bad_tz))
+
+
+@pytest.mark.parametrize(
+    ("env_key", "bad_value"),
+    [
+        ("INTRADAY_RISK_INR", "-100"),
+        ("INTRADAY_RISK_INR", "0"),
+        ("SWING_RISK_INR", "-1"),
+        ("SWING_RISK_INR", "0"),
+        ("FNO_MAX_LOT_RISK_INR", "-500"),
+        ("FNO_MAX_LOT_RISK_INR", "0"),
+        ("DAILY_MAX_LOSS_INR", "-3000"),
+        ("DAILY_MAX_LOSS_INR", "0"),
+        ("MAX_POSITIONS_PER_SECTOR", "0"),
+        ("MAX_POSITIONS_PER_SECTOR", "-2"),
+        ("SWING_MAX_POSITION_VALUE_INR", "-1000"),
+        ("SWING_MAX_POSITION_VALUE_INR", "0"),
+    ],
+)
+def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:
+    with pytest.raises(ConfigurationError):
+        load_settings(_valid_env(**{env_key: bad_value}))
+
+
+@pytest.mark.parametrize("bad_interval", ["0", "-60", "abc"])
+def test_invalid_poll_interval_rejected(bad_interval: str) -> None:
+    with pytest.raises(ConfigurationError):
+        load_settings(_valid_env(FNO_POLL_INTERVAL_SECONDS=bad_interval))
+
+
+def test_clock_helpers_return_timezone_aware_ist() -> None:
+    current = now_ist()
+    assert current.tzinfo == IST
+    assert current_trading_date() == current.date()
+
+    utc_dt = datetime(2026, 12, 21, 3, 45, tzinfo=timezone.utc)
+    converted = to_ist(utc_dt)
+    assert converted.tzinfo == IST
+    assert converted.hour == 9 and converted.minute == 15
+
+    with pytest.raises(DataValidationError):
+        to_ist(datetime(2026, 12, 21, 9, 15))
+
+    from_seconds = parse_exchange_timestamp(1700000000)
+    from_millis = parse_exchange_timestamp(1700000000_000)
+    from_iso = parse_exchange_timestamp("2026-12-21T03:45:00Z")
+    assert from_seconds.tzinfo == IST
+    assert from_seconds == from_millis
+    assert from_iso == datetime(2026, 12, 21, 9, 15, tzinfo=IST)
+
+    # 2026-12-21 is Monday; 2026-12-20 is Sunday
+    assert is_weekday(date(2026, 12, 21)) is True
+    assert is_weekday(date(2026, 12, 20)) is False
+
+
+def test_error_hierarchy() -> None:
+    assert issubclass(UpstoxAuthenticationError, UpstoxAPIError)
+    assert issubclass(UpstoxRateLimitError, UpstoxAPIError)
+    assert issubclass(InsufficientMarketDataError, Exception)
+    assert issubclass(DataValidationError, Exception)
+
+
+def test_configure_logging_uses_watched_file_handler_and_redacts_secrets(tmp_path: Path) -> None:
+    log_file = tmp_path / "scanner.log"
+    root_logger = logging.getLogger()
+    original_handlers = list(root_logger.handlers)
+    original_level = root_logger.level
+
+    try:
+        configure_logging(log_file, "INFO")
+        watched_handlers = [h for h in root_logger.handlers if isinstance(h, WatchedFileHandler)]
+        assert len(watched_handlers) == 1
+        assert not any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in root_logger.handlers
+        )
+
+        test_logger = logging.getLogger("test_redaction")
+        test_logger.info("Authorization: Bearer secret-jwt-token-value")
+        test_logger.info("POST https://api.telegram.org/bot123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ0123/sendMessage")
+        for handler in watched_handlers:
+            handler.flush()
+
+        content = log_file.read_text(encoding="utf-8")
+        assert "secret-jwt-token-value" not in content
+        assert "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123" not in content
+        assert "[REDACTED]" in content
+    finally:
+        for handler in list(root_logger.handlers):
+            if handler not in original_handlers:
+                root_logger.removeHandler(handler)
+                handler.close()
+        for handler in original_handlers:
+            if handler not in root_logger.handlers:
+                root_logger.addHandler(handler)
+        root_logger.setLevel(original_level)

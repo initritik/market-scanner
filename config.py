@@ -1,0 +1,325 @@
+"""Centralized immutable application configuration."""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, time
+from functools import lru_cache
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from common.clock import IST, IST_TIMEZONE_NAME, to_ist
+from common.errors import ConfigurationError
+from common.logging_config import VALID_LOG_LEVELS
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
+DEFAULT_LOG_PATH = Path("logs/scanner.log")
+
+
+def _resolve_project_path(raw_path: str | Path) -> Path:
+    """Resolve relative paths consistently from the repository root."""
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = PROJECT_ROOT / candidate
+    return candidate.resolve()
+
+
+def _require_non_empty(environ: Mapping[str, str], key: str) -> str:
+    value = environ.get(key)
+    if value is None or not value.strip():
+        raise ConfigurationError(f"Missing required environment variable: {key}.")
+    return value.strip()
+
+
+def _parse_token_expiration(raw_value: str) -> datetime:
+    iso_candidate = f"{raw_value[:-1]}+00:00" if raw_value.endswith(("Z", "z")) else raw_value
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise ConfigurationError(
+            "Invalid UPSTOX_TOKEN_EXPIRES_AT value; expected ISO-8601 date or datetime."
+        ) from exc
+
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=IST)
+    return to_ist(parsed)
+
+
+def _parse_float(environ: Mapping[str, str], key: str, default: float) -> float:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"Invalid float value for {key}.") from exc
+    if not math.isfinite(value):
+        raise ConfigurationError(f"{key} must be a finite number.")
+    return value
+
+
+def _parse_int(environ: Mapping[str, str], key: str, default: int) -> int:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"Invalid integer value for {key}.") from exc
+
+
+def _parse_time(environ: Mapping[str, str], key: str, default: time) -> time:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return time.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"Invalid time value for {key}; expected HH:MM.") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Immutable application settings validated at construction time."""
+
+    # Authentication (hidden from repr to prevent secret leakage)
+    upstox_access_token: str = field(repr=False)
+    upstox_token_expires_at: datetime
+    telegram_bot_token: str = field(repr=False)
+    telegram_chat_id: str = field(repr=False)
+
+    # Storage
+    database_path: Path = field(default_factory=lambda: _resolve_project_path(DEFAULT_DATABASE_PATH))
+
+    # Risk
+    intraday_risk_inr: float = 1000.0
+    swing_risk_inr: float = 2500.0
+    fno_max_lot_risk_inr: float = 2000.0
+    daily_max_loss_inr: float = 3000.0
+    max_positions_per_sector: int = 2
+    swing_max_position_value_inr: float = 100000.0
+
+    # Intraday
+    intraday_score_threshold: int = 4
+    rvol_threshold: float = 1.5
+    vwap_buffer_pct: float = 0.0015
+    midday_start: time = time(11, 30)
+    midday_end: time = time(13, 30)
+
+    # Swing
+    swing_score_threshold: int = 4
+    swing_atr_multiplier: float = 1.5
+    swing_max_atr_multiplier: float = 2.0
+    swing_entry_zone_atr_multiplier: float = 0.15
+    max_swing_gap_pct: float = 2.0
+    swing_max_holding_sessions: int = 15
+
+    # F&O
+    fno_poll_interval_seconds: int = 300
+    fno_bid_ask_spread_limit_pct: float = 0.015
+    fno_min_option_volume: int = 500
+    fno_pcr_bullish: float = 1.25
+    fno_pcr_bearish: float = 0.75
+    fno_high_iv_vix_threshold: float = 15.0
+    fno_iv_rank_threshold: float = 70.0
+
+    # Runtime
+    timezone: str = IST_TIMEZONE_NAME
+    market_open: time = time(9, 15)
+    market_close: time = time(15, 30)
+    feed_stale_seconds: int = 5
+    api_min_interval_seconds: float = 1.1
+    api_timeout_seconds: int = 10
+    max_api_retries: int = 3
+    log_level: str = "INFO"
+    log_path: Path = field(default_factory=lambda: _resolve_project_path(DEFAULT_LOG_PATH))
+
+    def __post_init__(self) -> None:
+        # Required authentication fields (never include raw values in error messages)
+        for field_name in ("upstox_access_token", "telegram_bot_token", "telegram_chat_id"):
+            value = getattr(self, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigurationError(f"Missing required setting: {field_name}.")
+
+        if not isinstance(self.upstox_token_expires_at, datetime):
+            raise ConfigurationError("upstox_token_expires_at must be a datetime instance.")
+        if self.upstox_token_expires_at.tzinfo is None or self.upstox_token_expires_at.utcoffset() is None:
+            raise ConfigurationError("upstox_token_expires_at must be timezone-aware.")
+        object.__setattr__(self, "upstox_token_expires_at", to_ist(self.upstox_token_expires_at))
+
+        # Enforce Asia/Kolkata strictly
+        if self.timezone != IST_TIMEZONE_NAME:
+            raise ConfigurationError(
+                f"Unsupported timezone '{self.timezone}'. Only '{IST_TIMEZONE_NAME}' is allowed."
+            )
+
+        # Normalize paths consistently relative to project root
+        object.__setattr__(self, "database_path", _resolve_project_path(self.database_path))
+        object.__setattr__(self, "log_path", _resolve_project_path(self.log_path))
+
+        # Risk checks (must be strictly positive and finite)
+        for field_name in (
+            "intraday_risk_inr",
+            "swing_risk_inr",
+            "fno_max_lot_risk_inr",
+            "daily_max_loss_inr",
+            "swing_max_position_value_inr",
+        ):
+            value = getattr(self, field_name)
+            if not math.isfinite(value) or value <= 0:
+                raise ConfigurationError(f"{field_name} must be a positive finite number.")
+
+        if self.max_positions_per_sector <= 0:
+            raise ConfigurationError("max_positions_per_sector must be greater than zero.")
+
+        # Poll interval and runtime timing checks
+        if self.fno_poll_interval_seconds <= 0:
+            raise ConfigurationError("fno_poll_interval_seconds must be greater than zero.")
+        if not math.isfinite(self.api_min_interval_seconds) or self.api_min_interval_seconds <= 0:
+            raise ConfigurationError("api_min_interval_seconds must be a positive finite number.")
+        if self.api_timeout_seconds <= 0:
+            raise ConfigurationError("api_timeout_seconds must be greater than zero.")
+        if self.feed_stale_seconds <= 0:
+            raise ConfigurationError("feed_stale_seconds must be greater than zero.")
+        if self.max_api_retries < 0:
+            raise ConfigurationError("max_api_retries cannot be negative.")
+
+        if self.midday_start >= self.midday_end:
+            raise ConfigurationError("midday_start must be earlier than midday_end.")
+        if self.market_open >= self.market_close:
+            raise ConfigurationError("market_open must be earlier than market_close.")
+
+        # Scanner threshold sanity checks
+        if self.intraday_score_threshold <= 0:
+            raise ConfigurationError("intraday_score_threshold must be greater than zero.")
+        if not math.isfinite(self.rvol_threshold) or self.rvol_threshold <= 0:
+            raise ConfigurationError("rvol_threshold must be a positive finite number.")
+        if not math.isfinite(self.vwap_buffer_pct) or self.vwap_buffer_pct < 0:
+            raise ConfigurationError("vwap_buffer_pct must be a non-negative finite number.")
+
+        if self.swing_score_threshold <= 0:
+            raise ConfigurationError("swing_score_threshold must be greater than zero.")
+        if not math.isfinite(self.swing_atr_multiplier) or self.swing_atr_multiplier <= 0:
+            raise ConfigurationError("swing_atr_multiplier must be a positive finite number.")
+        if (
+            not math.isfinite(self.swing_max_atr_multiplier)
+            or self.swing_max_atr_multiplier < self.swing_atr_multiplier
+        ):
+            raise ConfigurationError("swing_max_atr_multiplier must be >= swing_atr_multiplier.")
+        if (
+            not math.isfinite(self.swing_entry_zone_atr_multiplier)
+            or self.swing_entry_zone_atr_multiplier <= 0
+        ):
+            raise ConfigurationError("swing_entry_zone_atr_multiplier must be a positive finite number.")
+        if not math.isfinite(self.max_swing_gap_pct) or self.max_swing_gap_pct <= 0:
+            raise ConfigurationError("max_swing_gap_pct must be a positive finite number.")
+        if self.swing_max_holding_sessions <= 0:
+            raise ConfigurationError("swing_max_holding_sessions must be greater than zero.")
+
+        if not math.isfinite(self.fno_bid_ask_spread_limit_pct) or self.fno_bid_ask_spread_limit_pct <= 0:
+            raise ConfigurationError("fno_bid_ask_spread_limit_pct must be a positive finite number.")
+        if self.fno_min_option_volume < 0:
+            raise ConfigurationError("fno_min_option_volume cannot be negative.")
+        if (
+            not math.isfinite(self.fno_pcr_bullish)
+            or not math.isfinite(self.fno_pcr_bearish)
+            or self.fno_pcr_bullish <= self.fno_pcr_bearish
+        ):
+            raise ConfigurationError("fno_pcr_bullish must be greater than fno_pcr_bearish.")
+        if not math.isfinite(self.fno_high_iv_vix_threshold) or self.fno_high_iv_vix_threshold <= 0:
+            raise ConfigurationError("fno_high_iv_vix_threshold must be a positive finite number.")
+        if not math.isfinite(self.fno_iv_rank_threshold) or not (0 < self.fno_iv_rank_threshold <= 100):
+            raise ConfigurationError("fno_iv_rank_threshold must be within (0, 100].")
+
+        # Log level normalization & validation
+        normalized_level = self.log_level.strip().upper() if isinstance(self.log_level, str) else ""
+        if normalized_level not in VALID_LOG_LEVELS:
+            raise ConfigurationError(
+                f"Invalid log_level '{normalized_level}'. Expected one of: {', '.join(sorted(VALID_LOG_LEVELS))}."
+            )
+        object.__setattr__(self, "log_level", normalized_level)
+
+
+def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
+    """Load and validate application settings from environment variables.
+
+    When ``environ`` is None, loads ``.env`` from the project root (without
+    overriding existing process environment variables) and reads ``os.environ``.
+    When ``environ`` is provided, reads strictly from that mapping.
+    """
+    if environ is None:
+        load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
+        env: Mapping[str, str] = os.environ
+    else:
+        env = environ
+
+    upstox_access_token = _require_non_empty(env, "UPSTOX_ACCESS_TOKEN")
+    upstox_token_expires_at_raw = _require_non_empty(env, "UPSTOX_TOKEN_EXPIRES_AT")
+    telegram_bot_token = _require_non_empty(env, "TELEGRAM_BOT_TOKEN")
+    telegram_chat_id = _require_non_empty(env, "TELEGRAM_CHAT_ID")
+
+    upstox_token_expires_at = _parse_token_expiration(upstox_token_expires_at_raw)
+
+    raw_db_path = env.get("DATABASE_PATH", "").strip() or str(DEFAULT_DATABASE_PATH)
+    raw_log_path = env.get("LOG_PATH", "").strip() or str(DEFAULT_LOG_PATH)
+    raw_timezone = env.get("TIMEZONE", IST_TIMEZONE_NAME).strip()
+    raw_log_level = env.get("LOG_LEVEL", "INFO").strip()
+
+    return Settings(
+        # Authentication
+        upstox_access_token=upstox_access_token,
+        upstox_token_expires_at=upstox_token_expires_at,
+        telegram_bot_token=telegram_bot_token,
+        telegram_chat_id=telegram_chat_id,
+        # Storage
+        database_path=_resolve_project_path(raw_db_path),
+        # Risk
+        intraday_risk_inr=_parse_float(env, "INTRADAY_RISK_INR", 1000.0),
+        swing_risk_inr=_parse_float(env, "SWING_RISK_INR", 2500.0),
+        fno_max_lot_risk_inr=_parse_float(env, "FNO_MAX_LOT_RISK_INR", 2000.0),
+        daily_max_loss_inr=_parse_float(env, "DAILY_MAX_LOSS_INR", 3000.0),
+        max_positions_per_sector=_parse_int(env, "MAX_POSITIONS_PER_SECTOR", 2),
+        swing_max_position_value_inr=_parse_float(env, "SWING_MAX_POSITION_VALUE_INR", 100000.0),
+        # Intraday
+        intraday_score_threshold=_parse_int(env, "INTRADAY_SCORE_THRESHOLD", 4),
+        rvol_threshold=_parse_float(env, "RVOL_THRESHOLD", 1.5),
+        vwap_buffer_pct=_parse_float(env, "VWAP_BUFFER_PCT", 0.0015),
+        midday_start=_parse_time(env, "MIDDAY_START", time(11, 30)),
+        midday_end=_parse_time(env, "MIDDAY_END", time(13, 30)),
+        # Swing
+        swing_score_threshold=_parse_int(env, "SWING_SCORE_THRESHOLD", 4),
+        swing_atr_multiplier=_parse_float(env, "SWING_ATR_MULTIPLIER", 1.5),
+        swing_max_atr_multiplier=_parse_float(env, "SWING_MAX_ATR_MULTIPLIER", 2.0),
+        swing_entry_zone_atr_multiplier=_parse_float(env, "SWING_ENTRY_ZONE_ATR_MULTIPLIER", 0.15),
+        max_swing_gap_pct=_parse_float(env, "MAX_SWING_GAP_PCT", 2.0),
+        swing_max_holding_sessions=_parse_int(env, "SWING_MAX_HOLDING_SESSIONS", 15),
+        # F&O
+        fno_poll_interval_seconds=_parse_int(env, "FNO_POLL_INTERVAL_SECONDS", 300),
+        fno_bid_ask_spread_limit_pct=_parse_float(env, "FNO_BID_ASK_SPREAD_LIMIT_PCT", 0.015),
+        fno_min_option_volume=_parse_int(env, "FNO_MIN_OPTION_VOLUME", 500),
+        fno_pcr_bullish=_parse_float(env, "FNO_PCR_BULLISH", 1.25),
+        fno_pcr_bearish=_parse_float(env, "FNO_PCR_BEARISH", 0.75),
+        fno_high_iv_vix_threshold=_parse_float(env, "FNO_HIGH_IV_VIX_THRESHOLD", 15.0),
+        fno_iv_rank_threshold=_parse_float(env, "FNO_IV_RANK_THRESHOLD", 70.0),
+        # Runtime
+        timezone=raw_timezone,
+        market_open=_parse_time(env, "MARKET_OPEN", time(9, 15)),
+        market_close=_parse_time(env, "MARKET_CLOSE", time(15, 30)),
+        feed_stale_seconds=_parse_int(env, "FEED_STALE_SECONDS", 5),
+        api_min_interval_seconds=_parse_float(env, "UPSTOX_MIN_REQUEST_INTERVAL_SECONDS", 1.1),
+        api_timeout_seconds=_parse_int(env, "API_TIMEOUT_SECONDS", 10),
+        max_api_retries=_parse_int(env, "MAX_API_RETRIES", 3),
+        log_level=raw_log_level,
+        log_path=_resolve_project_path(raw_log_path),
+    )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the cached singleton Settings instance."""
+    return load_settings()
