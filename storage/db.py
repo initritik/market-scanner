@@ -1,0 +1,269 @@
+"""Async SQLite persistence layer with WAL mode, serialized writes, and versioned migrations."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
+SCHEMA_VERSION = 1
+
+_V1_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS instruments (
+        instrument_key TEXT PRIMARY KEY,
+        segment TEXT NOT NULL,
+        instrument_type TEXT NOT NULL,
+        exchange TEXT NOT NULL,
+        trading_symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        isin TEXT,
+        underlying_symbol TEXT,
+        underlying_key TEXT,
+        expiry_date TEXT,
+        lot_size INTEGER NOT NULL DEFAULT 1,
+        tick_size REAL,
+        sector TEXT,
+        sector_index_key TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS daily_baselines (
+        instrument_key TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        pdh REAL,
+        pdl REAL,
+        pdc REAL,
+        sma20_volume REAL,
+        ema20 REAL,
+        ema50 REAL,
+        sma200 REAL,
+        atr14 REAL,
+        return20_pct REAL,
+        rs_vs_nifty20_pct REAL,
+        rs_vs_sector20_pct REAL,
+        previous_futures_oi INTEGER,
+        is_complete INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (instrument_key, trade_date)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS signals_log (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        trading_day TEXT NOT NULL,
+        section TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        instrument_key TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        score REAL NOT NULL,
+        timeframe TEXT NOT NULL,
+        entry_price REAL,
+        stop_loss REAL,
+        target_1 REAL,
+        target_2 REAL,
+        suggested_qty INTEGER NOT NULL DEFAULT 0,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL,
+        graded_outcome TEXT,
+        alert_key TEXT UNIQUE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS active_trades (
+        id TEXT PRIMARY KEY,
+        signal_id TEXT REFERENCES signals_log(id) ON DELETE SET NULL,
+        section TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        instrument_key TEXT NOT NULL,
+        direction TEXT NOT NULL,
+        product TEXT NOT NULL,
+        entry_price REAL NOT NULL,
+        quantity INTEGER NOT NULL,
+        sector TEXT,
+        stop_loss REAL,
+        target_1 REAL,
+        target_2 REAL,
+        legs_json TEXT NOT NULL DEFAULT '[]',
+        live_pnl REAL NOT NULL DEFAULT 0.0,
+        realized_pnl REAL NOT NULL DEFAULT 0.0,
+        trail_state TEXT NOT NULL DEFAULT 'INITIAL',
+        entry_price_source TEXT,
+        status TEXT NOT NULL,
+        taken_at TEXT NOT NULL,
+        closed_at TEXT,
+        exit_price REAL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS muted_symbols (
+        trading_day TEXT NOT NULL,
+        section TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (trading_day, section, symbol)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS option_iv_history (
+        underlying_key TEXT NOT NULL,
+        expiry_date TEXT NOT NULL,
+        snapshot_date TEXT NOT NULL,
+        atm_iv REAL NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (underlying_key, expiry_date, snapshot_date)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS futures_oi_history (
+        symbol TEXT NOT NULL,
+        instrument_key TEXT NOT NULL,
+        expiry_date TEXT NOT NULL,
+        trading_day TEXT NOT NULL,
+        closing_price REAL NOT NULL,
+        open_interest INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (instrument_key, trading_day)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS daily_controls (
+        trading_day TEXT PRIMARY KEY,
+        mute_all INTEGER NOT NULL DEFAULT 0,
+        daily_loss_locked INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS job_runs (
+        id TEXT PRIMARY KEY,
+        job_name TEXT NOT NULL,
+        run_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        detail_json TEXT NOT NULL DEFAULT '{}'
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_signals_log_trading_day_section ON signals_log(trading_day, section)",
+    "CREATE INDEX IF NOT EXISTS idx_signals_log_symbol_timestamp ON signals_log(symbol, timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_active_trades_status_section ON active_trades(status, section)",
+    "CREATE INDEX IF NOT EXISTS idx_active_trades_sector_status ON active_trades(sector, status)",
+    "CREATE INDEX IF NOT EXISTS idx_daily_baselines_trade_date ON daily_baselines(trade_date)",
+    "CREATE INDEX IF NOT EXISTS idx_option_iv_history_underlying_snapshot ON option_iv_history(underlying_key, snapshot_date)",
+    "CREATE INDEX IF NOT EXISTS idx_futures_oi_history_symbol_trading_day ON futures_oi_history(symbol, trading_day)",
+)
+
+
+async def _migrate_v1(conn: aiosqlite.Connection) -> None:
+    """Initial normalized schema and indexes (non-destructive)."""
+    for statement in _V1_STATEMENTS:
+        await conn.execute(statement)
+
+
+MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
+    (1, _migrate_v1),
+)
+
+
+class Database:
+    """Serialized async SQLite wrapper configured for WAL mode and safe migrations."""
+
+    def __init__(self, path: Path | str = DEFAULT_DATABASE_PATH) -> None:
+        self.path = Path(path)
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    def _require_connection(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected. Call connect() first.")
+        return self._conn
+
+    async def connect(self) -> None:
+        """Open the SQLite connection and apply required runtime PRAGMAs."""
+        if self._conn is not None:
+            return
+
+        if str(self.path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+
+        conn = await aiosqlite.connect(str(self.path))
+        conn.row_factory = aiosqlite.Row
+        await conn.execute("PRAGMA journal_mode=WAL;")
+        await conn.execute("PRAGMA foreign_keys=ON;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
+        await conn.execute("PRAGMA busy_timeout=5000;")
+        self._conn = conn
+
+    async def initialize(self) -> None:
+        """Run pending schema migrations idempotently without dropping existing data."""
+        if self._conn is None:
+            await self.connect()
+
+        conn = self._require_connection()
+        async with self._write_lock:
+            async with conn.execute("PRAGMA user_version;") as cursor:
+                row = await cursor.fetchone()
+            current_version = int(row[0]) if row is not None else 0
+
+            for version, migrate in MIGRATIONS:
+                if version <= current_version:
+                    continue
+                try:
+                    await migrate(conn)
+                    await conn.execute(f"PRAGMA user_version = {version};")
+                    await conn.commit()
+                    current_version = version
+                except Exception:
+                    if conn.in_transaction:
+                        await conn.rollback()
+                    raise
+
+    async def close(self) -> None:
+        """Close the active database connection if open."""
+        if self._conn is None:
+            return
+        conn = self._conn
+        self._conn = None
+        await conn.close()
+
+    async def checkpoint(self) -> None:
+        """Run a non-blocking WAL checkpoint."""
+        conn = self._require_connection()
+        async with self._write_lock:
+            await conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+
+    async def execute(self, sql: str, parameters: tuple[Any, ...] = ()) -> aiosqlite.Cursor:
+        """Execute a SQL statement serialized under the write lock and commit if needed."""
+        conn = self._require_connection()
+        async with self._write_lock:
+            try:
+                cursor = await conn.execute(sql, parameters)
+                if conn.in_transaction:
+                    await conn.commit()
+                return cursor
+            except Exception:
+                if conn.in_transaction:
+                    await conn.rollback()
+                raise
+
+    async def fetch_one(self, sql: str, parameters: tuple[Any, ...] = ()) -> aiosqlite.Row | None:
+        """Fetch a single row for a query."""
+        conn = self._require_connection()
+        async with conn.execute(sql, parameters) as cursor:
+            return await cursor.fetchone()
+
+    async def fetch_all(self, sql: str, parameters: tuple[Any, ...] = ()) -> list[aiosqlite.Row]:
+        """Fetch all rows for a query."""
+        conn = self._require_connection()
+        async with conn.execute(sql, parameters) as cursor:
+            rows = await cursor.fetchall()
+            return list(rows)
