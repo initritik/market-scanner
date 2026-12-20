@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "description": "Dynamic market-scanner universe configuration. All instrument keys and tokens are resolved at runtime from the Upstox instrument master.",
+  "equities": {
+    "nifty50": {
+      "enabled": true,
+      "source": "dynamic_csv",
+      "csv_url": "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
+      "exchange": "NSE",
+      "segment": "NSE_EQ"
+    }
+  },
+  "derivatives": {
+    "stock_futures": {
+      "enabled": true,
+      "include_all_eligible_nse_stock_futures": true,
+      "exchange": "NSE",
+      "segment": "NSE_FO",
+      "instrument_type": "FUT",
+      "underlying_type": "EQUITY",
+      "active_contract_selection": "nearest_expiry"
+    },
+    "nse_fno_reports_url": "https://www.nseindia.com/all-reports-derivatives"
+  },
+  "indices": {
+    "benchmark": "Nifty 50",
+    "core_sector_indices": [
+      "Nifty Bank",
+      "Nifty IT",
+      "Nifty Auto"
+    ],
+    "additional_sector_indices": [
+      "Nifty Fin Service",
+      "Nifty FMCG",
+      "Nifty Metal",
+      "Nifty Pharma",
+      "Nifty Energy",
+      "Nifty Realty",
+      "Nifty Media",
+      "Nifty PSU Bank",
+      "Nifty Pvt Bank",
+      "Nifty Oil and Gas",
+      "Nifty Healthcare",
+      "Nifty Consumer Durables"
+    ],
+    "segment": "NSE_INDEX",
+    "resolve_from_upstox_instrument_master": true
+  },
+  "streaming": {
+    "provider": "upstox",
+    "feed_version": "v3",
+    "max_stream_subscriptions": 2000,
+    "max_websocket_connections": 2,
+    "subscription_limits_by_mode": {
+      "ltpc": 5000,
+      "option_greeks": 3000,
+      "full": 2000,
+      "full_d30": 50
+    }
+  }
+}
