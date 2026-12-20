@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -240,6 +241,21 @@ class Database:
         conn = self._require_connection()
         async with self._write_lock:
             await conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Run multiple operations atomically under the serialized write lock."""
+        conn = self._require_connection()
+        async with self._write_lock:
+            if not conn.in_transaction:
+                await conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield conn
+                await conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    await conn.rollback()
+                raise
 
     async def execute(self, sql: str, parameters: tuple[Any, ...] = ()) -> aiosqlite.Cursor:
         """Execute a SQL statement serialized under the write lock and commit if needed."""

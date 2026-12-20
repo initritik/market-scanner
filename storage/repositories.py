@@ -1,0 +1,892 @@
+"""Asynchronous repository layer wrapping all SQLite persistence operations."""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from enum import StrEnum
+from typing import Any
+from uuid import uuid4
+
+import aiosqlite
+
+from common.clock import now_ist
+from common.errors import DataValidationError
+from common.models import (
+    ActiveTrade,
+    Direction,
+    GradedOutcome,
+    Instrument,
+    OptionLeg,
+    Section,
+    Signal,
+    SignalStatus,
+    TradeStatus,
+)
+from storage.db import Database
+
+_BASELINE_COLUMNS: frozenset[str] = frozenset(
+    {
+        "instrument_key",
+        "trade_date",
+        "pdh",
+        "pdl",
+        "pdc",
+        "sma20_volume",
+        "ema20",
+        "ema50",
+        "sma200",
+        "atr14",
+        "return20_pct",
+        "rs_vs_nifty20_pct",
+        "rs_vs_sector20_pct",
+        "previous_futures_oi",
+        "is_complete",
+        "updated_at",
+    }
+)
+
+_BASELINE_OPTIONAL_COLUMNS: tuple[str, ...] = (
+    "pdh",
+    "pdl",
+    "pdc",
+    "sma20_volume",
+    "ema20",
+    "ema50",
+    "sma200",
+    "atr14",
+    "return20_pct",
+    "rs_vs_nifty20_pct",
+    "rs_vs_sector20_pct",
+    "previous_futures_oi",
+)
+
+_ALLOWED_TRADE_UPDATE_COLUMNS: frozenset[str] = frozenset(
+    {
+        "entry_price",
+        "quantity",
+        "sector",
+        "product",
+        "stop_loss",
+        "target_1",
+        "target_2",
+        "legs_json",
+        "live_pnl",
+        "realized_pnl",
+        "trail_state",
+        "entry_price_source",
+        "status",
+        "closed_at",
+        "exit_price",
+    }
+)
+
+
+def _format_aware_timestamp(value: datetime) -> str:
+    if not isinstance(value, datetime):
+        raise DataValidationError(f"Expected datetime, got {type(value).__name__}.")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise DataValidationError("Timestamps stored in the database must be timezone-aware.")
+    return value.isoformat()
+
+
+def _parse_aware_timestamp(raw: str) -> datetime:
+    iso_candidate = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    parsed = datetime.fromisoformat(iso_candidate)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise DataValidationError("Stored timestamp is missing timezone information.")
+    return parsed
+
+
+def _serialize_json(value: Mapping[str, Any] | list[Any], *, field_name: str) -> str:
+    try:
+        return json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise DataValidationError(f"{field_name} must be strictly JSON serializable.") from exc
+
+
+def _deserialize_json_dict(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise DataValidationError("Corrupted JSON metadata in database.") from exc
+    if not isinstance(parsed, dict):
+        raise DataValidationError("Expected JSON object in database metadata column.")
+    return parsed
+
+
+def _serialize_legs(legs: Sequence[OptionLeg]) -> str:
+    payload: list[dict[str, Any]] = []
+    for leg in legs:
+        if not isinstance(leg, OptionLeg):
+            raise DataValidationError(f"Expected OptionLeg, got {type(leg).__name__}.")
+        payload.append(
+            {
+                "instrument_key": leg.instrument_key,
+                "trading_symbol": leg.trading_symbol,
+                "expiry_date": leg.expiry_date.isoformat(),
+                "strike_price": leg.strike_price,
+                "option_type": leg.option_type,
+                "side": leg.side,
+                "delta": leg.delta,
+                "iv": leg.iv,
+                "ltp": leg.ltp,
+                "bid_price": leg.bid_price,
+                "ask_price": leg.ask_price,
+                "volume": leg.volume,
+                "oi": leg.oi,
+                "prev_oi": leg.prev_oi,
+                "lot_size": leg.lot_size,
+                "quantity": leg.quantity,
+                "entry_price": leg.entry_price,
+            }
+        )
+    return _serialize_json(payload, field_name="legs")
+
+
+def _deserialize_legs(raw: str | None) -> tuple[OptionLeg, ...]:
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise DataValidationError("Corrupted legs_json in database.") from exc
+    if not isinstance(parsed, list):
+        raise DataValidationError("Expected JSON array for legs_json.")
+    legs: list[OptionLeg] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise DataValidationError("Each option leg entry in legs_json must be an object.")
+        legs.append(
+            OptionLeg(
+                instrument_key=item["instrument_key"],
+                trading_symbol=item["trading_symbol"],
+                expiry_date=date.fromisoformat(item["expiry_date"]),
+                strike_price=item["strike_price"],
+                option_type=item["option_type"],
+                side=item["side"],
+                delta=item.get("delta"),
+                iv=item.get("iv"),
+                ltp=item.get("ltp"),
+                bid_price=item.get("bid_price"),
+                ask_price=item.get("ask_price"),
+                volume=item.get("volume", 0),
+                oi=item.get("oi", 0),
+                prev_oi=item.get("prev_oi", 0),
+                lot_size=item.get("lot_size", 1),
+                quantity=item.get("quantity", 1),
+                entry_price=item.get("entry_price"),
+            )
+        )
+    return tuple(legs)
+
+
+def _row_to_instrument(row: aiosqlite.Row) -> Instrument:
+    expiry_raw = row["expiry_date"]
+    return Instrument(
+        instrument_key=row["instrument_key"],
+        segment=row["segment"],
+        instrument_type=row["instrument_type"],
+        exchange=row["exchange"],
+        trading_symbol=row["trading_symbol"],
+        name=row["name"],
+        isin=row["isin"],
+        underlying_symbol=row["underlying_symbol"],
+        underlying_key=row["underlying_key"],
+        expiry_date=date.fromisoformat(expiry_raw) if expiry_raw else None,
+        lot_size=int(row["lot_size"]),
+        tick_size=row["tick_size"],
+        sector=row["sector"],
+        sector_index_key=row["sector_index_key"],
+        active=bool(row["active"]),
+    )
+
+
+def _row_to_signal(row: aiosqlite.Row) -> Signal:
+    outcome_raw = row["graded_outcome"]
+    raw_score = row["score"]
+    score: int | float = int(raw_score) if isinstance(raw_score, float) and raw_score.is_integer() else raw_score
+    return Signal(
+        id=row["id"],
+        timestamp=_parse_aware_timestamp(row["timestamp"]),
+        trading_day=date.fromisoformat(row["trading_day"]),
+        section=Section(row["section"]),
+        symbol=row["symbol"],
+        instrument_key=row["instrument_key"],
+        direction=Direction(row["direction"]),
+        timeframe=row["timeframe"],
+        score=score,
+        entry_price=row["entry_price"],
+        stop_loss=row["stop_loss"],
+        target_1=row["target_1"],
+        target_2=row["target_2"],
+        suggested_qty=int(row["suggested_qty"]),
+        metadata=_deserialize_json_dict(row["metadata_json"]),
+        status=SignalStatus(row["status"]),
+        graded_outcome=GradedOutcome(outcome_raw) if outcome_raw else None,
+    )
+
+
+def _row_to_active_trade(row: aiosqlite.Row) -> ActiveTrade:
+    return ActiveTrade(
+        id=row["id"],
+        signal_id=row["signal_id"],
+        section=Section(row["section"]),
+        symbol=row["symbol"],
+        instrument_key=row["instrument_key"],
+        direction=Direction(row["direction"]),
+        product=row["product"],
+        entry_price=row["entry_price"],
+        quantity=int(row["quantity"]),
+        sector=row["sector"],
+        stop_loss=row["stop_loss"],
+        target_1=row["target_1"],
+        target_2=row["target_2"],
+        legs=_deserialize_legs(row["legs_json"]),
+        live_pnl=row["live_pnl"],
+        realized_pnl=row["realized_pnl"],
+        trail_state=row["trail_state"],
+        status=TradeStatus(row["status"]),
+    )
+
+
+def _build_alert_key(signal: Signal) -> str:
+    explicit = signal.metadata.get("alert_key")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return (
+        f"{signal.trading_day.isoformat()}:{signal.section.value}:"
+        f"{signal.instrument_key}:{signal.direction.value}:"
+        f"{signal.timeframe}:{signal.timestamp.isoformat()}"
+    )
+
+
+def _id_clause(identifier: int | str) -> tuple[str, int | str]:
+    if isinstance(identifier, bool):
+        raise DataValidationError("Identifier cannot be a boolean.")
+    if isinstance(identifier, int):
+        return "rowid = ?", identifier
+    if isinstance(identifier, str) and identifier.strip():
+        return "id = ?", identifier
+    raise DataValidationError("Identifier must be a non-empty string or integer rowid.")
+
+
+def _normalize_enum_value(value: str | StrEnum) -> str:
+    if isinstance(value, StrEnum):
+        return value.value
+    if not isinstance(value, str) or not value.strip():
+        raise DataValidationError("Value must be a non-empty string.")
+    return value.strip().upper()
+
+
+def _validate_finite_number(name: str, value: float | int) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DataValidationError(f"{name} must be a finite number.")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise DataValidationError(f"{name} must be finite.")
+    return numeric
+
+
+class ScannerRepository:
+    """Async repository providing typed, parameterized persistence over SQLite."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    async def upsert_instruments(self, instruments: list[Instrument]) -> int:
+        """Insert or update instruments in a single transaction; return row count."""
+        if not instruments:
+            return 0
+
+        now_iso = _format_aware_timestamp(now_ist())
+        sql = """
+            INSERT INTO instruments (
+                instrument_key, segment, instrument_type, exchange, trading_symbol,
+                name, isin, underlying_symbol, underlying_key, expiry_date,
+                lot_size, tick_size, sector, sector_index_key, active, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(instrument_key) DO UPDATE SET
+                segment = excluded.segment,
+                instrument_type = excluded.instrument_type,
+                exchange = excluded.exchange,
+                trading_symbol = excluded.trading_symbol,
+                name = excluded.name,
+                isin = excluded.isin,
+                underlying_symbol = excluded.underlying_symbol,
+                underlying_key = excluded.underlying_key,
+                expiry_date = excluded.expiry_date,
+                lot_size = excluded.lot_size,
+                tick_size = excluded.tick_size,
+                sector = excluded.sector,
+                sector_index_key = excluded.sector_index_key,
+                active = excluded.active,
+                updated_at = excluded.updated_at
+        """
+        async with self._db.transaction() as conn:
+            for inst in instruments:
+                await conn.execute(
+                    sql,
+                    (
+                        inst.instrument_key,
+                        inst.segment,
+                        inst.instrument_type,
+                        inst.exchange,
+                        inst.trading_symbol,
+                        inst.name,
+                        inst.isin,
+                        inst.underlying_symbol,
+                        inst.underlying_key,
+                        inst.expiry_date.isoformat() if inst.expiry_date else None,
+                        inst.lot_size,
+                        inst.tick_size,
+                        inst.sector,
+                        inst.sector_index_key,
+                        1 if inst.active else 0,
+                        now_iso,
+                    ),
+                )
+        return len(instruments)
+
+    async def get_instrument(self, instrument_key: str) -> Instrument | None:
+        """Fetch a single instrument by its instrument_key."""
+        row = await self._db.fetch_one(
+            "SELECT * FROM instruments WHERE instrument_key = ?",
+            (instrument_key,),
+        )
+        return _row_to_instrument(row) if row is not None else None
+
+    async def get_active_instruments(self, segment: str | None = None) -> list[Instrument]:
+        """Return active instruments, optionally filtered by segment."""
+        if segment is not None:
+            rows = await self._db.fetch_all(
+                "SELECT * FROM instruments WHERE active = 1 AND segment = ? ORDER BY trading_symbol",
+                (segment,),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                "SELECT * FROM instruments WHERE active = 1 ORDER BY segment, trading_symbol"
+            )
+        return [_row_to_instrument(row) for row in rows]
+
+    async def upsert_daily_baseline(self, baseline: dict[str, Any]) -> None:
+        """Insert or update a daily baseline record."""
+        if not isinstance(baseline, Mapping):
+            raise DataValidationError("baseline must be a dictionary.")
+
+        unknown = set(baseline.keys()) - _BASELINE_COLUMNS
+        if unknown:
+            raise DataValidationError(f"Unknown daily_baselines columns: {', '.join(sorted(unknown))}.")
+
+        instrument_key = baseline.get("instrument_key")
+        if not isinstance(instrument_key, str) or not instrument_key.strip():
+            raise DataValidationError("baseline.instrument_key must be a non-empty string.")
+
+        raw_trade_date = baseline.get("trade_date")
+        if isinstance(raw_trade_date, date) and not isinstance(raw_trade_date, datetime):
+            trade_date_iso = raw_trade_date.isoformat()
+        elif isinstance(raw_trade_date, str) and raw_trade_date.strip():
+            trade_date_iso = date.fromisoformat(raw_trade_date.strip()).isoformat()
+        else:
+            raise DataValidationError("baseline.trade_date must be a date or ISO date string.")
+
+        raw_updated_at = baseline.get("updated_at")
+        if raw_updated_at is None:
+            updated_at_iso = _format_aware_timestamp(now_ist())
+        elif isinstance(raw_updated_at, datetime):
+            updated_at_iso = _format_aware_timestamp(raw_updated_at)
+        elif isinstance(raw_updated_at, str) and raw_updated_at.strip():
+            updated_at_iso = _format_aware_timestamp(_parse_aware_timestamp(raw_updated_at.strip()))
+        else:
+            raise DataValidationError("baseline.updated_at must be a timezone-aware datetime or ISO string.")
+
+        is_complete = 1 if baseline.get("is_complete", False) else 0
+        values = [baseline.get(col) for col in _BASELINE_OPTIONAL_COLUMNS]
+
+        await self._db.execute(
+            """
+            INSERT INTO daily_baselines (
+                instrument_key, trade_date,
+                pdh, pdl, pdc, sma20_volume, ema20, ema50, sma200, atr14,
+                return20_pct, rs_vs_nifty20_pct, rs_vs_sector20_pct, previous_futures_oi,
+                is_complete, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(instrument_key, trade_date) DO UPDATE SET
+                pdh = excluded.pdh,
+                pdl = excluded.pdl,
+                pdc = excluded.pdc,
+                sma20_volume = excluded.sma20_volume,
+                ema20 = excluded.ema20,
+                ema50 = excluded.ema50,
+                sma200 = excluded.sma200,
+                atr14 = excluded.atr14,
+                return20_pct = excluded.return20_pct,
+                rs_vs_nifty20_pct = excluded.rs_vs_nifty20_pct,
+                rs_vs_sector20_pct = excluded.rs_vs_sector20_pct,
+                previous_futures_oi = excluded.previous_futures_oi,
+                is_complete = excluded.is_complete,
+                updated_at = excluded.updated_at
+            """,
+            (instrument_key, trade_date_iso, *values, is_complete, updated_at_iso),
+        )
+
+    async def get_daily_baseline(self, instrument_key: str, trade_date: date) -> dict[str, Any] | None:
+        """Fetch a daily baseline dictionary for the given instrument and date."""
+        row = await self._db.fetch_one(
+            "SELECT * FROM daily_baselines WHERE instrument_key = ? AND trade_date = ?",
+            (instrument_key, trade_date.isoformat()),
+        )
+        if row is None:
+            return None
+        result = dict(row)
+        result["is_complete"] = bool(result["is_complete"])
+        return result
+
+    async def insert_signal_if_new(self, signal: Signal) -> tuple[Signal | None, bool]:
+        """Insert a signal if its unique alert_key does not already exist.
+
+        Returns ``(signal, True)`` when inserted, or ``(None, False)`` when
+        skipped due to a duplicate ``alert_key``. Other integrity errors are re-raised.
+        """
+        alert_key = _build_alert_key(signal)
+        timestamp_iso = _format_aware_timestamp(signal.timestamp)
+        metadata_json = _serialize_json(signal.metadata, field_name="metadata")
+
+        try:
+            await self._db.execute(
+                """
+                INSERT INTO signals_log (
+                    id, timestamp, trading_day, section, symbol, instrument_key,
+                    direction, score, timeframe, entry_price, stop_loss, target_1,
+                    target_2, suggested_qty, metadata_json, status, graded_outcome,
+                    alert_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    signal.id,
+                    timestamp_iso,
+                    signal.trading_day.isoformat(),
+                    signal.section.value,
+                    signal.symbol,
+                    signal.instrument_key,
+                    signal.direction.value,
+                    float(signal.score),
+                    signal.timeframe,
+                    signal.entry_price,
+                    signal.stop_loss,
+                    signal.target_1,
+                    signal.target_2,
+                    signal.suggested_qty,
+                    metadata_json,
+                    signal.status.value,
+                    signal.graded_outcome.value if signal.graded_outcome else None,
+                    alert_key,
+                ),
+            )
+            return signal, True
+        except sqlite3.IntegrityError as exc:
+            if "unique constraint failed: signals_log.alert_key" in str(exc).lower():
+                return None, False
+            raise
+
+    async def update_signal_status(self, signal_id: int | str, status: str | SignalStatus) -> None:
+        """Update the lifecycle status of a persisted signal without deleting history."""
+        normalized_status = SignalStatus(_normalize_enum_value(status)).value
+        clause, value = _id_clause(signal_id)
+        cursor = await self._db.execute(
+            f"UPDATE signals_log SET status = ? WHERE {clause}",
+            (normalized_status, value),
+        )
+        if cursor.rowcount == 0:
+            raise DataValidationError(f"Signal not found for identifier: {signal_id}.")
+
+    async def get_signals(self, trading_day: date, section: str | None = None) -> list[Signal]:
+        """Return signals for a trading day, optionally filtered by section."""
+        if section is not None:
+            norm_section = Section(_normalize_enum_value(section)).value
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM signals_log
+                WHERE trading_day = ? AND section = ?
+                ORDER BY timestamp ASC, rowid ASC
+                """,
+                (trading_day.isoformat(), norm_section),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM signals_log
+                WHERE trading_day = ?
+                ORDER BY timestamp ASC, rowid ASC
+                """,
+                (trading_day.isoformat(),),
+            )
+        return [_row_to_signal(row) for row in rows]
+
+    async def create_active_trade(self, trade: ActiveTrade) -> int:
+        """Atomically insert an active trade and mark its source signal as TAKEN."""
+        legs_json = _serialize_legs(trade.legs)
+        taken_at_iso = _format_aware_timestamp(now_ist())
+
+        async with self._db.transaction() as conn:
+            cursor = await conn.execute(
+                """
+                INSERT INTO active_trades (
+                    id, signal_id, section, symbol, instrument_key, direction,
+                    product, entry_price, quantity, sector, stop_loss, target_1,
+                    target_2, legs_json, live_pnl, realized_pnl, trail_state,
+                    entry_price_source, status, taken_at, closed_at, exit_price
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade.id,
+                    trade.signal_id,
+                    trade.section.value,
+                    trade.symbol,
+                    trade.instrument_key,
+                    trade.direction.value,
+                    trade.product,
+                    trade.entry_price,
+                    trade.quantity,
+                    trade.sector,
+                    trade.stop_loss,
+                    trade.target_1,
+                    trade.target_2,
+                    legs_json,
+                    trade.live_pnl,
+                    trade.realized_pnl,
+                    trade.trail_state,
+                    None,
+                    trade.status.value,
+                    taken_at_iso,
+                    None,
+                    None,
+                ),
+            )
+            trade_rowid = cursor.lastrowid
+            if trade_rowid is None:
+                raise DataValidationError("Failed to determine inserted active_trades rowid.")
+
+            if trade.signal_id is not None:
+                update_cursor = await conn.execute(
+                    "UPDATE signals_log SET status = ? WHERE id = ?",
+                    (SignalStatus.TAKEN.value, trade.signal_id),
+                )
+                if update_cursor.rowcount != 1:
+                    raise DataValidationError(
+                        f"Referenced signal '{trade.signal_id}' was not found; rolling back trade creation."
+                    )
+
+            return int(trade_rowid)
+
+    async def get_active_trades(self, section: str | None = None) -> list[ActiveTrade]:
+        """Return currently OPEN trades, optionally filtered by section."""
+        if section is not None:
+            norm_section = Section(_normalize_enum_value(section)).value
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM active_trades
+                WHERE status = ? AND section = ?
+                ORDER BY taken_at ASC, rowid ASC
+                """,
+                (TradeStatus.OPEN.value, norm_section),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM active_trades
+                WHERE status = ?
+                ORDER BY taken_at ASC, rowid ASC
+                """,
+                (TradeStatus.OPEN.value,),
+            )
+        return [_row_to_active_trade(row) for row in rows]
+
+    async def update_trade_pnl(self, trade_id: int | str, live_pnl: float) -> None:
+        """Update live unrealized PnL for an active trade."""
+        numeric_pnl = _validate_finite_number("live_pnl", live_pnl)
+        clause, value = _id_clause(trade_id)
+        cursor = await self._db.execute(
+            f"UPDATE active_trades SET live_pnl = ? WHERE {clause}",
+            (numeric_pnl, value),
+        )
+        if cursor.rowcount == 0:
+            raise DataValidationError(f"Active trade not found for identifier: {trade_id}.")
+
+    async def update_trade(self, trade_id: int | str, updates: dict[str, Any]) -> None:
+        """Update validated columns of an active trade using parameterized SQL."""
+        if not isinstance(updates, Mapping) or not updates:
+            raise DataValidationError("updates must be a non-empty dictionary.")
+
+        prepared: dict[str, Any] = {}
+        for key, raw_value in updates.items():
+            if key == "legs":
+                prepared["legs_json"] = _serialize_legs(raw_value)
+                continue
+            if key not in _ALLOWED_TRADE_UPDATE_COLUMNS:
+                raise DataValidationError(f"Disallowed active_trades update column: {key}.")
+
+            if isinstance(raw_value, StrEnum):
+                prepared[key] = raw_value.value
+            elif isinstance(raw_value, datetime):
+                prepared[key] = _format_aware_timestamp(raw_value)
+            elif isinstance(raw_value, date):
+                prepared[key] = raw_value.isoformat()
+            elif key == "legs_json" and isinstance(raw_value, list):
+                prepared[key] = _serialize_json(raw_value, field_name="legs_json")
+            elif key in ("live_pnl", "realized_pnl"):
+                prepared[key] = _validate_finite_number(key, raw_value)
+            elif key in ("entry_price", "stop_loss", "target_1", "target_2", "exit_price") and raw_value is not None:
+                numeric = _validate_finite_number(key, raw_value)
+                if numeric <= 0:
+                    raise DataValidationError(f"{key} must be positive.")
+                prepared[key] = numeric
+            else:
+                prepared[key] = raw_value
+
+        set_sql = ", ".join(f"{col} = ?" for col in prepared)
+        clause, id_value = _id_clause(trade_id)
+        params = (*prepared.values(), id_value)
+        cursor = await self._db.execute(
+            f"UPDATE active_trades SET {set_sql} WHERE {clause}",
+            params,
+        )
+        if cursor.rowcount == 0:
+            raise DataValidationError(f"Active trade not found for identifier: {trade_id}.")
+
+    async def get_sector_position_count(self, sector: str) -> int:
+        """Count OPEN active trades belonging to the given sector."""
+        row = await self._db.fetch_one(
+            "SELECT COUNT(*) FROM active_trades WHERE sector = ? AND status = ?",
+            (sector, TradeStatus.OPEN.value),
+        )
+        return int(row[0]) if row is not None else 0
+
+    async def mute_symbol(self, trading_day: date, section: str, symbol: str, reason: str) -> None:
+        """Persist a symbol mute for a trading day and section."""
+        norm_section = Section(_normalize_enum_value(section)).value
+        norm_symbol = symbol.strip().upper()
+        if not norm_symbol:
+            raise DataValidationError("symbol must not be empty.")
+        created_at = _format_aware_timestamp(now_ist())
+        await self._db.execute(
+            """
+            INSERT INTO muted_symbols (trading_day, section, symbol, reason, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(trading_day, section, symbol) DO UPDATE SET
+                reason = excluded.reason,
+                created_at = excluded.created_at
+            """,
+            (trading_day.isoformat(), norm_section, norm_symbol, reason, created_at),
+        )
+
+    async def is_symbol_muted(self, trading_day: date, section: str, symbol: str) -> bool:
+        """Return True if the symbol is muted for the given trading day and section."""
+        norm_section = Section(_normalize_enum_value(section)).value
+        norm_symbol = symbol.strip().upper()
+        row = await self._db.fetch_one(
+            """
+            SELECT 1 FROM muted_symbols
+            WHERE trading_day = ? AND section = ? AND symbol = ?
+            LIMIT 1
+            """,
+            (trading_day.isoformat(), norm_section, norm_symbol),
+        )
+        return row is not None
+
+    async def set_daily_control(
+        self,
+        trading_day: date,
+        mute_all: bool | None = None,
+        daily_loss_locked: bool | None = None,
+    ) -> None:
+        """Upsert daily control flags, preserving omitted (None) flags."""
+        day_iso = trading_day.isoformat()
+        updated_at = _format_aware_timestamp(now_ist())
+
+        async with self._db.transaction() as conn:
+            async with conn.execute(
+                "SELECT mute_all, daily_loss_locked FROM daily_controls WHERE trading_day = ?",
+                (day_iso,),
+            ) as cursor:
+                existing = await cursor.fetchone()
+
+            next_mute_all = (
+                bool(mute_all)
+                if mute_all is not None
+                else (bool(existing["mute_all"]) if existing is not None else False)
+            )
+            next_loss_locked = (
+                bool(daily_loss_locked)
+                if daily_loss_locked is not None
+                else (bool(existing["daily_loss_locked"]) if existing is not None else False)
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO daily_controls (trading_day, mute_all, daily_loss_locked, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(trading_day) DO UPDATE SET
+                    mute_all = excluded.mute_all,
+                    daily_loss_locked = excluded.daily_loss_locked,
+                    updated_at = excluded.updated_at
+                """,
+                (day_iso, 1 if next_mute_all else 0, 1 if next_loss_locked else 0, updated_at),
+            )
+
+    async def get_daily_control(self, trading_day: date) -> dict[str, Any]:
+        """Return daily control flags for a trading day (defaults when absent)."""
+        day_iso = trading_day.isoformat()
+        row = await self._db.fetch_one(
+            "SELECT trading_day, mute_all, daily_loss_locked, updated_at FROM daily_controls WHERE trading_day = ?",
+            (day_iso,),
+        )
+        if row is None:
+            return {
+                "trading_day": day_iso,
+                "mute_all": False,
+                "daily_loss_locked": False,
+                "updated_at": None,
+            }
+        return {
+            "trading_day": row["trading_day"],
+            "mute_all": bool(row["mute_all"]),
+            "daily_loss_locked": bool(row["daily_loss_locked"]),
+            "updated_at": row["updated_at"],
+        }
+
+    async def save_iv_snapshot(
+        self,
+        underlying_key: str,
+        expiry_date: date,
+        snapshot_date: date,
+        atm_iv: float,
+    ) -> None:
+        """Upsert an ATM implied volatility snapshot."""
+        numeric_iv = _validate_finite_number("atm_iv", atm_iv)
+        if numeric_iv < 0:
+            raise DataValidationError("atm_iv cannot be negative.")
+        created_at = _format_aware_timestamp(now_ist())
+        await self._db.execute(
+            """
+            INSERT INTO option_iv_history (
+                underlying_key, expiry_date, snapshot_date, atm_iv, created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(underlying_key, expiry_date, snapshot_date) DO UPDATE SET
+                atm_iv = excluded.atm_iv,
+                created_at = excluded.created_at
+            """,
+            (
+                underlying_key,
+                expiry_date.isoformat(),
+                snapshot_date.isoformat(),
+                numeric_iv,
+                created_at,
+            ),
+        )
+
+    async def get_iv_history(
+        self,
+        underlying_key: str,
+        expiry_date: date,
+        limit: int = 252,
+    ) -> list[float]:
+        """Return up to ``limit`` most recent ATM IV values ordered chronologically (oldest to newest)."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise DataValidationError("limit must be a positive integer.")
+        rows = await self._db.fetch_all(
+            """
+            SELECT atm_iv FROM option_iv_history
+            WHERE underlying_key = ? AND expiry_date = ?
+            ORDER BY snapshot_date DESC
+            LIMIT ?
+            """,
+            (underlying_key, expiry_date.isoformat(), limit),
+        )
+        return [float(row["atm_iv"]) for row in reversed(rows)]
+
+    async def save_futures_oi(
+        self,
+        instrument_key: str,
+        symbol: str,
+        expiry_date: date,
+        trading_day: date,
+        closing_price: float,
+        open_interest: float,
+    ) -> None:
+        """Upsert end-of-day futures closing price and open interest."""
+        price = _validate_finite_number("closing_price", closing_price)
+        if price <= 0:
+            raise DataValidationError("closing_price must be positive.")
+        oi_val = _validate_finite_number("open_interest", open_interest)
+        if oi_val < 0:
+            raise DataValidationError("open_interest cannot be negative.")
+        stored_oi: int | float = int(oi_val) if oi_val.is_integer() else oi_val
+        created_at = _format_aware_timestamp(now_ist())
+        await self._db.execute(
+            """
+            INSERT INTO futures_oi_history (
+                symbol, instrument_key, expiry_date, trading_day,
+                closing_price, open_interest, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(instrument_key, trading_day) DO UPDATE SET
+                symbol = excluded.symbol,
+                expiry_date = excluded.expiry_date,
+                closing_price = excluded.closing_price,
+                open_interest = excluded.open_interest,
+                created_at = excluded.created_at
+            """,
+            (
+                symbol,
+                instrument_key,
+                expiry_date.isoformat(),
+                trading_day.isoformat(),
+                price,
+                stored_oi,
+                created_at,
+            ),
+        )
+
+    async def start_job(self, job_name: str, run_key: str) -> int | None:
+        """Record the start of a job run; return None if ``run_key`` already exists."""
+        if not job_name.strip() or not run_key.strip():
+            raise DataValidationError("job_name and run_key must be non-empty strings.")
+        job_id = f"job-{uuid4().hex}"
+        started_at = _format_aware_timestamp(now_ist())
+        try:
+            cursor = await self._db.execute(
+                """
+                INSERT INTO job_runs (id, job_name, run_key, status, started_at, detail_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (job_id, job_name.strip(), run_key.strip(), "RUNNING", started_at, "{}"),
+            )
+            return int(cursor.lastrowid) if cursor.lastrowid is not None else None
+        except sqlite3.IntegrityError as exc:
+            if "unique constraint failed: job_runs.run_key" in str(exc).lower():
+                return None
+            raise
+
+    async def finish_job(
+        self,
+        job_id: int | str,
+        status: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        """Mark a job run finished with status and JSON-serialized details."""
+        if not status.strip():
+            raise DataValidationError("status must be a non-empty string.")
+        finished_at = _format_aware_timestamp(now_ist())
+        detail_json = _serialize_json(details if details is not None else {}, field_name="details")
+        clause, value = _id_clause(job_id)
+        cursor = await self._db.execute(
+            f"UPDATE job_runs SET status = ?, finished_at = ?, detail_json = ? WHERE {clause}",
+            (status.strip(), finished_at, detail_json, value),
+        )
+        if cursor.rowcount == 0:
+            raise DataValidationError(f"Job run not found for identifier: {job_id}.")
