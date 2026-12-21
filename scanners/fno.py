@@ -1,0 +1,848 @@
+"""F&O options and hedged futures scanner across four volatility/OI regimes."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections.abc import Awaitable, Callable
+from datetime import date, datetime, time
+from typing import Any
+from uuid import uuid4
+
+from common.clock import is_weekday, now_ist, to_ist
+from common.errors import DataValidationError, UpstoxAPIError
+from common.models import Direction, Instrument, Section, Signal, SignalStatus
+from config import Settings
+from risk.portfolio import PortfolioRiskManager
+from risk.sizing import calculate_defined_strategy_max_loss, calculate_option_quantity
+from storage.repositories import ScannerRepository
+from upstox.options import get_option_chain, get_option_contracts
+from upstox.rest_client import UpstoxRestClient
+
+logger = logging.getLogger(__name__)
+
+_FNO_START = time(9, 20)
+_FNO_END = time(15, 0)
+_MIN_IV_HISTORY_OBS = 20
+_MAX_IV_HISTORY_OBS = 252
+_MIN_ROLLOVER_HISTORY_MONTHS = 3
+
+REGIME_BREAKOUT = "STRONG_DIRECTIONAL_BREAKOUT"
+REGIME_HIGH_IV = "HIGH_IV"
+REGIME_RANGE_EXPIRY = "RANGE_BOUND_EXPIRY_DECAY"
+REGIME_HEDGING = "INSTITUTIONAL_HEDGING"
+REGIME_NONE = "NONE"
+
+
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _positive_float(value: Any) -> float | None:
+    numeric = _finite_float(value)
+    return numeric if numeric is not None and numeric > 0 else None
+
+
+def calculate_rollover_percent(front_month_oi: float, next_month_oi: float) -> float | None:
+    """Compute ``next_month_oi / (front_month_oi + next_month_oi) * 100``."""
+    front = _finite_float(front_month_oi)
+    nxt = _finite_float(next_month_oi)
+    if front is None or nxt is None or front < 0 or nxt < 0:
+        return None
+    total = front + nxt
+    if total <= 0:
+        return None
+    return (nxt / total) * 100.0
+
+
+def _order_legs_buy_first(legs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order execution sequence so all BUY hedge legs always precede SELL legs."""
+    ordered = sorted(
+        legs,
+        key=lambda leg: (0 if leg["side"] == "BUY" else 1, leg["instrument_type"], leg.get("strike_price") or 0.0),
+    )
+    return [{**leg, "execution_order": idx} for idx, leg in enumerate(ordered, start=1)]
+
+
+def _extract_atm_iv(option_chain: list[dict[str, Any]], spot: float) -> float | None:
+    """Estimate near-ATM IV from valid chain entries closest to ``spot``."""
+    candidates: list[tuple[float, float]] = []
+    for opt in option_chain:
+        strike = _positive_float(opt.get("strike_price"))
+        iv = _finite_float((opt.get("option_greeks") or {}).get("iv"))
+        if strike is not None and iv is not None and iv > 0:
+            candidates.append((abs(strike - spot), iv))
+    if not candidates:
+        return None
+    min_dist = min(dist for dist, _ in candidates)
+    atm_ivs = [iv for dist, iv in candidates if dist == min_dist]
+    return sum(atm_ivs) / len(atm_ivs)
+
+
+def _has_nearby_oi_writing(option_chain: list[dict[str, Any]], spot: float) -> bool:
+    """Return True if nearby strikes show positive OI additions (writing evidence)."""
+    for opt in option_chain:
+        strike = _positive_float(opt.get("strike_price"))
+        md = opt.get("market_data") or {}
+        oi = _finite_float(md.get("oi"))
+        prev_oi = _finite_float(md.get("prev_oi"))
+        if strike is None or oi is None or prev_oi is None:
+            continue
+        if abs(strike - spot) / spot <= 0.05 and (oi - prev_oi) > 0:
+            return True
+    return False
+
+
+class FNOScanner:
+    """Polls option chains and futures context to generate defined-risk F&O signals.
+
+    Strictly advisory: builds sequenced BUY-first leg baskets for manual
+    execution on Zerodha; never submits broker orders.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        repository: ScannerRepository,
+        risk_manager: PortfolioRiskManager,
+        rest_client: UpstoxRestClient | None = None,
+        *,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool = True,
+        india_vix_provider: Callable[[], Awaitable[float | None]] | None = None,
+        futures_state_provider: Callable[[Instrument], dict[str, Any]] | None = None,
+        market_context_provider: Callable[[Instrument], dict[str, Any]] | None = None,
+        option_contracts_fetcher: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+        option_chain_fetcher: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+        clock: Callable[[], datetime] = now_ist,
+    ) -> None:
+        if not (180 <= settings.fno_poll_interval_seconds <= 300):
+            raise DataValidationError(
+                "fno_poll_interval_seconds must be configured between 180 (3m) and 300 (5m) seconds."
+            )
+
+        self._settings = settings
+        self._repo = repository
+        self._risk_manager = risk_manager
+        self._rest_client = rest_client
+        self._banned_symbols = frozenset(s.strip().upper() for s in (banned_symbols or ()))
+        self._fno_enabled = fno_enabled
+        self._india_vix_provider = india_vix_provider
+        self._futures_state_provider = futures_state_provider
+        self._market_context_provider = market_context_provider
+        self._contracts_fetcher = option_contracts_fetcher or get_option_contracts
+        self._chain_fetcher = option_chain_fetcher or get_option_chain
+        self._clock = clock
+
+    def _is_within_trading_window(self, current_ist: datetime) -> bool:
+        if not is_weekday(current_ist.date()):
+            return False
+        t = current_ist.timetz().replace(tzinfo=None)
+        return _FNO_START <= t <= _FNO_END
+
+    def _is_banned(self, underlying: Instrument) -> bool:
+        # Stock bans never apply to unrelated index options.
+        if underlying.segment == "NSE_INDEX":
+            return False
+        if not self._fno_enabled:
+            return True
+        return underlying.trading_symbol.strip().upper() in self._banned_symbols
+
+    def calculate_pcr(self, option_chain: list[dict[str, Any]]) -> float:
+        """Compute Put-Call Ratio by total OI; returns NaN when call OI is zero/missing."""
+        put_oi = 0.0
+        call_oi = 0.0
+        for opt in option_chain:
+            opt_type = str(opt.get("instrument_type") or "").strip().upper()
+            oi = _finite_float((opt.get("market_data") or {}).get("oi"))
+            if oi is None or oi < 0:
+                continue
+            if opt_type == "PE":
+                put_oi += oi
+            elif opt_type == "CE":
+                call_oi += oi
+        if call_oi <= 0:
+            return float("nan")
+        return put_oi / call_oi
+
+    def calculate_oi_walls(self, option_chain: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compute max Call OI resistance wall, max Put OI support wall, and OI changes."""
+        call_by_strike: dict[float, float] = {}
+        put_by_strike: dict[float, float] = {}
+        call_oi_change = 0.0
+        put_oi_change = 0.0
+
+        for opt in option_chain:
+            opt_type = str(opt.get("instrument_type") or "").strip().upper()
+            strike = _positive_float(opt.get("strike_price"))
+            md = opt.get("market_data") or {}
+            oi = _finite_float(md.get("oi"))
+            prev_oi = _finite_float(md.get("prev_oi"))
+            if strike is None or oi is None or oi < 0:
+                continue
+
+            if opt_type == "CE":
+                call_by_strike[strike] = call_by_strike.get(strike, 0.0) + oi
+                if prev_oi is not None and prev_oi >= 0:
+                    call_oi_change += oi - prev_oi
+            elif opt_type == "PE":
+                put_by_strike[strike] = put_by_strike.get(strike, 0.0) + oi
+                if prev_oi is not None and prev_oi >= 0:
+                    put_oi_change += oi - prev_oi
+
+        max_call_strike = max(call_by_strike, key=call_by_strike.__getitem__) if call_by_strike else None
+        max_put_strike = max(put_by_strike, key=put_by_strike.__getitem__) if put_by_strike else None
+
+        return {
+            "max_call_oi_strike": max_call_strike,
+            "max_call_oi": call_by_strike[max_call_strike] if max_call_strike is not None else None,
+            "max_put_oi_strike": max_put_strike,
+            "max_put_oi": put_by_strike[max_put_strike] if max_put_strike is not None else None,
+            "call_oi_change": call_oi_change,
+            "put_oi_change": put_oi_change,
+        }
+
+    def calculate_iv_rank(self, current_iv: float, historical_iv: list[float]) -> float | None:
+        """Calculate IV Rank over up to 252 observations; requires >= 20 valid samples."""
+        curr = _finite_float(current_iv)
+        if curr is None or curr < 0:
+            return None
+
+        valid = [v for raw in historical_iv[-_MAX_IV_HISTORY_OBS:] if (v := _finite_float(raw)) is not None and v >= 0]
+        if len(valid) < _MIN_IV_HISTORY_OBS:
+            return None
+
+        iv_min = min(valid)
+        iv_max = max(valid)
+        if iv_max == iv_min:
+            return None
+
+        rank = ((curr - iv_min) / (iv_max - iv_min)) * 100.0
+        return max(0.0, min(100.0, rank))
+
+    def validate_option_liquidity(self, option: dict[str, Any], *, require_greeks: bool = True) -> bool:
+        """Hard option-leg liquidity filter rejecting illiquid or incomplete quotes."""
+        md = option.get("market_data")
+        if not isinstance(md, dict):
+            return False
+
+        ltp = _positive_float(md.get("ltp"))
+        bid = _positive_float(md.get("bid_price"))
+        ask = _positive_float(md.get("ask_price"))
+        volume = _finite_float(md.get("volume"))
+
+        if ltp is None or bid is None or ask is None or volume is None:
+            return False
+        if ask < bid:
+            return False
+        if ((ask - bid) / ltp) > self._settings.fno_bid_ask_spread_limit_pct:
+            return False
+        if volume < self._settings.fno_min_option_volume:
+            return False
+
+        if require_greeks:
+            greeks = option.get("option_greeks")
+            if not isinstance(greeks, dict):
+                return False
+            delta = _finite_float(greeks.get("delta"))
+            if delta is None or not (-1.0 <= delta <= 1.0):
+                return False
+
+        return True
+
+    def classify_regime(self, market_data: dict[str, Any]) -> str:
+        """Classify the underlying into one of the four defined F&O regimes."""
+        pcr = _finite_float(market_data.get("pcr"))
+        spot = _positive_float(market_data.get("spot"))
+        india_vix = _finite_float(market_data.get("india_vix"))
+        iv_rank = _finite_float(market_data.get("iv_rank"))
+        fut_oi_change = _finite_float(market_data.get("futures_oi_change"))
+        level_breakout = bool(market_data.get("level_breakout", False))
+        oi_writing = bool(market_data.get("oi_writing_evidence", False))
+        is_expiry_day = bool(market_data.get("is_expiry_day", False))
+        max_call_strike = _positive_float(market_data.get("max_call_oi_strike"))
+        max_put_strike = _positive_float(market_data.get("max_put_oi_strike"))
+
+        is_high_iv = (
+            (india_vix is not None and india_vix > self._settings.fno_high_iv_vix_threshold)
+            or (iv_rank is not None and iv_rank > self._settings.fno_iv_rank_threshold)
+        )
+
+        # Regime 1: Strong directional breakout (low/moderate IV)
+        if (
+            not is_high_iv
+            and fut_oi_change is not None
+            and fut_oi_change > 0
+            and level_breakout
+            and pcr is not None
+            and (pcr > self._settings.fno_pcr_bullish or pcr < self._settings.fno_pcr_bearish)
+        ):
+            return REGIME_BREAKOUT
+
+        # Regime 2: High IV with OI writing evidence
+        if is_high_iv and oi_writing:
+            return REGIME_HIGH_IV
+
+        # Regime 3: Range-bound / actual contract expiry day
+        if (
+            is_expiry_day
+            and spot is not None
+            and max_put_strike is not None
+            and max_call_strike is not None
+            and max_put_strike <= spot <= max_call_strike
+            and pcr is not None
+            and 0.95 <= pcr <= 1.05
+        ):
+            return REGIME_RANGE_EXPIRY
+
+        # Regime 4: Institutional hedging / positional rollover (requires >= 3 prior rollovers)
+        preceding_rollovers = market_data.get("preceding_rollovers")
+        front_oi = _finite_float(market_data.get("front_month_oi"))
+        next_oi = _finite_float(market_data.get("next_month_oi"))
+        multi_session_buildup = bool(market_data.get("multi_session_buildup", False))
+        if (
+            multi_session_buildup
+            and front_oi is not None
+            and next_oi is not None
+            and front_oi > 0
+            and next_oi > 0
+            and isinstance(preceding_rollovers, list)
+            and len(preceding_rollovers) >= _MIN_ROLLOVER_HISTORY_MONTHS
+        ):
+            recent_three = [v for r in preceding_rollovers[-3:] if (v := _finite_float(r)) is not None]
+            rollover_pct = calculate_rollover_percent(front_oi, next_oi)
+            if (
+                len(recent_three) == _MIN_ROLLOVER_HISTORY_MONTHS
+                and rollover_pct is not None
+                and rollover_pct > (sum(recent_three) / 3.0)
+            ):
+                return REGIME_HEDGING
+
+        return REGIME_NONE
+
+    def select_strategy(self, regime: str, market_data: dict[str, Any]) -> dict[str, Any] | None:
+        """Select a defined-risk strategy specification for the given regime."""
+        pcr = _finite_float(market_data.get("pcr"))
+
+        if regime == REGIME_BREAKOUT:
+            if pcr is None:
+                return None
+            if pcr > self._settings.fno_pcr_bullish:
+                direction = Direction.BULLISH
+                opt_type = "CE"
+                name = "BULL_CALL_SPREAD" if market_data.get("use_debit_spread") else "LONG_CALL"
+            elif pcr < self._settings.fno_pcr_bearish:
+                direction = Direction.BEARISH
+                opt_type = "PE"
+                name = "BEAR_PUT_SPREAD" if market_data.get("use_debit_spread") else "LONG_PUT"
+            else:
+                return None
+
+            specs = [
+                {
+                    "role": "PRIMARY",
+                    "instrument_type": opt_type,
+                    "side": "BUY",
+                    "target_delta": 0.60,
+                    "min_delta": 0.55,
+                    "max_delta": 0.65,
+                }
+            ]
+            if market_data.get("use_debit_spread"):
+                specs.append(
+                    {
+                        "role": "HEDGE_SHORT",
+                        "instrument_type": opt_type,
+                        "side": "SELL",
+                        "target_delta": 0.25,
+                        "min_delta": 0.15,
+                        "max_delta": 0.35,
+                    }
+                )
+            return {"name": name, "regime": regime, "direction": direction, "leg_specs": specs}
+
+        if regime == REGIME_HIGH_IV:
+            explicit_dir = market_data.get("direction")
+            if isinstance(explicit_dir, Direction):
+                direction = explicit_dir
+            elif pcr is not None and pcr >= 1.0:
+                direction = Direction.BULLISH
+            else:
+                direction = Direction.BEARISH
+
+            if direction == Direction.BULLISH:
+                name = "BULL_PUT_CREDIT_SPREAD"
+                opt_type = "PE"
+            else:
+                name = "BEAR_CALL_CREDIT_SPREAD"
+                opt_type = "CE"
+
+            return {
+                "name": name,
+                "regime": regime,
+                "direction": direction,
+                "leg_specs": [
+                    {
+                        "role": "SHORT_CREDIT",
+                        "instrument_type": opt_type,
+                        "side": "SELL",
+                        "target_delta": 0.275,
+                        "min_delta": 0.20,
+                        "max_delta": 0.35,
+                    },
+                    {
+                        "role": "WING_HEDGE",
+                        "instrument_type": opt_type,
+                        "side": "BUY",
+                        "target_delta": 0.10,
+                        "min_delta": 0.03,
+                        "max_delta": 0.18,
+                    },
+                ],
+            }
+
+        if regime == REGIME_RANGE_EXPIRY:
+            return {
+                "name": "IRON_CONDOR",
+                "regime": regime,
+                "direction": Direction.BULLISH,
+                "leg_specs": [
+                    {
+                        "role": "PUT_WING",
+                        "instrument_type": "PE",
+                        "side": "BUY",
+                        "target_delta": 0.08,
+                        "min_delta": 0.02,
+                        "max_delta": 0.15,
+                    },
+                    {
+                        "role": "PUT_SHORT",
+                        "instrument_type": "PE",
+                        "side": "SELL",
+                        "target_delta": 0.20,
+                        "min_delta": 0.12,
+                        "max_delta": 0.30,
+                    },
+                    {
+                        "role": "CALL_SHORT",
+                        "instrument_type": "CE",
+                        "side": "SELL",
+                        "target_delta": 0.20,
+                        "min_delta": 0.12,
+                        "max_delta": 0.30,
+                    },
+                    {
+                        "role": "CALL_WING",
+                        "instrument_type": "CE",
+                        "side": "BUY",
+                        "target_delta": 0.08,
+                        "min_delta": 0.02,
+                        "max_delta": 0.15,
+                    },
+                ],
+            }
+
+        if regime == REGIME_HEDGING:
+            preceding_rollovers = market_data.get("preceding_rollovers")
+            if not isinstance(preceding_rollovers, list) or len(preceding_rollovers) < _MIN_ROLLOVER_HISTORY_MONTHS:
+                return None
+            fut_price_change = _finite_float(market_data.get("futures_price_change")) or 0.0
+            direction = Direction.BULLISH if fut_price_change >= 0 else Direction.BEARISH
+            if direction == Direction.BULLISH:
+                name = "PROTECTIVE_PUT_FUTURES"
+                opt_type = "PE"
+                fut_side = "BUY"
+            else:
+                name = "PROTECTIVE_CALL_FUTURES"
+                opt_type = "CE"
+                fut_side = "SELL"
+
+            return {
+                "name": name,
+                "regime": regime,
+                "direction": direction,
+                "futures_leg": {
+                    "instrument_key": market_data.get("futures_instrument_key"),
+                    "trading_symbol": market_data.get("futures_symbol"),
+                    "entry_price": market_data.get("futures_ltp"),
+                    "side": fut_side,
+                    "instrument_type": "FUT",
+                    "expiry": market_data.get("expiry"),
+                },
+                "leg_specs": [
+                    {
+                        "role": "PROTECTIVE_OPTION",
+                        "instrument_type": opt_type,
+                        "side": "BUY",
+                        "target_delta": 0.20,
+                        "min_delta": 0.10,
+                        "max_delta": 0.35,
+                    }
+                ],
+            }
+
+        return None
+
+    def _pick_by_delta(
+        self,
+        liquid_chain: list[dict[str, Any]],
+        spec: dict[str, Any],
+        used_keys: set[str],
+    ) -> dict[str, Any] | None:
+        opt_type = spec["instrument_type"]
+        target = float(spec["target_delta"])
+        min_d = float(spec["min_delta"])
+        max_d = float(spec["max_delta"])
+
+        matches: list[tuple[float, dict[str, Any]]] = []
+        for opt in liquid_chain:
+            if opt.get("instrument_key") in used_keys:
+                continue
+            if str(opt.get("instrument_type") or "").upper() != opt_type:
+                continue
+            delta = _finite_float((opt.get("option_greeks") or {}).get("delta"))
+            if delta is None:
+                continue
+            abs_delta = abs(delta)
+            if not (min_d <= abs_delta <= max_d):
+                continue
+            matches.append((abs(abs_delta - target), opt))
+
+        if not matches:
+            return None
+        matches.sort(key=lambda pair: (pair[0], pair[1].get("strike_price") or 0.0))
+        return matches[0][1]
+
+    def build_option_legs(
+        self,
+        strategy: dict[str, Any],
+        option_chain: list[dict[str, Any]],
+        lot_size: int,
+    ) -> list[dict[str, Any]]:
+        """Select liquid option legs by delta and return them ordered BUY before SELL."""
+        if not isinstance(lot_size, int) or isinstance(lot_size, bool) or lot_size <= 0:
+            raise DataValidationError("lot_size must be a positive integer.")
+
+        liquid_chain = [opt for opt in option_chain if self.validate_option_liquidity(opt, require_greeks=True)]
+        if not liquid_chain:
+            return []
+
+        built: list[dict[str, Any]] = []
+        used_keys: set[str] = set()
+        expiries: set[str] = set()
+
+        for spec in strategy.get("leg_specs", ()):
+            picked = self._pick_by_delta(liquid_chain, spec, used_keys)
+            if picked is None:
+                # Never fall back to an illiquid or unhedged partial basket.
+                return []
+            used_keys.add(picked["instrument_key"])
+            exp = str(picked.get("expiry") or "")
+            if exp:
+                expiries.add(exp)
+
+            md = picked["market_data"]
+            greeks = picked["option_greeks"]
+            built.append(
+                {
+                    "instrument_key": picked["instrument_key"],
+                    "trading_symbol": picked.get("trading_symbol") or picked["instrument_key"],
+                    "expiry": exp,
+                    "strike_price": float(picked["strike_price"]),
+                    "instrument_type": str(picked["instrument_type"]).upper(),
+                    "option_type": str(picked["instrument_type"]).upper(),
+                    "side": spec["side"],
+                    "role": spec.get("role"),
+                    "delta": float(greeks["delta"]),
+                    "iv": _finite_float(greeks.get("iv")),
+                    "ltp": float(md["ltp"]),
+                    "entry_price": float(md["ltp"]),
+                    "bid_price": float(md["bid_price"]),
+                    "ask_price": float(md["ask_price"]),
+                    "volume": int(md["volume"]),
+                    "oi": int(md["oi"]),
+                    "prev_oi": int(md["prev_oi"]) if md.get("prev_oi") is not None else None,
+                    "lot_size": lot_size,
+                    "quantity": lot_size,
+                }
+            )
+
+        # Enforce single expiry across all option legs in multi-leg strategies.
+        if len(expiries) > 1:
+            return []
+
+        # Include hedged futures leg when Regime 4 is selected.
+        fut_spec = strategy.get("futures_leg")
+        if isinstance(fut_spec, dict):
+            fut_price = _positive_float(fut_spec.get("entry_price"))
+            fut_key = fut_spec.get("instrument_key")
+            if fut_price is None or not fut_key:
+                return []
+            built.append(
+                {
+                    "instrument_key": str(fut_key),
+                    "trading_symbol": str(fut_spec.get("trading_symbol") or fut_key),
+                    "expiry": str(fut_spec.get("expiry") or ""),
+                    "strike_price": None,
+                    "instrument_type": "FUT",
+                    "option_type": None,
+                    "side": fut_spec["side"],
+                    "role": "FUTURES",
+                    "delta": 1.0 if fut_spec["side"] == "BUY" else -1.0,
+                    "iv": None,
+                    "ltp": fut_price,
+                    "entry_price": fut_price,
+                    "bid_price": None,
+                    "ask_price": None,
+                    "volume": None,
+                    "oi": None,
+                    "prev_oi": None,
+                    "lot_size": lot_size,
+                    "quantity": lot_size,
+                }
+            )
+
+        # Verify proper Iron Condor / spread strike geometry (no inverted spreads).
+        name = strategy.get("name", "")
+        if name == "IRON_CONDOR":
+            by_role = {leg["role"]: leg["strike_price"] for leg in built}
+            if not (by_role["PUT_WING"] < by_role["PUT_SHORT"] < by_role["CALL_SHORT"] < by_role["CALL_WING"]):
+                return []
+        elif name == "BULL_CALL_SPREAD":
+            by_role = {leg["role"]: leg["strike_price"] for leg in built}
+            if not (by_role["PRIMARY"] < by_role["HEDGE_SHORT"]):
+                return []
+        elif name == "BEAR_PUT_SPREAD":
+            by_role = {leg["role"]: leg["strike_price"] for leg in built}
+            if not (by_role["PRIMARY"] > by_role["HEDGE_SHORT"]):
+                return []
+        elif name == "BULL_PUT_CREDIT_SPREAD":
+            by_role = {leg["role"]: leg["strike_price"] for leg in built}
+            if not (by_role["WING_HEDGE"] < by_role["SHORT_CREDIT"]):
+                return []
+        elif name == "BEAR_CALL_CREDIT_SPREAD":
+            by_role = {leg["role"]: leg["strike_price"] for leg in built}
+            if not (by_role["SHORT_CREDIT"] < by_role["WING_HEDGE"]):
+                return []
+
+        return _order_legs_buy_first(built)
+
+    async def scan_underlying(self, underlying: Instrument, expiry_date: date) -> Signal | None:
+        """Scan one underlying/expiry, persist IV snapshot, and emit a sized Signal if valid."""
+        current_ist = to_ist(self._clock())
+        trading_day = current_ist.date()
+        if not self._is_within_trading_window(current_ist):
+            return None
+        if self._is_banned(underlying):
+            return None
+        if await self._risk_manager.should_suppress_signal(Section.FNO):
+            return None
+
+        symbol_upper = underlying.trading_symbol.strip().upper()
+        daily_control = await self._repo.get_daily_control(trading_day)
+        if daily_control.get("mute_all"):
+            return None
+        if await self._repo.is_symbol_muted(trading_day, Section.FNO.value, symbol_upper):
+            return None
+
+        if self._rest_client is None and self._chain_fetcher is get_option_chain:
+            raise DataValidationError("rest_client or option_chain_fetcher is required.")
+
+        option_chain = await self._chain_fetcher(
+            self._rest_client, underlying.instrument_key, expiry_date.isoformat()
+        )
+        if not option_chain:
+            return None
+
+        fut_state = self._futures_state_provider(underlying) if self._futures_state_provider else {}
+        ctx = self._market_context_provider(underlying) if self._market_context_provider else {}
+
+        spot = _positive_float(ctx.get("spot") or fut_state.get("spot") or fut_state.get("ltp"))
+        if spot is None:
+            return None
+
+        lot_size = int(ctx.get("lot_size") or underlying.lot_size)
+        for opt in option_chain:
+            if opt.get("lot_size"):
+                lot_size = int(opt["lot_size"])
+                break
+        if lot_size <= 0:
+            return None
+
+        pcr = self.calculate_pcr(option_chain)
+        walls = self.calculate_oi_walls(option_chain)
+        atm_iv = _extract_atm_iv(option_chain, spot)
+        if atm_iv is not None:
+            await self._repo.save_iv_snapshot(underlying.instrument_key, expiry_date, trading_day, atm_iv)
+
+        iv_history = await self._repo.get_iv_history(underlying.instrument_key, expiry_date, limit=252)
+        iv_rank = self.calculate_iv_rank(atm_iv, iv_history) if atm_iv is not None else None
+        india_vix = await self._india_vix_provider() if self._india_vix_provider else None
+
+        fut_ltp = _positive_float(fut_state.get("ltp"))
+        fut_prev_close = _positive_float(fut_state.get("previous_close"))
+        fut_price_change = (fut_ltp - fut_prev_close) if (fut_ltp and fut_prev_close) else _finite_float(fut_state.get("price_change"))
+        fut_basis = (fut_ltp - spot) if fut_ltp else None
+        fut_oi = _finite_float(fut_state.get("oi"))
+        fut_prev_oi = _finite_float(fut_state.get("previous_oi"))
+        fut_oi_change = (fut_oi - fut_prev_oi) if (fut_oi is not None and fut_prev_oi is not None) else _finite_float(fut_state.get("oi_change"))
+
+        oi_writing_evidence = bool(ctx.get("oi_writing_evidence")) or _has_nearby_oi_writing(option_chain, spot)
+        is_expiry_day = expiry_date == trading_day
+
+        market_data: dict[str, Any] = {
+            **ctx,
+            "spot": spot,
+            "pcr": None if math.isnan(pcr) else pcr,
+            "india_vix": india_vix,
+            "atm_iv": atm_iv,
+            "iv_rank": iv_rank,
+            "futures_ltp": fut_ltp,
+            "futures_price_change": fut_price_change,
+            "futures_basis": fut_basis,
+            "futures_oi_change": fut_oi_change,
+            "futures_instrument_key": fut_state.get("instrument_key") or ctx.get("futures_instrument_key"),
+            "futures_symbol": fut_state.get("trading_symbol") or ctx.get("futures_symbol"),
+            "oi_writing_evidence": oi_writing_evidence,
+            "is_expiry_day": is_expiry_day,
+            "expiry": expiry_date.isoformat(),
+            **walls,
+        }
+
+        regime = self.classify_regime(market_data)
+        if regime == REGIME_NONE:
+            return None
+
+        strategy = self.select_strategy(regime, market_data)
+        if strategy is None:
+            return None
+
+        legs = self.build_option_legs(strategy, option_chain, lot_size)
+        if not legs:
+            return None
+
+        max_loss_per_lot = calculate_defined_strategy_max_loss(legs, spot, lot_size)
+        if max_loss_per_lot is None:
+            return None
+
+        total_qty = calculate_option_quantity(max_loss_per_lot, self._settings.fno_max_lot_risk_inr, lot_size)
+        lots = total_qty // lot_size
+        if lots <= 0:
+            return None
+
+        scaled_legs = [{**leg, "quantity": lots * lot_size} for leg in legs]
+        liquid_count = sum(1 for opt in option_chain if self.validate_option_liquidity(opt, require_greeks=True))
+
+        regime_reasons = {
+            "regime": regime,
+            "is_expiry_day": is_expiry_day,
+            "india_vix": india_vix,
+            "iv_rank": iv_rank,
+            "pcr": None if math.isnan(pcr) else pcr,
+            "oi_writing_evidence": oi_writing_evidence,
+            "level_breakout": bool(market_data.get("level_breakout", False)),
+            "futures_oi_change": fut_oi_change,
+        }
+
+        rollover_pct = (
+            calculate_rollover_percent(market_data.get("front_month_oi"), market_data.get("next_month_oi"))
+            if market_data.get("front_month_oi") is not None and market_data.get("next_month_oi") is not None
+            else None
+        )
+
+        alert_key = f"{trading_day.isoformat()}:{Section.FNO.value}:{symbol_upper}:{expiry_date.isoformat()}:{strategy['name']}"
+        metadata: dict[str, Any] = {
+            "alert_key": alert_key,
+            "regime": regime,
+            "regime_reasons": regime_reasons,
+            "strategy_name": strategy["name"],
+            "expiry": expiry_date.isoformat(),
+            "pcr": None if math.isnan(pcr) else pcr,
+            "max_call_oi_strike": walls["max_call_oi_strike"],
+            "max_call_oi": walls["max_call_oi"],
+            "max_put_oi_strike": walls["max_put_oi_strike"],
+            "max_put_oi": walls["max_put_oi"],
+            "iv": atm_iv,
+            "iv_rank": iv_rank,
+            "delta": scaled_legs[0]["delta"],
+            "futures_oi_change": fut_oi_change,
+            "futures_basis": fut_basis,
+            "rollover_percent": rollover_pct,
+            "liquidity_checks": {
+                "total_chain_options": len(option_chain),
+                "liquid_options": liquid_count,
+                "spread_limit_pct": self._settings.fno_bid_ask_spread_limit_pct,
+                "min_volume": self._settings.fno_min_option_volume,
+            },
+            "legs": scaled_legs,
+            "max_loss_per_lot": max_loss_per_lot,
+            "suggested_lots": lots,
+            "lot_size": lot_size,
+            "manual_execution_required": True,
+        }
+
+        signal = Signal(
+            id=f"sig-fno-{uuid4().hex}",
+            timestamp=current_ist,
+            trading_day=trading_day,
+            section=Section.FNO,
+            symbol=symbol_upper,
+            instrument_key=underlying.instrument_key,
+            direction=strategy["direction"],
+            timeframe="5m",
+            score=1,
+            entry_price=spot,
+            stop_loss=None,
+            target_1=None,
+            target_2=None,
+            suggested_qty=lots * lot_size,
+            metadata=metadata,
+            status=SignalStatus.GENERATED,
+            graded_outcome=None,
+        )
+
+        persisted, created = await self._repo.insert_signal_if_new(signal)
+        if not created:
+            return None
+        return persisted
+
+    async def poll_all(self, underlyings: list[Instrument]) -> list[Signal]:
+        """Discover actual expiry dates via option contracts and scan all underlyings."""
+        current_ist = to_ist(self._clock())
+        if not self._is_within_trading_window(current_ist):
+            return []
+
+        signals: list[Signal] = []
+        today = current_ist.date()
+
+        for underlying in underlyings:
+            if not underlying.active or self._is_banned(underlying):
+                continue
+            try:
+                contracts = await self._contracts_fetcher(self._rest_client, underlying.instrument_key)
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning("Contract discovery failed for %s: %s", underlying.trading_symbol, exc)
+                continue
+
+            expiries = sorted(
+                {
+                    date.fromisoformat(c["expiry"])
+                    for c in contracts
+                    if c.get("expiry") and date.fromisoformat(c["expiry"]) >= today
+                }
+            )
+            if not expiries:
+                continue
+
+            nearest_expiry = expiries[0]
+            sig = await self.scan_underlying(underlying, nearest_expiry)
+            if sig is not None:
+                signals.append(sig)
+
+        return signals
