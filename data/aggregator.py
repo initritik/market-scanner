@@ -1,0 +1,298 @@
+"""Memory-efficient real-time 1m and 15m OHLCV(+OI) candle aggregator."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+from typing import Any
+
+from common.clock import IST, to_ist
+from common.models import Candle, Tick
+
+
+def _align_1m_start(ts_ist: datetime) -> datetime:
+    return ts_ist.replace(second=0, microsecond=0)
+
+
+def _align_15m_start(ts_ist: datetime, market_open: time) -> datetime:
+    anchor = datetime.combine(ts_ist.date(), market_open, tzinfo=IST)
+    elapsed_minutes = int((ts_ist - anchor).total_seconds() // 60)
+    slot_index = elapsed_minutes // 15
+    return anchor + timedelta(minutes=slot_index * 15)
+
+
+@dataclass(slots=True)
+class _BarAccumulator:
+    """Mutable accumulator for a single in-progress OHLCV(+OI) bar."""
+
+    instrument_key: str
+    bucket_start: datetime
+    interval: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+    vwap: float | None = None
+    oi_open: int | None = None
+    oi_close: int | None = None
+
+    def update(self, price: float, volume_delta: int, atp: float | None, oi: int | None) -> None:
+        if price > self.high:
+            self.high = price
+        if price < self.low:
+            self.low = price
+        self.close = price
+        self.volume += volume_delta
+        if atp is not None:
+            self.vwap = atp
+        if oi is not None:
+            if self.oi_open is None:
+                self.oi_open = oi
+            self.oi_close = oi
+
+    def to_candle(self) -> Candle:
+        oi_delta = (
+            self.oi_close - self.oi_open
+            if self.oi_open is not None and self.oi_close is not None
+            else None
+        )
+        return Candle(
+            instrument_key=self.instrument_key,
+            timestamp=self.bucket_start,
+            interval=self.interval,
+            open=self.open,
+            high=self.high,
+            low=self.low,
+            close=self.close,
+            volume=self.volume,
+            vwap=self.vwap,
+            oi_open=self.oi_open,
+            oi_close=self.oi_close,
+            oi_delta=oi_delta,
+        )
+
+
+@dataclass(slots=True)
+class _InstrumentState:
+    """Bounded per-instrument streaming state (no raw tick history retained)."""
+
+    bars_1m: deque[Candle]
+    bars_15m: deque[Candle]
+    latest_price: float | None = None
+    last_timestamp: datetime | None = None
+    last_vtt: int | None = None
+    last_trade_date: date | None = None
+    current_1m: _BarAccumulator | None = None
+    current_15m: _BarAccumulator | None = None
+    last_emitted_1m: datetime | None = None
+    last_emitted_15m: datetime | None = None
+    opening_range: dict[str, Any] | None = field(default=None)
+
+
+class CandleAggregator:
+    """Aggregates streaming ticks into NSE-aligned 1m and 15m candles in bounded RAM."""
+
+    def __init__(
+        self,
+        *,
+        max_1m_bars: int = 120,
+        max_15m_bars: int = 40,
+        market_open: time = time(9, 15),
+        market_close: time = time(15, 30),
+    ) -> None:
+        if max_1m_bars < 1 or max_15m_bars < 1:
+            raise ValueError("max_1m_bars and max_15m_bars must be >= 1.")
+        self._max_1m_bars = max_1m_bars
+        self._max_15m_bars = max_15m_bars
+        self._market_open = market_open
+        self._market_close = market_close
+        self._states: dict[str, _InstrumentState] = {}
+
+    def _get_or_create_state(self, instrument_key: str) -> _InstrumentState:
+        state = self._states.get(instrument_key)
+        if state is None:
+            state = _InstrumentState(
+                bars_1m=deque(maxlen=self._max_1m_bars),
+                bars_15m=deque(maxlen=self._max_15m_bars),
+            )
+            self._states[instrument_key] = state
+        return state
+
+    def _finalize_1m(self, state: _InstrumentState, emitted: list[Candle]) -> None:
+        bar = state.current_1m
+        if bar is None:
+            return
+        state.current_1m = None
+        if state.last_emitted_1m is not None and bar.bucket_start <= state.last_emitted_1m:
+            return
+        candle = bar.to_candle()
+        state.bars_1m.append(candle)
+        state.last_emitted_1m = bar.bucket_start
+        emitted.append(candle)
+
+    def _finalize_15m(self, state: _InstrumentState, emitted: list[Candle]) -> None:
+        bar = state.current_15m
+        if bar is None:
+            return
+        state.current_15m = None
+        if state.last_emitted_15m is not None and bar.bucket_start <= state.last_emitted_15m:
+            return
+        candle = bar.to_candle()
+        state.bars_15m.append(candle)
+        state.last_emitted_15m = bar.bucket_start
+        emitted.append(candle)
+
+        # Opening range comes exclusively from the 09:15-09:30 completed candle.
+        if bar.bucket_start.time() == self._market_open:
+            state.opening_range = {
+                "instrument_key": candle.instrument_key,
+                "trading_day": bar.bucket_start.date(),
+                "start": bar.bucket_start,
+                "end": bar.bucket_start + timedelta(minutes=15),
+                "open": candle.open,
+                "high": candle.high,
+                "low": candle.low,
+                "close": candle.close,
+                "volume": candle.volume,
+            }
+
+    def process_tick(self, tick: Tick) -> list[Candle]:
+        """Ingest a single tick and return any newly completed 1m/15m candles.
+
+        Uses exchange event timestamps converted to Asia/Kolkata. Ignores
+        out-of-order ticks, prevents duplicate candle emissions, handles vtt
+        resets and reconnections safely, and never synthesizes missing bars.
+        """
+        ts_ist = to_ist(tick.timestamp)
+        tick_date = ts_ist.date()
+        state = self._get_or_create_state(tick.instrument_key)
+        emitted: list[Candle] = []
+
+        # Drop out-of-order ticks before touching any state.
+        if state.last_timestamp is not None and ts_ist < state.last_timestamp:
+            return emitted
+
+        # New trading session: finalize prior session bars and reset session-scoped state.
+        if state.last_trade_date is not None and tick_date > state.last_trade_date:
+            self._finalize_1m(state, emitted)
+            self._finalize_15m(state, emitted)
+            state.last_vtt = None
+            state.opening_range = None
+
+        # Determine volume_delta from cumulative vtt differences.
+        volume_delta = 0
+        is_duplicate_ts = state.last_timestamp is not None and ts_ist == state.last_timestamp
+
+        if is_duplicate_ts:
+            if tick.vtt is not None and state.last_vtt is not None and tick.vtt > state.last_vtt:
+                volume_delta = tick.vtt - state.last_vtt
+                state.last_vtt = tick.vtt
+            elif (
+                tick.ltp == state.latest_price
+                and (
+                    state.current_1m is None
+                    or (tick.oi == state.current_1m.oi_close and tick.atp == state.current_1m.vwap)
+                )
+            ):
+                # Exact duplicate tick: skip without altering bars or double-counting volume.
+                return emitted
+        else:
+            if tick.vtt is not None:
+                if state.last_vtt is None:
+                    # Anchor tick (session start or post-reconnect): never add full day vtt.
+                    volume_delta = tick.volume_delta if tick.volume_delta is not None else 0
+                elif tick.vtt < state.last_vtt:
+                    # Cumulative counter reset: reset baseline without negative delta.
+                    volume_delta = 0
+                else:
+                    volume_delta = tick.vtt - state.last_vtt
+                state.last_vtt = tick.vtt
+            elif tick.volume_delta is not None:
+                volume_delta = tick.volume_delta
+
+        state.latest_price = tick.ltp
+        state.last_timestamp = ts_ist
+        state.last_trade_date = tick_date
+
+        bucket_1m = _align_1m_start(ts_ist)
+        bucket_15m = _align_15m_start(ts_ist, self._market_open)
+
+        # Roll 1-minute bar if moved into a newer bucket (never synthesize gap bars).
+        if state.current_1m is not None and bucket_1m > state.current_1m.bucket_start:
+            self._finalize_1m(state, emitted)
+        if state.current_1m is None:
+            state.current_1m = _BarAccumulator(
+                instrument_key=tick.instrument_key,
+                bucket_start=bucket_1m,
+                interval="1m",
+                open=tick.ltp,
+                high=tick.ltp,
+                low=tick.ltp,
+                close=tick.ltp,
+                volume=volume_delta,
+                vwap=tick.atp,
+                oi_open=tick.oi,
+                oi_close=tick.oi,
+            )
+        elif bucket_1m == state.current_1m.bucket_start:
+            state.current_1m.update(tick.ltp, volume_delta, tick.atp, tick.oi)
+
+        # Roll 15-minute bar if moved into a newer NSE-aligned bucket.
+        if state.current_15m is not None and bucket_15m > state.current_15m.bucket_start:
+            self._finalize_15m(state, emitted)
+        if state.current_15m is None:
+            state.current_15m = _BarAccumulator(
+                instrument_key=tick.instrument_key,
+                bucket_start=bucket_15m,
+                interval="15m",
+                open=tick.ltp,
+                high=tick.ltp,
+                low=tick.ltp,
+                close=tick.ltp,
+                volume=volume_delta,
+                vwap=tick.atp,
+                oi_open=tick.oi,
+                oi_close=tick.oi,
+            )
+        elif bucket_15m == state.current_15m.bucket_start:
+            state.current_15m.update(tick.ltp, volume_delta, tick.atp, tick.oi)
+
+        return emitted
+
+    def get_latest_price(self, instrument_key: str) -> float | None:
+        """Return the latest observed LTP for ``instrument_key``."""
+        state = self._states.get(instrument_key)
+        return state.latest_price if state is not None else None
+
+    def get_latest_1m(self, instrument_key: str) -> Candle | None:
+        """Return the most recently completed 1-minute candle, if any."""
+        state = self._states.get(instrument_key)
+        if state is None or not state.bars_1m:
+            return None
+        return state.bars_1m[-1]
+
+    def get_latest_15m(self, instrument_key: str) -> Candle | None:
+        """Return the most recently completed 15-minute candle, if any."""
+        state = self._states.get(instrument_key)
+        if state is None or not state.bars_15m:
+            return None
+        return state.bars_15m[-1]
+
+    def get_recent_15m(self, instrument_key: str, limit: int = 20) -> list[Candle]:
+        """Return up to ``limit`` most recent completed 15m candles (oldest to newest)."""
+        if limit <= 0:
+            return []
+        state = self._states.get(instrument_key)
+        if state is None or not state.bars_15m:
+            return []
+        bars = list(state.bars_15m)
+        return bars[-limit:]
+
+    def get_opening_range(self, instrument_key: str) -> dict[str, Any] | None:
+        """Return opening range taken exclusively from the completed 09:15-09:30 candle."""
+        state = self._states.get(instrument_key)
+        if state is None or state.opening_range is None:
+            return None
+        return dict(state.opening_range)
