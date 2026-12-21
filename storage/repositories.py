@@ -536,6 +536,68 @@ class ScannerRepository:
         )
         return _row_to_signal(row) if row is not None else None
 
+    async def get_ungraded_signals(
+        self,
+        section: str | Section,
+        *,
+        up_to_day: date | None = None,
+    ) -> list[Signal]:
+        """Return signals for ``section`` whose ``graded_outcome`` is still NULL."""
+        norm_section = Section(_normalize_enum_value(section)).value
+        if up_to_day is not None:
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM signals_log
+                WHERE section = ? AND graded_outcome IS NULL AND trading_day <= ?
+                ORDER BY trading_day ASC, timestamp ASC, rowid ASC
+                """,
+                (norm_section, up_to_day.isoformat()),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM signals_log
+                WHERE section = ? AND graded_outcome IS NULL
+                ORDER BY trading_day ASC, timestamp ASC, rowid ASC
+                """,
+                (norm_section,),
+            )
+        return [_row_to_signal(row) for row in rows]
+
+    async def update_signal_grade(
+        self,
+        signal_id: str,
+        outcome: GradedOutcome | str,
+        grading_details: Mapping[str, Any],
+    ) -> bool:
+        """Persist a final graded_outcome only if not already graded.
+
+        Returns True when updated, or False if the signal was already finalized.
+        """
+        norm_outcome = GradedOutcome(_normalize_enum_value(outcome)).value
+        async with self._db.transaction() as conn:
+            async with conn.execute(
+                "SELECT metadata_json, graded_outcome FROM signals_log WHERE id = ?",
+                (signal_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None or row["graded_outcome"] is not None:
+                return False
+
+            metadata = _deserialize_json_dict(row["metadata_json"])
+            metadata["grading"] = dict(grading_details)
+            merged_json = _serialize_json(metadata, field_name="metadata")
+
+            update_cursor = await conn.execute(
+                """
+                UPDATE signals_log
+                SET graded_outcome = ?, metadata_json = ?
+                WHERE id = ? AND graded_outcome IS NULL
+                """,
+                (norm_outcome, merged_json, signal_id),
+            )
+            return update_cursor.rowcount == 1
+
     async def create_active_trade(self, trade: ActiveTrade) -> int:
         """Atomically insert an active trade and mark its source signal as TAKEN."""
         legs_json = _serialize_legs(trade.legs)
