@@ -1,0 +1,522 @@
+"""Complete pre-market ingestion pipeline (expected runtime: 08:45 IST)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from datetime import date, datetime, time, timedelta
+from html import unescape
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin
+
+import httpx
+
+from common.clock import IST, current_trading_date, is_weekday
+from common.errors import DataValidationError, UpstoxAPIError
+from common.models import Candle, Instrument
+from config import PROJECT_ROOT, Settings
+from data.universe import (
+    build_target_universe,
+    load_json_settings,
+    persist_universe_instruments,
+    refresh_nifty50_constituents,
+)
+from indicators.technicals import (
+    DEFAULT_DAILY_HISTORY_SESSIONS,
+    calculate_intraday_rvol_baseline,
+    compute_daily_baseline,
+)
+from storage.repositories import ScannerRepository
+from upstox.candles import get_daily_candles, get_intraday_candles
+from upstox.instruments import download_nse_bod_file, parse_nse_bod_file
+from upstox.options import get_option_contracts
+from upstox.rest_client import UpstoxRestClient
+
+logger = logging.getLogger(__name__)
+
+_TOKEN_EXPIRY_WARNING_DAYS = 7
+_DAILY_CALENDAR_LOOKBACK_DAYS = int(DEFAULT_DAILY_HISTORY_SESSIONS * 1.55)  # ~387 calendar days
+_RVOL_CALENDAR_LOOKBACK_DAYS = 14
+_FUTURES_OI_LOOKBACK_DAYS = 15
+_SYMBOL_RE = re.compile(r"^[A-Z0-9&-]{1,20}$")
+_BAN_DATE_RE = re.compile(r"(\d{1,2}-[A-Z]{3}-\d{4})", re.IGNORECASE)
+_HREF_LINK_RE = re.compile(
+    r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+
+
+def _looks_like_html(text: str, content_type: str = "") -> bool:
+    if "text/html" in content_type.lower():
+        return True
+    prefix = text.lstrip()[:64].lower()
+    return prefix.startswith(("<html", "<!doctype html", "<!doctype", "<head", "<body"))
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _check_token_status(settings: Settings, trading_day: date) -> tuple[bool, bool, int]:
+    """Return ``(is_expired, is_warning, calendar_days_left)`` without exposing token."""
+    expires_at = settings.upstox_token_expires_at
+    check_at = datetime.combine(trading_day, time(8, 45), tzinfo=IST)
+    days_left = (expires_at.date() - trading_day).days
+    is_expired = expires_at <= check_at or days_left < 0
+    is_warning = is_expired or days_left <= _TOKEN_EXPIRY_WARNING_DAYS
+    return is_expired, is_warning, days_left
+
+
+async def _fetch_nse_holidays(
+    rest_client: UpstoxRestClient,
+    year: int,
+    cache_path: Path,
+) -> dict[str, str]:
+    """Fetch current-year NSE trading holidays from Upstox and cache locally."""
+    try:
+        payload = await rest_client.get_json("/v2/market/holidays")
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise UpstoxAPIError("Upstox holidays response is missing 'data' list.")
+
+        holidays: dict[str, str] = {}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            raw_date = item.get("date")
+            if not isinstance(raw_date, str) or not raw_date.strip():
+                continue
+            day_iso = date.fromisoformat(raw_date.strip()).isoformat()
+            if not day_iso.startswith(f"{year}-"):
+                continue
+
+            closed_exchanges = item.get("closed_exchanges")
+            holiday_type = str(item.get("holiday_type") or "").upper()
+            is_nse_closed = False
+            if isinstance(closed_exchanges, list):
+                is_nse_closed = any(str(ex).upper() == "NSE" for ex in closed_exchanges)
+            elif holiday_type == "TRADING_HOLIDAY":
+                is_nse_closed = True
+
+            if is_nse_closed:
+                holidays[day_iso] = str(item.get("description") or "NSE Holiday")
+
+        _write_json_atomic(cache_path, {"year": year, "holidays": holidays})
+        return holidays
+    except (UpstoxAPIError, DataValidationError, ValueError) as exc:
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and cached.get("year") == year and isinstance(cached.get("holidays"), dict):
+                    logger.warning("Using cached holiday calendar for %d after fetch failure: %s", year, exc)
+                    return {str(k): str(v) for k, v in cached["holidays"].items()}
+            except (json.JSONDecodeError, OSError):
+                pass
+        raise
+
+
+def _parse_ban_csv(csv_text: str, trading_day: date) -> list[str]:
+    """Parse NSE 'F&O - Security in ban period' CSV, separating empty-valid from malformed."""
+    if _looks_like_html(csv_text):
+        raise DataValidationError("NSE ban list endpoint returned HTML instead of CSV.")
+
+    lines = [line.strip() for line in csv_text.lstrip("\ufeff").splitlines() if line.strip()]
+    if not lines:
+        raise DataValidationError("NSE ban list CSV is empty (missing required header).")
+
+    header = lines[0]
+    if "ban" not in header.lower():
+        raise DataValidationError("NSE ban list CSV is missing expected ban-period header.")
+
+    # Never accept a previous trading day's ban list as today's verified list.
+    date_match = _BAN_DATE_RE.search(header)
+    if date_match:
+        try:
+            header_date = datetime.strptime(date_match.group(1).upper(), "%d-%b-%Y").date()
+        except ValueError as exc:
+            raise DataValidationError("NSE ban list CSV header date could not be parsed.") from exc
+        if header_date != trading_day:
+            raise DataValidationError(
+                f"NSE ban list CSV date {header_date.isoformat()} does not match trading day {trading_day.isoformat()}."
+            )
+
+    banned: set[str] = set()
+    for line in lines[1:]:
+        parts = [p.strip() for p in line.split(",") if p.strip()]
+        if not parts:
+            continue
+        if len(parts) == 1 and parts[0].upper() in {"NIL", "NONE"}:
+            return []
+        candidate = parts[-1].upper()
+        if candidate in {"NIL", "NONE"} and len(lines) == 2:
+            return []
+        if len(parts) > 2:
+            raise DataValidationError(f"Malformed row in NSE ban list CSV: {line!r}")
+        if len(parts) == 2 and not parts[0].isdigit():
+            raise DataValidationError(f"Malformed row in NSE ban list CSV: {line!r}")
+        if not _SYMBOL_RE.match(candidate):
+            raise DataValidationError(f"Invalid symbol token in NSE ban list CSV: {candidate!r}")
+        banned.add(candidate)
+
+    return sorted(banned)
+
+
+def _extract_ban_csv_url(reports_html: str, base_url: str) -> str:
+    """Locate the 'F&O - Security in ban period' CSV download URL on NSE reports page."""
+    for href, raw_label in _HREF_LINK_RE.findall(reports_html):
+        label = unescape(_TAG_STRIP_RE.sub("", raw_label)).strip().lower()
+        href_clean = unescape(href).strip()
+        if "security in ban" in label or "fo_secban" in href_clean.lower():
+            return urljoin(base_url, href_clean)
+    raise DataValidationError(
+        "Could not locate 'F&O - Security in ban period' CSV link on NSE derivatives reports page."
+    )
+
+
+async def fetch_nse_fno_ban_list(
+    reports_url: str,
+    *,
+    trading_day: date,
+    cache_path: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_seconds: float = 20.0,
+) -> list[str]:
+    """Download, verify, and cache today's NSE F&O ban list CSV."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; market-scanner/1.0)",
+        "Accept": "text/html,text/csv,*/*;q=0.8",
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds),
+            follow_redirects=True,
+            headers=headers,
+            transport=transport,
+        ) as client:
+            page_resp = await client.get(reports_url)
+            if not (200 <= page_resp.status_code < 300):
+                raise UpstoxAPIError(
+                    f"NSE derivatives reports page failed with HTTP {page_resp.status_code}."
+                )
+            csv_url = _extract_ban_csv_url(page_resp.text, str(page_resp.url))
+
+            csv_resp = await client.get(csv_url)
+            if not (200 <= csv_resp.status_code < 300):
+                raise UpstoxAPIError(
+                    f"NSE ban list CSV download failed with HTTP {csv_resp.status_code}."
+                )
+            if _looks_like_html(csv_resp.text, csv_resp.headers.get("Content-Type", "")):
+                raise DataValidationError("NSE ban list CSV endpoint returned HTML.")
+            banned = _parse_ban_csv(csv_resp.text, trading_day)
+    except (httpx.TimeoutException, httpx.TransportError) as exc:
+        raise UpstoxAPIError(f"Network error fetching NSE ban list: {type(exc).__name__}.") from exc
+
+    if cache_path is not None:
+        _write_json_atomic(
+            cache_path,
+            {
+                "trading_day": trading_day.isoformat(),
+                "symbols": banned,
+            },
+        )
+    return banned
+
+
+def _baseline_row_from_computed(computed: dict[str, Any], trade_date: date) -> dict[str, Any]:
+    return {
+        "instrument_key": computed["instrument_key"],
+        "trade_date": computed["trade_date"] or trade_date,
+        "pdh": computed["pdh"],
+        "pdl": computed["pdl"],
+        "pdc": computed["pdc"],
+        "sma20_volume": computed["sma20_volume"],
+        "ema20": computed["ema20"],
+        "ema50": computed["ema50"],
+        "sma200": computed["sma200"],
+        "atr14": computed["atr14"],
+        "return20_pct": computed["return20_pct"],
+        "rs_vs_nifty20_pct": computed["rs_vs_nifty20_pct"],
+        "rs_vs_sector20_pct": computed["rs_vs_sector20_pct"],
+        "previous_futures_oi": computed["previous_futures_oi"],
+        "is_complete": computed["is_complete"],
+    }
+
+
+async def run_premarket(
+    settings: Settings,
+    rest_client: UpstoxRestClient,
+    repository: ScannerRepository,
+    notify: Callable[[str], Awaitable[None]],
+    *,
+    trading_date: date | None = None,
+    cache_dir: Path | None = None,
+    universe_config_path: Path | None = None,
+    sector_map_path: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    bod_downloader: Callable[..., Awaitable[Path]] | None = None,
+    nifty_fetcher: Callable[..., Awaitable[list[dict[str, str]]]] | None = None,
+    ban_list_fetcher: Callable[..., Awaitable[list[str]]] | None = None,
+    daily_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
+    intraday_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
+    option_contracts_fetcher: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+) -> dict[str, Any]:
+    """Execute the full pre-market ingestion pipeline for ``trading_date`` (IST)."""
+    effective_date = trading_date or current_trading_date()
+    effective_cache = cache_dir or (PROJECT_ROOT / "storage" / "cache")
+    effective_cache.mkdir(parents=True, exist_ok=True)
+    uni_path = universe_config_path or (PROJECT_ROOT / "settings" / "universe.json")
+    sec_path = sector_map_path or (PROJECT_ROOT / "settings" / "sector_map.json")
+
+    fetch_bod = bod_downloader or download_nse_bod_file
+    fetch_nifty = nifty_fetcher or refresh_nifty50_constituents
+    fetch_ban = ban_list_fetcher or fetch_nse_fno_ban_list
+    fetch_daily = daily_candles_fetcher or get_daily_candles
+    fetch_intraday = intraday_candles_fetcher or get_intraday_candles
+    fetch_contracts = option_contracts_fetcher or get_option_contracts
+
+    result: dict[str, Any] = {
+        "trading_date": effective_date.isoformat(),
+        "market_open": False,
+        "instrument_count": 0,
+        "baseline_count": 0,
+        "banned_symbols": [],
+        "token_expiry_warning": False,
+        "fno_enabled": False,
+    }
+
+    job_id = await repository.start_job("premarket", f"premarket:{effective_date.isoformat()}")
+
+    try:
+        # 1. Validate authentication (never expose token, never refresh token).
+        token_expired, token_warning, days_left = _check_token_status(settings, effective_date)
+        result["token_expiry_warning"] = token_warning
+        if token_expired:
+            await notify(
+                f"Pre-market ({effective_date.isoformat()}): Upstox Analytics Token has expired. "
+                "Market-data scanners are disabled. Renew token manually and restart."
+            )
+            if job_id is not None:
+                await repository.finish_job(job_id, "TOKEN_EXPIRED", result)
+            return result
+
+        if token_warning:
+            await notify(
+                f"Warning ({effective_date.isoformat()}): Upstox Analytics Token expires in {days_left} day(s)."
+            )
+
+        # 2. Market calendar: skip weekends and NSE trading holidays.
+        if not is_weekday(effective_date):
+            await notify(f"Pre-market ({effective_date.isoformat()}): Weekend — skipping market ingestion.")
+            if job_id is not None:
+                await repository.finish_job(job_id, "SKIPPED_WEEKEND", result)
+            return result
+
+        holidays = await _fetch_nse_holidays(
+            rest_client,
+            effective_date.year,
+            effective_cache / f"holidays_{effective_date.year}.json",
+        )
+        holiday_name = holidays.get(effective_date.isoformat())
+        if holiday_name is not None:
+            await notify(
+                f"Pre-market ({effective_date.isoformat()}): NSE holiday ({holiday_name}) — skipping ingestion."
+            )
+            if job_id is not None:
+                await repository.finish_job(job_id, "SKIPPED_HOLIDAY", {**result, "holiday": holiday_name})
+            return result
+
+        result["market_open"] = True
+
+        # 3. BOD ingestion (never continue with a corrupted instrument file).
+        bod_dest = effective_cache / "NSE.json.gz"
+        bod_path = await fetch_bod(bod_dest, transport=transport)
+        bod_instruments = parse_nse_bod_file(bod_path, as_of=effective_date)
+        if not bod_instruments:
+            raise DataValidationError("Parsed NSE BOD file contained zero valid instruments.")
+
+        # 4. Universe ingestion.
+        universe_config = load_json_settings(uni_path)
+        sector_map = load_json_settings(sec_path)
+        nifty_csv_url = universe_config["equities"]["nifty50"]["csv_url"]
+        fno_reports_url = universe_config["derivatives"]["nse_fno_reports_url"]
+
+        nifty_constituents = await fetch_nifty(
+            nifty_csv_url,
+            cache_path=effective_cache / "ind_nifty50list.csv",
+            transport=transport,
+        )
+        universe = build_target_universe(
+            bod_instruments,
+            nifty_constituents,
+            sector_map,
+            universe_config=universe_config,
+            as_of=effective_date,
+        )
+        instrument_count = await persist_universe_instruments(repository, universe)
+
+        # 5. Historical daily candles & 15m RVOL history -> daily_baselines.
+        history_end = effective_date - timedelta(days=1)
+        daily_start = history_end - timedelta(days=_DAILY_CALENDAR_LOOKBACK_DAYS)
+        rvol_start = history_end - timedelta(days=_RVOL_CALENDAR_LOOKBACK_DAYS)
+
+        benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50")).casefold()
+        nifty_inst = next(
+            (i for i in universe["index_instruments"] if i.name.casefold() == benchmark_name),
+            None,
+        )
+        nifty_candles: list[Candle] = []
+        if nifty_inst is not None:
+            nifty_candles = await fetch_daily(rest_client, nifty_inst.instrument_key, daily_start, history_end)
+
+        sector_candles_cache: dict[str, list[Candle]] = {}
+        index_keys_present = {i.instrument_key for i in universe["index_instruments"]}
+        for idx_inst in universe["index_instruments"]:
+            if nifty_inst is not None and idx_inst.instrument_key == nifty_inst.instrument_key:
+                sector_candles_cache[idx_inst.instrument_key] = nifty_candles
+            else:
+                try:
+                    sector_candles_cache[idx_inst.instrument_key] = await fetch_daily(
+                        rest_client, idx_inst.instrument_key, daily_start, history_end
+                    )
+                except (UpstoxAPIError, DataValidationError) as exc:
+                    logger.warning("Sector daily candle fetch failed for %s: %s", idx_inst.instrument_key, exc)
+                    sector_candles_cache[idx_inst.instrument_key] = []
+
+        baselines_by_eq_key: dict[str, dict[str, Any]] = {}
+        baseline_count = 0
+
+        for eq in universe["equity_instruments"]:
+            try:
+                stock_daily = await fetch_daily(rest_client, eq.instrument_key, daily_start, history_end)
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning("Daily candle fetch failed for %s: %s", eq.trading_symbol, exc)
+                continue
+
+            try:
+                bars_15m = await fetch_intraday(
+                    rest_client, eq.instrument_key, "minutes", 15, rvol_start, history_end
+                )
+                rvol_info = calculate_intraday_rvol_baseline(bars_15m, periods=20, current_candle_complete=True)
+                if not rvol_info["is_complete"]:
+                    logger.info("Insufficient 15m RVOL history for %s (%d bars).", eq.trading_symbol, rvol_info["bars_used"])
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning("15m RVOL candle fetch failed for %s: %s", eq.trading_symbol, exc)
+
+            sector_candles = (
+                sector_candles_cache.get(eq.sector_index_key)
+                if eq.sector_index_key and eq.sector_index_key in index_keys_present
+                else None
+            )
+            computed = compute_daily_baseline(stock_daily, nifty_candles, sector_candles)
+            baseline_row = _baseline_row_from_computed(computed, effective_date)
+            baselines_by_eq_key[eq.instrument_key] = baseline_row
+            await repository.upsert_daily_baseline(baseline_row)
+            baseline_count += 1
+
+        # 6. Historical futures OI.
+        oi_start = history_end - timedelta(days=_FUTURES_OI_LOOKBACK_DAYS)
+        for fut in universe["nearest_futures"]:
+            try:
+                fut_candles = await fetch_daily(rest_client, fut.instrument_key, oi_start, history_end)
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning("Futures daily candle fetch failed for %s: %s", fut.trading_symbol, exc)
+                continue
+
+            last_oi: int | None = None
+            for bar in fut_candles:
+                if bar.oi_close is None or fut.expiry_date is None:
+                    continue
+                await repository.save_futures_oi(
+                    instrument_key=fut.instrument_key,
+                    symbol=fut.underlying_symbol or fut.trading_symbol,
+                    expiry_date=fut.expiry_date,
+                    trading_day=bar.timestamp.date(),
+                    closing_price=bar.close,
+                    open_interest=bar.oi_close,
+                )
+                last_oi = bar.oi_close
+
+            if last_oi is not None and fut.underlying_key in baselines_by_eq_key:
+                baseline_row = baselines_by_eq_key[fut.underlying_key]
+                baseline_row["previous_futures_oi"] = last_oi
+                await repository.upsert_daily_baseline(baseline_row)
+
+        # 7. F&O contract discovery (actual keys & lot sizes, no assumed expiry weekdays).
+        discovered_options: dict[str, Instrument] = {}
+        for underlying_key in universe["option_chain_underlying_keys"]:
+            try:
+                contracts = await fetch_contracts(rest_client, underlying_key)
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning("Option contract discovery failed for %s: %s", underlying_key, exc)
+                continue
+
+            for contract in contracts:
+                expiry_dt = date.fromisoformat(contract["expiry"])
+                if expiry_dt < effective_date:
+                    continue
+                discovered_options[contract["instrument_key"]] = Instrument(
+                    instrument_key=contract["instrument_key"],
+                    segment="NSE_FO",
+                    instrument_type=contract["instrument_type"],
+                    exchange="NSE",
+                    trading_symbol=contract["trading_symbol"],
+                    name=contract["trading_symbol"],
+                    underlying_key=underlying_key,
+                    expiry_date=expiry_dt,
+                    lot_size=int(contract["lot_size"]),
+                    active=True,
+                )
+
+        if discovered_options:
+            instrument_count += await repository.upsert_instruments(list(discovered_options.values()))
+
+        # 8. NSE F&O ban list (never reuse a previous day's list).
+        banned_symbols: list[str] = []
+        fno_enabled = True
+        ban_warning: str | None = None
+        try:
+            banned_symbols = await fetch_ban(
+                fno_reports_url,
+                trading_day=effective_date,
+                cache_path=effective_cache / f"fno_ban_{effective_date.isoformat()}.json",
+                transport=transport,
+            )
+        except (UpstoxAPIError, DataValidationError) as exc:
+            fno_enabled = False
+            banned_symbols = []
+            ban_warning = f"F&O ban list unverified ({exc}); fresh stock-F&O signals disabled."
+            logger.error(ban_warning)
+
+        result["instrument_count"] = instrument_count
+        result["baseline_count"] = baseline_count
+        result["banned_symbols"] = banned_symbols
+        result["fno_enabled"] = fno_enabled
+
+        # 9. Completion notification.
+        summary_msg = (
+            f"Pre-market complete ({effective_date.isoformat()}): "
+            f"instruments={instrument_count}, baselines={baseline_count}, "
+            f"banned={len(banned_symbols)}, fno_enabled={fno_enabled}."
+        )
+        if ban_warning:
+            summary_msg = f"{summary_msg} {ban_warning}"
+        await notify(summary_msg)
+
+        if job_id is not None:
+            await repository.finish_job(job_id, "COMPLETED", result)
+        return result
+
+    except Exception as exc:
+        await notify(
+            f"Pre-market FAILED ({effective_date.isoformat()}): {type(exc).__name__}."
+        )
+        if job_id is not None:
+            await repository.finish_job(job_id, "FAILED", {**result, "error": type(exc).__name__})
+        raise
