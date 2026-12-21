@@ -528,6 +528,14 @@ class ScannerRepository:
             )
         return [_row_to_signal(row) for row in rows]
 
+    async def get_signal_by_id(self, signal_id: str) -> Signal | None:
+        """Fetch a single signal by its primary id."""
+        row = await self._db.fetch_one(
+            "SELECT * FROM signals_log WHERE id = ?",
+            (signal_id,),
+        )
+        return _row_to_signal(row) if row is not None else None
+
     async def create_active_trade(self, trade: ActiveTrade) -> int:
         """Atomically insert an active trade and mark its source signal as TAKEN."""
         legs_json = _serialize_legs(trade.legs)
@@ -680,6 +688,53 @@ class ScannerRepository:
             (prefix, prefix),
         )
         return float(row[0]) if row is not None and row[0] is not None else 0.0
+
+    async def get_trade_by_id(self, trade_id: str) -> ActiveTrade | None:
+        """Fetch a single trade (open or closed) by its primary id."""
+        row = await self._db.fetch_one(
+            "SELECT * FROM active_trades WHERE id = ?",
+            (trade_id,),
+        )
+        return _row_to_active_trade(row) if row is not None else None
+
+    async def get_pnl_breakdown(self, trading_day: date) -> dict[str, Any]:
+        """Return unrealized, realized, and combined P&L broken down by section."""
+        prefix = f"{trading_day.isoformat()}%"
+        by_section: dict[str, dict[str, float]] = {
+            sec.value: {"unrealized": 0.0, "realized": 0.0} for sec in Section
+        }
+
+        open_rows = await self._db.fetch_all(
+            "SELECT section, live_pnl FROM active_trades WHERE status = ?",
+            (TradeStatus.OPEN.value,),
+        )
+        for row in open_rows:
+            sec_key = str(row["section"])
+            by_section.setdefault(sec_key, {"unrealized": 0.0, "realized": 0.0})
+            by_section[sec_key]["unrealized"] += float(row["live_pnl"] or 0.0)
+
+        realized_rows = await self._db.fetch_all(
+            """
+            SELECT section, realized_pnl FROM active_trades
+            WHERE (closed_at IS NOT NULL AND closed_at LIKE ?)
+               OR (closed_at IS NULL AND taken_at LIKE ?)
+            """,
+            (prefix, prefix),
+        )
+        for row in realized_rows:
+            sec_key = str(row["section"])
+            by_section.setdefault(sec_key, {"unrealized": 0.0, "realized": 0.0})
+            by_section[sec_key]["realized"] += float(row["realized_pnl"] or 0.0)
+
+        total_unrealized = sum(v["unrealized"] for v in by_section.values())
+        total_realized = sum(v["realized"] for v in by_section.values())
+        return {
+            "trading_day": trading_day.isoformat(),
+            "unrealized_pnl": total_unrealized,
+            "realized_pnl": total_realized,
+            "combined_pnl": total_unrealized + total_realized,
+            "by_section": by_section,
+        }
 
     async def mute_symbol(self, trading_day: date, section: str, symbol: str, reason: str) -> None:
         """Persist a symbol mute for a trading day and section."""

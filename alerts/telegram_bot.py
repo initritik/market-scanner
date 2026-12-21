@@ -1,0 +1,719 @@
+"""Asynchronous Telegram bot using python-telegram-bot v20+ (no run_polling)."""
+
+from __future__ import annotations
+
+import html
+import logging
+import math
+from collections.abc import Callable
+from datetime import date, datetime
+from typing import Any
+from uuid import uuid4
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import TelegramError
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    ConversationHandler,
+    MessageHandler,
+    filters,
+)
+
+from alerts.formatter import (
+    format_daily_summary,
+    format_fno_alert,
+    format_intraday_alert,
+    format_positions,
+    format_squareoff_reminder,
+    format_status,
+    format_swing_alert,
+    split_telegram_message,
+)
+from common.clock import current_trading_date, now_ist
+from common.errors import DataValidationError
+from common.logging_config import redact_secrets
+from common.models import (
+    ActiveTrade,
+    Direction,
+    OptionLeg,
+    Section,
+    Signal,
+    SignalStatus,
+    TradeStatus,
+)
+from config import Settings
+from risk.portfolio import PortfolioRiskManager
+from storage.repositories import ScannerRepository
+from upstox.stream_manager import StreamManager
+
+logger = logging.getLogger(__name__)
+
+_AWAITING_FILL = 1
+_PENDING_SIGNAL_KEY = "pending_signal_id"
+
+
+def parse_equity_fill(text: str) -> tuple[float, int]:
+    """Parse ``<average_price> <quantity>`` (e.g., ``1234.50 50``)."""
+    parts = text.strip().split()
+    if len(parts) != 2:
+        raise DataValidationError("Expected format: <average_price> <quantity> (e.g., 1234.50 50).")
+    try:
+        price = float(parts[0])
+    except ValueError as exc:
+        raise DataValidationError("Average price must be a positive number.") from exc
+    if not math.isfinite(price) or price <= 0:
+        raise DataValidationError("Average price must be finite and positive.")
+
+    if not parts[1].isdigit():
+        raise DataValidationError("Quantity must be a positive integer.")
+    quantity = int(parts[1])
+    if quantity <= 0:
+        raise DataValidationError("Quantity must be greater than zero.")
+    return price, quantity
+
+
+def parse_fno_fills(text: str, expected_legs: list[dict[str, Any]]) -> list[OptionLeg]:
+    """Parse ``instrument_key=average_price:quantity;...`` and validate every expected leg."""
+    if not expected_legs:
+        raise DataValidationError("Signal contains no expected F&O legs.")
+
+    expected_by_key = {str(leg["instrument_key"]): leg for leg in expected_legs}
+    raw_entries = [item.strip() for item in text.strip().split(";") if item.strip()]
+    if not raw_entries:
+        raise DataValidationError(
+            "Expected format: instrument_key=average_price:quantity;instrument_key=average_price:quantity"
+        )
+
+    parsed_map: dict[str, tuple[float, int]] = {}
+    for entry in raw_entries:
+        if "=" not in entry:
+            raise DataValidationError(f"Invalid leg fill entry '{entry}'; expected key=price:qty.")
+        key_part, rhs = entry.split("=", 1)
+        leg_key = key_part.strip()
+        if not leg_key or leg_key not in expected_by_key:
+            raise DataValidationError(f"Unexpected instrument_key '{leg_key}' in fill input.")
+        if leg_key in parsed_map:
+            raise DataValidationError(f"Duplicate fill provided for '{leg_key}'.")
+        if ":" not in rhs:
+            raise DataValidationError(f"Invalid price:qty pair for '{leg_key}'.")
+        price_str, qty_str = rhs.split(":", 1)
+        try:
+            avg_price = float(price_str.strip())
+        except ValueError as exc:
+            raise DataValidationError(f"Invalid average price for '{leg_key}'.") from exc
+        if not math.isfinite(avg_price) or avg_price <= 0:
+            raise DataValidationError(f"Average price for '{leg_key}' must be finite and positive.")
+        if not qty_str.strip().isdigit():
+            raise DataValidationError(f"Quantity for '{leg_key}' must be a positive integer.")
+        qty = int(qty_str.strip())
+        parsed_map[leg_key] = (avg_price, qty)
+
+    missing = set(expected_by_key.keys()) - set(parsed_map.keys())
+    if missing:
+        raise DataValidationError(f"Missing fills for leg(s): {', '.join(sorted(missing))}.")
+
+    result: list[OptionLeg] = []
+    for key, spec in expected_by_key.items():
+        avg_price, qty = parsed_map[key]
+        opt_type = str(spec.get("option_type") or spec.get("instrument_type") or "").upper()
+        if opt_type not in ("CE", "PE"):
+            raise DataValidationError(
+                f"Leg '{key}' ({opt_type}) is not an option leg supported by OptionLeg fill tracking."
+            )
+        result.append(
+            OptionLeg(
+                instrument_key=key,
+                trading_symbol=str(spec.get("trading_symbol") or key),
+                expiry_date=date.fromisoformat(str(spec["expiry"])),
+                strike_price=float(spec["strike_price"]),
+                option_type=opt_type,
+                side=str(spec["side"]).upper(),
+                delta=spec.get("delta"),
+                iv=spec.get("iv"),
+                ltp=spec.get("ltp"),
+                bid_price=spec.get("bid_price"),
+                ask_price=spec.get("ask_price"),
+                volume=int(spec.get("volume") or 0),
+                oi=int(spec.get("oi") or 0),
+                prev_oi=int(spec.get("prev_oi") or 0),
+                lot_size=int(spec["lot_size"]),
+                quantity=qty,
+                entry_price=avg_price,
+            )
+        )
+    return result
+
+
+def parse_fno_exit_prices(text: str, legs: tuple[OptionLeg, ...]) -> dict[str, float]:
+    """Parse ``instrument_key=exit_price;...`` validating all legs exist."""
+    expected_keys = {leg.instrument_key for leg in legs}
+    entries = [item.strip() for item in text.strip().split(";") if item.strip()]
+    parsed: dict[str, float] = {}
+    for entry in entries:
+        if "=" not in entry:
+            raise DataValidationError(f"Invalid exit price entry '{entry}'; expected key=exit_price.")
+        k, v = entry.split("=", 1)
+        leg_key = k.strip()
+        if leg_key not in expected_keys:
+            raise DataValidationError(f"Unexpected instrument_key '{leg_key}'.")
+        try:
+            exit_price = float(v.strip())
+        except ValueError as exc:
+            raise DataValidationError(f"Invalid exit price for '{leg_key}'.") from exc
+        if not math.isfinite(exit_price) or exit_price <= 0:
+            raise DataValidationError(f"Exit price for '{leg_key}' must be finite and positive.")
+        parsed[leg_key] = exit_price
+
+    missing = expected_keys - set(parsed.keys())
+    if missing:
+        raise DataValidationError(f"Missing exit prices for leg(s): {', '.join(sorted(missing))}.")
+    return parsed
+
+
+def _signal_keyboard(signal_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Mark Taken on Kite", callback_data=f"TAKE:{signal_id}"),
+                InlineKeyboardButton("❌ Ignore / Mute Today", callback_data=f"MUTE:{signal_id}"),
+            ]
+        ]
+    )
+
+
+class ScannerTelegramBot:
+    """Async Telegram bot integrated with manual event-loop lifecycle."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        repository: ScannerRepository,
+        risk_manager: PortfolioRiskManager,
+        *,
+        stream_manager: StreamManager | None = None,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
+        application: Application | None = None,
+        trading_day_provider: Callable[[], date] = current_trading_date,
+        clock: Callable[[], datetime] = now_ist,
+        conversation_timeout_seconds: int = 300,
+    ) -> None:
+        self._settings = settings
+        self._chat_id = str(settings.telegram_chat_id).strip()
+        self._repo = repository
+        self._risk_manager = risk_manager
+        self._stream_manager = stream_manager
+        self._status_provider = status_provider
+        self._trading_day_provider = trading_day_provider
+        self._clock = clock
+        self._conversation_timeout_seconds = conversation_timeout_seconds
+        self._sent_action_keys: set[tuple[str, str, str]] = set()
+
+        self._app: Application = application or (
+            Application.builder().token(settings.telegram_bot_token).build()
+        )
+        self._register_handlers()
+
+    def __repr__(self) -> str:
+        return f"ScannerTelegramBot(chat_id_configured={bool(self._chat_id)})"
+
+    def _register_handlers(self) -> None:
+        conv_handler = ConversationHandler(
+            entry_points=[CallbackQueryHandler(self._handle_take_callback, pattern=r"^TAKE:")],
+            states={
+                _AWAITING_FILL: [
+                    MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_fill_submission)
+                ],
+                ConversationHandler.TIMEOUT: [
+                    MessageHandler(filters.ALL, self._handle_conversation_timeout),
+                    CallbackQueryHandler(self._handle_conversation_timeout),
+                ],
+            },
+            fallbacks=[CommandHandler("cancel", self._handle_cancel)],
+            conversation_timeout=self._conversation_timeout_seconds,
+            per_message=False,
+        )
+
+        self._app.add_handler(conv_handler)
+        self._app.add_handler(CallbackQueryHandler(self._handle_mute_callback, pattern=r"^MUTE:"))
+        self._app.add_handler(CallbackQueryHandler(self._handle_invalid_callback))
+
+        self._app.add_handler(CommandHandler("start", self._cmd_start))
+        self._app.add_handler(CommandHandler("status", self._cmd_status))
+        self._app.add_handler(CommandHandler("positions", self._cmd_positions))
+        self._app.add_handler(CommandHandler("pnl", self._cmd_pnl))
+        self._app.add_handler(CommandHandler("watchlist", self._cmd_watchlist))
+        self._app.add_handler(CommandHandler("mute_all", self._cmd_mute_all))
+        self._app.add_handler(CommandHandler("close_trade", self._cmd_close_trade))
+
+    def _is_authorized(self, update: Update) -> bool:
+        chat = update.effective_chat
+        return chat is not None and str(chat.id) == self._chat_id
+
+    async def _send_html(
+        self,
+        text: str,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> None:
+        chunks = split_telegram_message(text)
+        for idx, chunk in enumerate(chunks):
+            markup = reply_markup if idx == len(chunks) - 1 else None
+            try:
+                await self._app.bot.send_message(
+                    chat_id=self._chat_id,
+                    text=chunk,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=markup,
+                )
+            except (TelegramError, OSError) as exc:
+                logger.error("Telegram send failed: %s", redact_secrets(str(exc)))
+                return
+
+    async def _safe_reply(self, update: Update, text: str) -> None:
+        msg = update.effective_message
+        if msg is None:
+            return
+        try:
+            await msg.reply_text(text=text, parse_mode=ParseMode.HTML)
+        except (TelegramError, OSError) as exc:
+            logger.error("Telegram reply failed: %s", redact_secrets(str(exc)))
+
+    # ------------------------------------------------------------------
+    # Lifecycle (main.py owns the asyncio event loop — NO run_polling!)
+    # ------------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Initialize, start, and begin non-blocking polling."""
+        await self._app.initialize()
+        await self._app.start()
+        if self._app.updater is not None:
+            await self._app.updater.start_polling(drop_pending_updates=True)
+
+    async def stop(self) -> None:
+        """Gracefully stop polling and shut down the Telegram application."""
+        if self._app.updater is not None and getattr(self._app.updater, "running", False):
+            await self._app.updater.stop()
+        await self._app.stop()
+        await self._app.shutdown()
+
+    # ------------------------------------------------------------------
+    # Outbound API
+    # ------------------------------------------------------------------
+
+    async def send_signal(self, signal: Signal) -> None:
+        """Format and send a signal alert with inline TAKE / MUTE buttons."""
+        if signal.section == Section.INTRADAY:
+            text = format_intraday_alert(signal)
+        elif signal.section == Section.SWING:
+            text = format_swing_alert(signal)
+        else:
+            text = format_fno_alert(signal)
+        await self._send_html(text, reply_markup=_signal_keyboard(signal.id))
+
+    async def send_notification(self, message: str) -> None:
+        """Send a plain escaped notification message."""
+        await self._send_html(html.escape(message, quote=False))
+
+    async def send_daily_summary(self, summary: dict[str, Any]) -> None:
+        """Send the formatted end-of-day summary."""
+        await self._send_html(format_daily_summary(summary))
+
+    async def send_squareoff_reminder(self, trades: list[ActiveTrade]) -> None:
+        """Send the formatted intraday square-off reminder."""
+        await self._send_html(format_squareoff_reminder(trades))
+
+    async def notify_trade_action(self, action: dict[str, Any]) -> None:
+        """Deliver deduplicated advisory trade/risk recommendations (no auto-execution)."""
+        action_name = str(action.get("action") or "NONE").upper()
+        if action_name == "NONE":
+            return
+
+        dedup_key = (
+            str(action.get("trade_id") or action.get("sector") or "SYSTEM"),
+            action_name,
+            str(action.get("reason") or ""),
+        )
+        if dedup_key in self._sent_action_keys:
+            return
+        self._sent_action_keys.add(dedup_key)
+
+        message = action.get("message") or (
+            f"{action_name}: {action.get('symbol', 'PORTFOLIO')} "
+            f"({action.get('reason', 'review_required')}). Manual action on Kite required."
+        )
+        await self._send_html(f"🔔 <b>TRADE / RISK ADVISORY</b>\n{html.escape(str(message), quote=False)}")
+
+    # ------------------------------------------------------------------
+    # Inline Button Callbacks
+    # ------------------------------------------------------------------
+
+    async def _handle_invalid_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        if not self._is_authorized(update):
+            await query.answer("Unauthorized.", show_alert=True)
+            return
+        await query.answer("Invalid or unrecognized action.", show_alert=True)
+
+    async def _handle_mute_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if query is None:
+            return
+        if not self._is_authorized(update):
+            await query.answer("Unauthorized.", show_alert=True)
+            return
+
+        raw_data = query.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) != 2 or not parts[1].strip():
+            await query.answer("Invalid callback data.", show_alert=True)
+            return
+
+        signal_id = parts[1].strip()
+        signal = await self._repo.get_signal_by_id(signal_id)
+        if signal is None:
+            await query.answer("Signal not found.", show_alert=True)
+            return
+
+        if signal.status in (SignalStatus.IGNORED, SignalStatus.TAKEN):
+            await query.answer(f"Signal already {signal.status.value}.", show_alert=False)
+            return
+
+        await self._repo.update_signal_status(signal.id, SignalStatus.IGNORED)
+        await self._repo.mute_symbol(
+            self._trading_day_provider(),
+            signal.section.value,
+            signal.symbol,
+            "Muted via Telegram",
+        )
+        await query.answer("Muted for today.", show_alert=False)
+        await self._send_html(
+            f"🔕 Ignored <b>{html.escape(signal.symbol)}</b> ({signal.section.value}) and muted for today."
+        )
+
+    async def _handle_take_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        query = update.callback_query
+        if query is None:
+            return ConversationHandler.END
+        if not self._is_authorized(update):
+            await query.answer("Unauthorized.", show_alert=True)
+            return ConversationHandler.END
+
+        raw_data = query.data or ""
+        parts = raw_data.split(":", 1)
+        if len(parts) != 2 or not parts[1].strip():
+            await query.answer("Invalid callback data.", show_alert=True)
+            return ConversationHandler.END
+
+        signal_id = parts[1].strip()
+        signal = await self._repo.get_signal_by_id(signal_id)
+        if signal is None:
+            await query.answer("Signal not found.", show_alert=True)
+            return ConversationHandler.END
+
+        if signal.status in (SignalStatus.TAKEN, SignalStatus.IGNORED):
+            await query.answer(f"Signal already {signal.status.value}.", show_alert=False)
+            return ConversationHandler.END
+
+        assert context.user_data is not None
+        context.user_data[_PENDING_SIGNAL_KEY] = signal.id
+        await query.answer("Enter actual fill details.", show_alert=False)
+
+        if signal.section == Section.FNO:
+            legs = signal.metadata.get("legs") or []
+            example = ";".join(f"{leg['instrument_key']}=<price>:<qty>" for leg in legs)
+            await self._send_html(
+                f"Enter actual F&amp;O basket fills for <b>{html.escape(signal.symbol)}</b>:\n"
+                f"<code>{html.escape(example)}</code>\nSend /cancel to abort."
+            )
+        else:
+            await self._send_html(
+                f"Enter actual filled average price and quantity for <b>{html.escape(signal.symbol)}</b>:\n"
+                "<code>1234.50 50</code>\nSend /cancel to abort."
+            )
+        return _AWAITING_FILL
+
+    async def _handle_fill_submission(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        if not self._is_authorized(update):
+            return ConversationHandler.END
+
+        assert context.user_data is not None
+        signal_id = context.user_data.get(_PENDING_SIGNAL_KEY)
+        if not signal_id:
+            await self._safe_reply(update, "No pending trade confirmation found.")
+            return ConversationHandler.END
+
+        signal = await self._repo.get_signal_by_id(signal_id)
+        if signal is None or signal.status in (SignalStatus.TAKEN, SignalStatus.IGNORED):
+            context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+            await self._safe_reply(update, "Signal is no longer available for confirmation.")
+            return ConversationHandler.END
+
+        raw_text = (update.effective_message.text if update.effective_message else "") or ""
+        try:
+            if signal.section == Section.FNO:
+                expected_legs = signal.metadata.get("legs") or []
+                legs = parse_fno_fills(raw_text, expected_legs)
+                avg_entry = sum(leg.entry_price or 0.0 for leg in legs) / len(legs)
+                total_qty = legs[0].quantity
+                trade_legs = tuple(legs)
+                product = "NRML"
+            else:
+                avg_entry, total_qty = parse_equity_fill(raw_text)
+                trade_legs = ()
+                product = "MIS" if signal.section == Section.INTRADAY else "CNC"
+        except DataValidationError as exc:
+            await self._safe_reply(
+                update,
+                f"Invalid fill input: {html.escape(str(exc))}\nPlease retry or send /cancel.",
+            )
+            return _AWAITING_FILL
+
+        sector_conc_meta = signal.metadata.get("sector_concentration")
+        sector = (
+            str(sector_conc_meta.get("sector"))
+            if isinstance(sector_conc_meta, dict) and sector_conc_meta.get("sector")
+            else None
+        )
+
+        # Check sector concentration before creating the trade (advisory warning only).
+        conc_warning_msg: str | None = None
+        if sector:
+            conc = await self._risk_manager.check_sector_concentration(sector)
+            if conc["warning"]:
+                conc_warning_msg = conc["message"]
+
+        trade = ActiveTrade(
+            id=f"trd-{uuid4().hex[:12]}",
+            signal_id=signal.id,
+            section=signal.section,
+            symbol=signal.symbol,
+            instrument_key=signal.instrument_key,
+            direction=signal.direction,
+            product=product,
+            entry_price=avg_entry,
+            quantity=total_qty,
+            sector=sector,
+            stop_loss=signal.stop_loss,
+            target_1=signal.target_1,
+            target_2=signal.target_2,
+            legs=trade_legs,
+            status=TradeStatus.OPEN,
+        )
+        await self._repo.create_active_trade(trade)
+        context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+
+        if trade_legs and self._stream_manager is not None:
+            leg_keys = [leg.instrument_key for leg in trade_legs]
+            await self._stream_manager.subscribe_active_trade_instruments(leg_keys)
+
+        confirmation = (
+            f"✅ Logged active trade <b>{html.escape(trade.id)}</b> for "
+            f"<b>{html.escape(trade.symbol)}</b> ({trade.section.value} / {trade.product}) | "
+            f"Entry ₹{avg_entry:,.2f} | Qty {total_qty}."
+        )
+        if conc_warning_msg:
+            confirmation += f"\n⚠️ {html.escape(conc_warning_msg)}"
+        confirmation += "\n<i>Tracking only — no order has been placed or modified.</i>"
+        await self._safe_reply(update, confirmation)
+        return ConversationHandler.END
+
+    async def _handle_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        if not self._is_authorized(update):
+            return ConversationHandler.END
+        if context.user_data is not None:
+            context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+        await self._safe_reply(update, "Fill confirmation cancelled.")
+        return ConversationHandler.END
+
+    async def _handle_conversation_timeout(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> int:
+        if context.user_data is not None:
+            context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+        if self._is_authorized(update):
+            await self._send_html("⌛ Fill confirmation timed out. Tap the button again if needed.")
+        return ConversationHandler.END
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+
+    async def _cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        await self._safe_reply(
+            update,
+            "<b>market-scanner bot active</b>\n"
+            "Commands: /status, /positions, /pnl, /watchlist, /mute_all, /close_trade\n"
+            "<i>Manual execution on Kite only — no broker orders are placed automatically.</i>",
+        )
+
+    async def _cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        today = self._trading_day_provider()
+        control = await self._repo.get_daily_control(today)
+        open_trades = await self._repo.get_active_trades()
+        runtime = self._status_provider() if self._status_provider is not None else {}
+
+        status_payload = {
+            "connected": self._stream_manager.is_connected() if self._stream_manager else runtime.get("connected"),
+            "feed_age_seconds": (
+                self._stream_manager.get_feed_age_seconds()
+                if self._stream_manager
+                else runtime.get("feed_age_seconds")
+            ),
+            "intraday_safe": (
+                self._stream_manager.is_intraday_safe()
+                if self._stream_manager
+                else runtime.get("intraday_safe")
+            ),
+            "subscribed_count": (
+                len(self._stream_manager.get_subscribed_keys())
+                if self._stream_manager
+                else runtime.get("subscribed_count")
+            ),
+            "open_trades_count": len(open_trades),
+            "mute_all": control["mute_all"],
+            "daily_loss_locked": control["daily_loss_locked"],
+            "token_expiry_warning": runtime.get("token_expiry_warning"),
+        }
+        text = format_status(status_payload)
+        extras: list[str] = []
+        for label, key in (
+            ("Upstox Auth", "upstox_auth_status"),
+            ("Premarket", "premarket_status"),
+            ("F&O Freshness", "fno_freshness"),
+        ):
+            if runtime.get(key) is not None:
+                extras.append(f"{label}: {html.escape(str(runtime[key]))}")
+        if extras:
+            text += "\n" + "\n".join(extras)
+        await self._safe_reply(update, text)
+
+    async def _cmd_positions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        trades = await self._repo.get_active_trades()
+        await self._safe_reply(update, format_positions(trades))
+
+    async def _cmd_pnl(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        today = self._trading_day_provider()
+        breakdown = await self._repo.get_pnl_breakdown(today)
+        lines = [
+            f"<b>P&amp;L SUMMARY ({today.isoformat()})</b>",
+            "",
+            f"Live Unrealized P&amp;L: ₹{breakdown['unrealized_pnl']:,.2f}",
+            f"Logged Realized P&amp;L: ₹{breakdown['realized_pnl']:,.2f}",
+            f"<b>Combined P&amp;L: ₹{breakdown['combined_pnl']:,.2f}</b>",
+            "",
+            "<b>By Section:</b>",
+        ]
+        for sec, vals in breakdown["by_section"].items():
+            lines.append(
+                f"• {sec}: Unrealized ₹{vals['unrealized']:,.2f} | Realized ₹{vals['realized']:,.2f}"
+            )
+        await self._safe_reply(update, "\n".join(lines))
+
+    async def _cmd_watchlist(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        today = self._trading_day_provider()
+        signals = await self._repo.get_signals(today)
+        if not signals:
+            await self._safe_reply(update, f"<b>WATCHLIST ({today.isoformat()})</b>\nNo signals generated today.")
+            return
+
+        lines = [f"<b>WATCHLIST ({today.isoformat()})</b>", ""]
+        for sig in signals:
+            lines.append(
+                f"• <b>{html.escape(sig.symbol)}</b> ({sig.section.value} {sig.direction.value}) | "
+                f"Score {sig.score:+} | Status: {sig.status.value}"
+            )
+        await self._safe_reply(update, "\n".join(lines))
+
+    async def _cmd_mute_all(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        today = self._trading_day_provider()
+        await self._repo.set_daily_control(today, mute_all=True)
+        await self._safe_reply(update, f"🔕 All new alerts muted for {today.isoformat()}.")
+
+    async def _cmd_close_trade(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        args = context.args or []
+        if len(args) < 2:
+            await self._safe_reply(
+                update,
+                "Usage:\n"
+                "• Equity: <code>/close_trade &lt;trade_id&gt; &lt;exit_price&gt;</code>\n"
+                "• F&amp;O: <code>/close_trade &lt;trade_id&gt; key1=exit1;key2=exit2</code>",
+            )
+            return
+
+        trade_id = args[0].strip()
+        exit_input = " ".join(args[1:]).strip()
+        trade = await self._repo.get_trade_by_id(trade_id)
+        if trade is None:
+            await self._safe_reply(update, f"Trade <b>{html.escape(trade_id)}</b> not found.")
+            return
+        if trade.status == TradeStatus.CLOSED:
+            await self._safe_reply(update, f"Trade <b>{html.escape(trade_id)}</b> is already closed.")
+            return
+
+        try:
+            if trade.legs:
+                exit_map = parse_fno_exit_prices(exit_input, trade.legs)
+                realized_pnl = 0.0
+                for leg in trade.legs:
+                    if leg.entry_price is None:
+                        raise DataValidationError(f"Leg {leg.instrument_key} is missing entry_price.")
+                    leg_exit = exit_map[leg.instrument_key]
+                    if leg.side == "BUY":
+                        realized_pnl += (leg_exit - leg.entry_price) * leg.quantity
+                    else:
+                        realized_pnl += (leg.entry_price - leg_exit) * leg.quantity
+                stored_exit_price: float | None = None
+            else:
+                try:
+                    exit_price = float(exit_input)
+                except ValueError as exc:
+                    raise DataValidationError("Exit price must be a positive number.") from exc
+                if not math.isfinite(exit_price) or exit_price <= 0:
+                    raise DataValidationError("Exit price must be finite and positive.")
+                if trade.direction == Direction.BULLISH:
+                    realized_pnl = (exit_price - trade.entry_price) * trade.quantity
+                else:
+                    realized_pnl = (trade.entry_price - exit_price) * trade.quantity
+                stored_exit_price = exit_price
+        except DataValidationError as exc:
+            await self._safe_reply(update, f"Invalid close input: {html.escape(str(exc))}")
+            return
+
+        await self._repo.update_trade(
+            trade.id,
+            {
+                "status": TradeStatus.CLOSED,
+                "realized_pnl": realized_pnl,
+                "live_pnl": 0.0,
+                "exit_price": stored_exit_price,
+                "closed_at": self._clock(),
+            },
+        )
+        locked = await self._risk_manager.is_daily_loss_locked()
+        msg = (
+            f"✅ Closed <b>{html.escape(trade.id)}</b> ({html.escape(trade.symbol)}) | "
+            f"Realized P&amp;L: ₹{realized_pnl:,.2f}."
+        )
+        if locked:
+            msg += "\n🚨 <b>Daily drawdown lockout active</b> — new Intraday/F&amp;O signals suppressed today."
+        await self._safe_reply(update, msg)
