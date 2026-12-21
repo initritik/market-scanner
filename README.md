@@ -174,3 +174,66 @@ sudo logrotate -d /etc/logrotate.d/market-scanner
 # Manual restart (e.g., after updating code or renewing UPSTOX_ACCESS_TOKEN in .env)
 sudo systemctl restart scanner.service
 ```
+
+## Complete Setup & Operations Guide
+
+### Local Windows Development
+
+```powershell
+# 1. Create and activate virtual environment
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+
+# 2. Install runtime and dev dependencies
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-dev.txt
+python -m pip check
+
+# 3. Copy and edit .env locally (never commit .env)
+Copy-Item .env.example .env
+
+# 4. Run full test suite
+python -m pytest -q
+
+# 5. Launch scanner
+python main.py
+```
+
+### Upstox Analytics Token Setup
+
+1. Generate a **read-only Analytics Token** from your Upstox developer portal (no order-placement scope required).
+2. Set `UPSTOX_ACCESS_TOKEN` in `.env` (never commit or paste into logs).
+3. Set `UPSTOX_TOKEN_EXPIRES_AT` as an ISO-8601 timestamp with timezone (e.g., `2027-01-15T03:30:00+05:30`).
+4. Pre-market sends a warning when expiry is within 7 calendar days; once expired, market-data scanners disable automatically until you renew the token manually.
+
+### Telegram Bot Configuration
+
+1. Create a bot via `@BotFather` and copy the token into `TELEGRAM_BOT_TOKEN`.
+2. Obtain your numeric chat ID and set `TELEGRAM_CHAT_ID`. All commands and inline button callbacks are restricted exclusively to this chat ID.
+3. **Commands:** `/start`, `/status`, `/positions`, `/pnl`, `/watchlist`, `/mute_all`, `/close_trade`.
+4. **Inline buttons on every signal:**
+   - `[✅ Mark Taken on Kite]` (`TAKE:{signal_id}`) — prompts for actual filled price & quantity (`1234.50 50` for equity, or `instrument_key=price:qty;...` for F&O).
+   - `[❌ Ignore / Mute Today]` (`MUTE:{signal_id}`) — marks signal `IGNORED` and suppresses that symbol/section for the rest of the trading day.
+
+### Manual Kite Trading Instructions
+
+- **Intraday (MIS):** Place entry trigger, stop-loss, and `1:2` target manually on Kite using the alerted `Kite MIS Quantity`. Square off open MIS positions manually before close (reminder sent at `15:05 IST`).
+- **Swing (CNC / GTT OCO):** Use `CNC Limit + GTT OCO` manually for bullish setups within the alerted entry range. Bearish setups are restricted to eligible F&O stock futures (`NRML`). Re-check morning opening gaps at `09:25 IST` before acting.
+- **F&O Basket (NRML):** Always place all **BUY** hedge legs **first**, confirm fills, then execute **SELL** legs. Verify margin requirements on Kite before submitting any basket.
+- **Boundary:** `market-scanner` **never** connects to Zerodha Kite and **never** places, modifies, or cancels orders or GTTs.
+
+### Memory Monitoring & SQLite Backup/Recovery
+
+```bash
+# Inspect current process or running scanner PID on Linux/EC2 (uses /proc, no psutil)
+python tools/check_memory.py
+python tools/check_memory.py "$(systemctl show -p MainPID --value scanner.service)"
+
+# Safe hot SQLite backup (WAL-aware)
+sqlite3 /opt/market-scanner/storage/scanner.db ".backup '/opt/market-scanner/storage/backup-scanner.db'"
+
+# Integrity check before restoring
+sqlite3 /opt/market-scanner/storage/backup-scanner.db "PRAGMA integrity_check;"
+```
+
+To recover from a backup: stop `scanner.service`, copy the verified backup over `/opt/market-scanner/storage/scanner.db` (removing old `-wal`/`-shm` files from the replaced DB only), ensure `marketbot:marketbot` ownership, and restart `scanner.service`.
