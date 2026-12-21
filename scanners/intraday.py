@@ -244,14 +244,15 @@ class IntradayScanner:
             return None
 
         tick_size = instrument.tick_size if instrument.tick_size and instrument.tick_size > 0 else _DEFAULT_TICK_SIZE
+        tick_dec = Decimal(str(tick_size))
         if direction == Direction.BULLISH:
-            entry_price = ceil_to_tick(max(orh, pdh) + tick_size, tick_size)
-            stop_loss = floor_to_tick(min(atp, candle.low) - tick_size, tick_size)
+            entry_price = ceil_to_tick(float(Decimal(str(max(orh, pdh))) + tick_dec), tick_size)
+            stop_loss = floor_to_tick(float(Decimal(str(min(atp, candle.low))) - tick_dec), tick_size)
             if stop_loss <= 0 or stop_loss >= entry_price:
                 return None
         else:
-            entry_price = floor_to_tick(min(orl, pdl) - tick_size, tick_size)
-            stop_loss = ceil_to_tick(max(atp, candle.high) + tick_size, tick_size)
+            entry_price = floor_to_tick(float(Decimal(str(min(orl, pdl))) - tick_dec), tick_size)
+            stop_loss = ceil_to_tick(float(Decimal(str(max(atp, candle.high))) + tick_dec), tick_size)
             if entry_price <= 0 or stop_loss <= entry_price:
                 return None
 
