@@ -1,0 +1,331 @@
+"""APScheduler 3.x AsyncIOScheduler orchestration for all market-scanner jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from alerts.telegram_bot import ScannerTelegramBot
+from common.clock import is_weekday, now_ist, to_ist
+from common.logging_config import redact_secrets
+from common.models import Candle, Section, Signal
+from config import PROJECT_ROOT, Settings
+from jobs.grading import SignalGrader
+from storage.db import Database
+from storage.repositories import ScannerRepository
+
+logger = logging.getLogger(__name__)
+
+IST_ZONE = ZoneInfo("Asia/Kolkata")
+_FNO_POLL_STOP_TIME = time(15, 0)
+_INTRADAY_START_TIME = time(9, 30)
+_INTRADAY_END_TIME = time(14, 45)
+
+
+def _default_holiday_checker(cache_dir: Path) -> Callable[[date], Awaitable[bool]]:
+    async def _is_holiday(trading_day: date) -> bool:
+        path = cache_dir / f"holidays_{trading_day.year}.json"
+        if not path.is_file():
+            return False
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        holidays = payload.get("holidays") if isinstance(payload, dict) else None
+        return isinstance(holidays, dict) and trading_day.isoformat() in holidays
+
+    return _is_holiday
+
+
+class ScannerScheduler:
+    """Coordinates scheduled jobs and event-driven 15m intraday scanning in IST."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        database: Database,
+        repository: ScannerRepository,
+        *,
+        premarket_job: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        start_stream_job: Callable[[], Awaitable[None]] | None = None,
+        stop_stream_job: Callable[[], Awaitable[None]] | None = None,
+        fno_poll_job: Callable[[], Awaitable[list[Signal]]] | None = None,
+        swing_gap_job: Callable[[], Awaitable[None]] | None = None,
+        swing_scan_job: Callable[[], Awaitable[list[Signal]]] | None = None,
+        intraday_candle_handler: Callable[[Candle], Awaitable[Signal | None]] | None = None,
+        grader: SignalGrader | None = None,
+        telegram_bot: ScannerTelegramBot | None = None,
+        holiday_checker: Callable[[date], Awaitable[bool]] | None = None,
+        cache_dir: Path | None = None,
+        clock: Callable[[], datetime] = now_ist,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        misfire_grace_time: int = 120,
+    ) -> None:
+        self._settings = settings
+        self._db = database
+        self._repo = repository
+        self._premarket_job = premarket_job
+        self._start_stream_job = start_stream_job
+        self._stop_stream_job = stop_stream_job
+        self._fno_poll_job = fno_poll_job
+        self._swing_gap_job = swing_gap_job
+        self._swing_scan_job = swing_scan_job
+        self._intraday_candle_handler = intraday_candle_handler
+        self._grader = grader
+        self._telegram_bot = telegram_bot
+        self._clock = clock
+        self._sleep = sleep
+        self._misfire_grace_time = misfire_grace_time
+        self._holiday_checker = holiday_checker or _default_holiday_checker(
+            cache_dir or (PROJECT_ROOT / "storage" / "cache")
+        )
+
+        self._scheduler = AsyncIOScheduler(
+            timezone=IST_ZONE,
+            job_defaults={
+                "max_instances": 1,
+                "coalesce": True,
+                "misfire_grace_time": misfire_grace_time,
+            },
+        )
+        self._configured = False
+        self._fno_poll_task: asyncio.Task[None] | None = None
+        self._fno_poll_lock = asyncio.Lock()
+
+    def _cron(self, hour: int, minute: int) -> CronTrigger:
+        return CronTrigger(
+            day_of_week="mon-fri",
+            hour=hour,
+            minute=minute,
+            timezone=IST_ZONE,
+        )
+
+    def configure(self) -> None:
+        """Register all Monday-Friday IST scheduled jobs with max_instances=1."""
+        if self._configured:
+            return
+
+        jobs: tuple[tuple[str, int, int, Callable[[], Awaitable[Any]]], ...] = (
+            ("PREMARKET_INGESTION", 8, 45, self._run_premarket),
+            ("START_WEBSOCKET_STREAM", 9, 15, self._run_start_stream),
+            ("START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
+            ("SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
+            ("MIS_SQUAREOFF_REMINDER", 15, 5, self._run_squareoff_reminder),
+            ("STOP_MARKET_STREAM", 15, 30, self._run_stop_stream),
+            ("SWING_EOD_SCAN", 15, 45, self._run_swing_eod_scan),
+            ("DAILY_SIGNAL_GRADING_AND_REPORT", 15, 50, self._run_daily_grading_and_report),
+            ("FINAL_DATABASE_CHECKPOINT", 16, 25, self._run_final_checkpoint),
+        )
+
+        for job_id, hour, minute, handler in jobs:
+            self._scheduler.add_job(
+                handler,
+                trigger=self._cron(hour, minute),
+                id=job_id,
+                name=job_id,
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=self._misfire_grace_time,
+            )
+
+        self._configured = True
+
+    def start(self) -> None:
+        """Configure (if needed) and start the AsyncIOScheduler."""
+        if not self._configured:
+            self.configure()
+        if not self._scheduler.running:
+            self._scheduler.start()
+
+    async def shutdown(self) -> None:
+        """Stop F&O polling, shut down scheduler cleanly, and checkpoint SQLite."""
+        await self._stop_fno_polling()
+
+        if self._scheduler.running:
+            self._scheduler.shutdown(wait=True)
+
+        try:
+            await self._db.checkpoint()
+        except RuntimeError:
+            # Database already closed by caller.
+            pass
+
+    def get_registered_job_ids(self) -> list[str]:
+        """Return IDs of all registered scheduled jobs."""
+        return [job.id for job in self._scheduler.get_jobs()]
+
+    async def run_job_with_guard(
+        self,
+        job_name: str,
+        coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        check_holiday: bool = True,
+        run_key: str | None = None,
+    ) -> Any:
+        """Run a scheduled job idempotently with holiday check and exception isolation."""
+        current_ist = to_ist(self._clock())
+        trading_day = current_ist.date()
+
+        if not is_weekday(trading_day):
+            return None
+        if check_holiday and await self._holiday_checker(trading_day):
+            logger.info("Skipping %s on NSE holiday %s.", job_name, trading_day.isoformat())
+            return None
+
+        deterministic_key = run_key or f"{job_name}:{trading_day.isoformat()}"
+        job_id = await self._repo.start_job(job_name, deterministic_key)
+        if job_id is None:
+            logger.info("Duplicate run prevented for %s (%s).", job_name, deterministic_key)
+            return None
+
+        try:
+            outcome = await coro_factory()
+            await self._repo.finish_job(job_id, "COMPLETED", {"trading_day": trading_day.isoformat()})
+            return outcome
+        except Exception as exc:
+            safe_error = redact_secrets(str(exc))
+            logger.exception("Scheduled job %s failed: %s", job_name, safe_error)
+            await self._repo.finish_job(job_id, "FAILED", {"error": type(exc).__name__})
+            return None
+
+    # ------------------------------------------------------------------
+    # Event-driven Intraday Handler (completed 15m candles only)
+    # ------------------------------------------------------------------
+
+    async def on_completed_candle(self, candle: Candle) -> Signal | None:
+        """Dispatch completed 15m candles to IntradayScanner within 09:30-14:45 IST."""
+        if candle.interval != "15m" or self._intraday_candle_handler is None:
+            return None
+        ts_ist = to_ist(candle.timestamp)
+        if not is_weekday(ts_ist.date()):
+            return None
+        if await self._holiday_checker(ts_ist.date()):
+            return None
+
+        bar_time = ts_ist.timetz().replace(tzinfo=None)
+        if bar_time < _INTRADAY_START_TIME or bar_time > _INTRADAY_END_TIME:
+            return None
+
+        try:
+            return await self._intraday_candle_handler(candle)
+        except Exception as exc:
+            logger.exception("Intraday candle handler failed: %s", redact_secrets(str(exc)))
+            return None
+
+    # ------------------------------------------------------------------
+    # F&O Polling Task (09:20-15:00 IST, non-overlapping)
+    # ------------------------------------------------------------------
+
+    async def _stop_fno_polling(self) -> None:
+        task = self._fno_poll_task
+        self._fno_poll_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def _fno_polling_loop(self) -> None:
+        interval = max(180, min(300, int(self._settings.fno_poll_interval_seconds)))
+        while True:
+            current_ist = to_ist(self._clock())
+            if not is_weekday(current_ist.date()):
+                return
+            current_time = current_ist.timetz().replace(tzinfo=None)
+            if current_time >= _FNO_POLL_STOP_TIME:
+                logger.info("Stopping F&O polling loop at %s IST.", current_time.strftime("%H:%M"))
+                return
+
+            if self._fno_poll_job is not None and not self._fno_poll_lock.locked():
+                async with self._fno_poll_lock:
+                    try:
+                        await self._fno_poll_job()
+                    except Exception as exc:
+                        logger.exception("F&O polling cycle failed: %s", redact_secrets(str(exc)))
+
+            await self._sleep(interval)
+
+    # ------------------------------------------------------------------
+    # Scheduled Job Wrappers
+    # ------------------------------------------------------------------
+
+    async def _run_premarket(self) -> Any:
+        if self._premarket_job is None:
+            return None
+        return await self.run_job_with_guard(
+            "PREMARKET_INGESTION", self._premarket_job, check_holiday=False
+        )
+
+    async def _run_start_stream(self) -> Any:
+        if self._start_stream_job is None:
+            return None
+        return await self.run_job_with_guard("START_WEBSOCKET_STREAM", self._start_stream_job)
+
+    async def _run_start_fno_polling(self) -> Any:
+        async def _launch() -> None:
+            if self._fno_poll_task is not None and not self._fno_poll_task.done():
+                return
+            self._fno_poll_task = asyncio.create_task(self._fno_polling_loop(), name="fno-polling-loop")
+
+        return await self.run_job_with_guard("START_FNO_POLLING", _launch)
+
+    async def _run_swing_gap_invalidation(self) -> Any:
+        if self._swing_gap_job is None:
+            return None
+        return await self.run_job_with_guard("SWING_GAP_INVALIDATION", self._swing_gap_job)
+
+    async def _run_squareoff_reminder(self) -> Any:
+        async def _remind() -> None:
+            intraday_trades = await self._repo.get_active_trades(section=Section.INTRADAY.value)
+            fno_trades = await self._repo.get_active_trades(section=Section.FNO.value)
+            combined = [*intraday_trades, *fno_trades]
+            if self._telegram_bot is not None:
+                await self._telegram_bot.send_squareoff_reminder(combined)
+
+        return await self.run_job_with_guard("MIS_SQUAREOFF_REMINDER", _remind)
+
+    async def _run_stop_stream(self) -> Any:
+        async def _stop() -> None:
+            await self._stop_fno_polling()
+            if self._stop_stream_job is not None:
+                await self._stop_stream_job()
+
+        return await self.run_job_with_guard("STOP_MARKET_STREAM", _stop)
+
+    async def _run_swing_eod_scan(self) -> Any:
+        if self._swing_scan_job is None:
+            return None
+        return await self.run_job_with_guard("SWING_EOD_SCAN", self._swing_scan_job)
+
+    async def _run_daily_grading_and_report(self) -> Any:
+        if self._grader is None:
+            return None
+
+        async def _grade_and_report() -> dict[str, Any]:
+            trading_day = to_ist(self._clock()).date()
+            await self._grader.grade_all(trading_day)
+            summary = await self._grader.build_daily_summary(trading_day)
+            if self._telegram_bot is not None:
+                await self._telegram_bot.send_daily_summary(summary)
+            return summary
+
+        return await self.run_job_with_guard("DAILY_SIGNAL_GRADING_AND_REPORT", _grade_and_report)
+
+    async def _run_final_checkpoint(self) -> Any:
+        async def _checkpoint() -> None:
+            await self._db.checkpoint()
+
+        return await self.run_job_with_guard(
+            "FINAL_DATABASE_CHECKPOINT", _checkpoint, check_holiday=False
+        )
