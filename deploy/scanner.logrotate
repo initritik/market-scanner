@@ -1,0 +1,9 @@
+/var/log/market-scanner/scanner.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 marketbot marketbot
+}

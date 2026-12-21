@@ -1,0 +1,80 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: EventBridge Scheduler start/stop automation for the market-scanner EC2 instance (ap-south-1).
+
+Parameters:
+  InstanceId:
+    Type: String
+    Description: EC2 instance ID running market-scanner (e.g., i-0123456789abcdef0).
+    AllowedPattern: '^i-[0-9a-f]{8,17}$'
+    ConstraintDescription: Must be a valid EC2 instance ID starting with i-.
+
+  ScheduleEnabled:
+    Type: String
+    Default: 'ENABLED'
+    AllowedValues:
+      - 'ENABLED'
+      - 'DISABLED'
+    Description: Enable or disable both start and stop schedules.
+
+Resources:
+  SchedulerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: MarketScannerEC2StartStop
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:StartInstances
+                  - ec2:StopInstances
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}'
+
+  StartMarketScannerSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub 'market-scanner-start-${InstanceId}'
+      Description: Start market-scanner EC2 instance at 08:30 IST Monday-Friday.
+      ScheduleExpression: 'cron(30 8 ? * MON-FRI *)'
+      ScheduleExpressionTimezone: 'Asia/Kolkata'
+      State: !Ref ScheduleEnabled
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: 'arn:aws:scheduler:::aws-sdk:ec2:startInstances'
+        RoleArn: !GetAtt SchedulerExecutionRole.Arn
+        Input: !Sub '{"InstanceIds":["${InstanceId}"]}'
+
+  StopMarketScannerSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub 'market-scanner-stop-${InstanceId}'
+      Description: Stop market-scanner EC2 instance at 16:30 IST Monday-Friday (triggers OS SIGTERM).
+      ScheduleExpression: 'cron(30 16 ? * MON-FRI *)'
+      ScheduleExpressionTimezone: 'Asia/Kolkata'
+      State: !Ref ScheduleEnabled
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: 'arn:aws:scheduler:::aws-sdk:ec2:stopInstances'
+        RoleArn: !GetAtt SchedulerExecutionRole.Arn
+        Input: !Sub '{"InstanceIds":["${InstanceId}"]}'
+
+Outputs:
+  SchedulerExecutionRoleArn:
+    Description: IAM role ARN assumed by EventBridge Scheduler.
+    Value: !GetAtt SchedulerExecutionRole.Arn
+  StartScheduleArn:
+    Description: ARN of the weekday 08:30 IST EC2 start schedule.
+    Value: !GetAtt StartMarketScannerSchedule.Arn
+  StopScheduleArn:
+    Description: ARN of the weekday 16:30 IST EC2 stop schedule.
+    Value: !GetAtt StopMarketScannerSchedule.Arn

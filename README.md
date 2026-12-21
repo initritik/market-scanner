@@ -106,3 +106,71 @@ market-scanner/
    ```
 
    Never commit `.env` or real tokens to version control.
+
+## Production Deployment (AWS EC2 — Ubuntu 24.04 LTS)
+
+Target environment: `ap-south-1` (Mumbai), `t4g.micro` (ARM64) or `t3.micro` (x86_64), **20 GB EBS `gp3`** volume (do **not** store `storage/scanner.db` on ephemeral instance-store storage). No Docker, Redis, PostgreSQL, or Celery.
+
+### 1. Initial EC2 Setup
+
+```bash
+# SSH into your EC2 instance
+ssh -i /path/to/your-key.pem ubuntu@<EC2_PUBLIC_IP_OR_DNS>
+
+# Clone or upload the repository, create /opt/market-scanner/.env with real credentials
+# and LOG_PATH=/var/log/market-scanner/scanner.log, then run the idempotent installer:
+sudo bash deploy/setup_ec2.sh
+```
+
+The script validates Ubuntu 24.04, installs system packages, sets `Asia/Kolkata`, creates the `marketbot` system user, syncs code to `/opt/market-scanner` without overwriting existing `.env` or SQLite DB/WAL/SHM files, creates `/opt/market-scanner/.venv`, configures a persistent 2 GB `/swapfile` in `/etc/fstab`, installs `deploy/scanner.service` and `deploy/scanner.logrotate` (daily, 14-day retention, delayed compression, `create` rotation compatible with `WatchedFileHandler`), and enables `scanner.service`.
+
+### 2. CloudFormation EC2 Start/Stop Scheduler
+
+`deploy/ec2-scheduler.yaml` deploys two EventBridge Scheduler rules (no AWS Lambda, no static IAM credentials):
+
+- **Start:** `cron(30 8 ? * MON-FRI *)` (`Asia/Kolkata`, 08:30 IST) — calls `ec2:StartInstances`
+- **Stop:** `cron(30 16 ? * MON-FRI *)` (`Asia/Kolkata`, 16:30 IST) — calls `ec2:StopInstances`
+
+Deploy in `ap-south-1`:
+
+```bash
+aws cloudformation deploy \
+  --region ap-south-1 \
+  --stack-name market-scanner-ec2-scheduler \
+  --template-file deploy/ec2-scheduler.yaml \
+  --capabilities CAPABILITY_IAM \
+  --parameter-overrides \
+    InstanceId=i-0123456789abcdef0 \
+    ScheduleEnabled=ENABLED
+```
+
+#### Least-Privilege IAM Permissions
+
+The template creates an IAM role trusted strictly by `scheduler.amazonaws.com` allowing only:
+
+- `ec2:StartInstances` on `arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}`
+- `ec2:StopInstances` on `arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${InstanceId}`
+
+### 3. Graceful Shutdown & SQLite Safety
+
+When EventBridge stops the instance at 16:30 IST (after the 16:25 IST final WAL checkpoint), `systemd` sends `SIGTERM` to `main.py` (`TimeoutStopSec=90`). The application stops APScheduler, disconnects the WebSocket stream, notifies Telegram, stops Telegram polling, closes the Upstox REST client, checkpoints SQLite WAL, closes the SQLite connection, and flushes log handlers before exiting.
+
+### 4. Operations, Status & Logs
+
+```bash
+# Check service status
+sudo systemctl status scanner.service
+
+# Inspect journald logs
+sudo journalctl -u scanner.service -n 100 --no-pager
+sudo journalctl -u scanner.service -f
+
+# Inspect application file log
+sudo tail -n 100 /var/log/market-scanner/scanner.log
+
+# Dry-run logrotate configuration
+sudo logrotate -d /etc/logrotate.d/market-scanner
+
+# Manual restart (e.g., after updating code or renewing UPSTOX_ACCESS_TOKEN in .env)
+sudo systemctl restart scanner.service
+```

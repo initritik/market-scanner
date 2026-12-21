@@ -1,0 +1,36 @@
+[Unit]
+Description=Automated Indian Stock Market Scanner (Upstox + Telegram)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=marketbot
+Group=marketbot
+WorkingDirectory=/opt/market-scanner
+
+EnvironmentFile=/opt/market-scanner/.env
+
+ExecStart=/opt/market-scanner/.venv/bin/python /opt/market-scanner/main.py
+
+Restart=always
+RestartSec=10
+
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+MemoryHigh=320M
+MemoryMax=350M
+
+UMask=0027
+LimitNOFILE=4096
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+ReadWritePaths=/opt/market-scanner/storage /var/log/market-scanner
+
+[Install]
+WantedBy=multi-user.target
