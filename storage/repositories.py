@@ -667,6 +667,20 @@ class ScannerRepository:
         )
         return int(row[0]) if row is not None else 0
 
+    async def get_realized_pnl_for_day(self, trading_day: date) -> float:
+        """Sum logged realized PnL for trades closed (or taken) on ``trading_day``."""
+        prefix = f"{trading_day.isoformat()}%"
+        row = await self._db.fetch_one(
+            """
+            SELECT COALESCE(SUM(realized_pnl), 0.0)
+            FROM active_trades
+            WHERE (closed_at IS NOT NULL AND closed_at LIKE ?)
+               OR (closed_at IS NULL AND taken_at LIKE ?)
+            """,
+            (prefix, prefix),
+        )
+        return float(row[0]) if row is not None and row[0] is not None else 0.0
+
     async def mute_symbol(self, trading_day: date, section: str, symbol: str, reason: str) -> None:
         """Persist a symbol mute for a trading day and section."""
         norm_section = Section(_normalize_enum_value(section)).value
