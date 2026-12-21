@@ -247,6 +247,7 @@ class ScannerTelegramBot:
         self._app.add_handler(CommandHandler("pnl", self._cmd_pnl))
         self._app.add_handler(CommandHandler("watchlist", self._cmd_watchlist))
         self._app.add_handler(CommandHandler("mute_all", self._cmd_mute_all))
+        self._app.add_handler(CommandHandler("unmute_all", self._cmd_unmute_all))
         self._app.add_handler(CommandHandler("close_trade", self._cmd_close_trade))
 
     def _is_authorized(self, update: Update) -> bool:
@@ -550,7 +551,7 @@ class ScannerTelegramBot:
         await self._safe_reply(
             update,
             "<b>market-scanner bot active</b>\n"
-            "Commands: /status, /positions, /pnl, /watchlist, /mute_all, /close_trade\n"
+            "Commands: /status, /positions, /pnl, /watchlist, /mute_all, /unmute_all, /close_trade\n"
             "<i>Manual execution on Kite only — no broker orders are placed automatically.</i>",
         )
 
@@ -646,6 +647,20 @@ class ScannerTelegramBot:
         today = self._trading_day_provider()
         await self._repo.set_daily_control(today, mute_all=True)
         await self._safe_reply(update, f"🔕 All new alerts muted for {today.isoformat()}.")
+
+    async def _cmd_unmute_all(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        today = self._trading_day_provider()
+        await self._repo.set_daily_control(today, mute_all=False)
+        control = await self._repo.get_daily_control(today)
+        msg = f"🔔 Alerts unmuted for {today.isoformat()}."
+        if control["daily_loss_locked"]:
+            msg += (
+                "\n🚨 <b>Note:</b> Daily drawdown lockout is still active — "
+                "new Intraday/F&amp;O signals remain suppressed today."
+            )
+        await self._safe_reply(update, msg)
 
     async def _cmd_close_trade(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):

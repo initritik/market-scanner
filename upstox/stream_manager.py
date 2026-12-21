@@ -368,8 +368,13 @@ class StreamManager:
         return self._feed_stale or age >= self._settings.feed_stale_seconds
 
     def is_intraday_safe(self) -> bool:
-        """Return True only when the live feed is fresh enough for Intraday scanning."""
-        return not self.is_feed_stale()
+        """Return True only when the live feed is connected and fresh enough for Intraday scanning."""
+        return (
+            self._running
+            and self._connected
+            and self._last_tick_ts is not None
+            and not self.is_feed_stale()
+        )
 
     def get_subscribed_keys(self) -> list[str]:
         """Return sorted list of currently required instrument keys."""

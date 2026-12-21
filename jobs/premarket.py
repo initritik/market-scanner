@@ -287,6 +287,7 @@ async def run_premarket(
         "instrument_count": 0,
         "baseline_count": 0,
         "banned_symbols": [],
+        "token_expired": False,
         "token_expiry_warning": False,
         "fno_enabled": False,
     }
@@ -296,6 +297,7 @@ async def run_premarket(
     try:
         # 1. Validate authentication (never expose token, never refresh token).
         token_expired, token_warning, days_left = _check_token_status(settings, effective_date)
+        result["token_expired"] = token_expired
         result["token_expiry_warning"] = token_warning
         if token_expired:
             await notify(

@@ -341,6 +341,16 @@ async def test_commands_and_close_trade_drawdown_lock(tmp_path: Path) -> None:
         await bot._cmd_mute_all(mute_upd, _fake_context())
         assert (await repo.get_daily_control(trading_day))["mute_all"] is True
 
+        # Unauthorized /unmute_all does not change state
+        unauth_unmute = _fake_update(chat_id="111")
+        await bot._cmd_unmute_all(unauth_unmute, _fake_context())
+        assert (await repo.get_daily_control(trading_day))["mute_all"] is True
+
+        # Authorized /unmute_all clears mute_all while preserving daily_loss_locked
+        unmute_upd = _fake_update()
+        await bot._cmd_unmute_all(unmute_upd, _fake_context())
+        assert (await repo.get_daily_control(trading_day))["mute_all"] is False
+
         # /close_trade with loss exceeding DAILY_MAX_LOSS_INR locks daily risk
         close_upd = _fake_update()
         await bot._cmd_close_trade(close_upd, _fake_context([trade.id, "650"]))

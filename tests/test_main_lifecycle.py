@@ -9,17 +9,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+from datetime import timedelta
+
 import pytest
 
+from common.clock import current_trading_date
 from config import Settings, load_settings
 from main import ApplicationContext, build_application, run_application
 
 
-def _temp_settings(tmp_path: Path) -> Settings:
+def _temp_settings(tmp_path: Path, expires_at: str | None = None) -> Settings:
+    default_expiry = f"{(current_trading_date() + timedelta(days=30)).isoformat()}T03:30:00+05:30"
     return load_settings(
         {
             "UPSTOX_ACCESS_TOKEN": "secret-token-xyz",
-            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "UPSTOX_TOKEN_EXPIRES_AT": expires_at or default_expiry,
             "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
             "TELEGRAM_CHAT_ID": "999999",
             "DATABASE_PATH": str(tmp_path / "storage" / "scanner.db"),
@@ -82,6 +86,11 @@ async def test_build_application_wires_all_components(tmp_path: Path) -> None:
         assert (settings.database_path.parent / "cache").is_dir()
         assert len(ctx.scheduler.get_registered_job_ids()) == 9
         assert ctx.telegram_bot._stream_manager is ctx.stream_manager
+        assert ctx.telegram_bot._status_provider is not None
+        initial_status = ctx.telegram_bot._status_provider()
+        assert initial_status["upstox_auth_status"] == "CONFIGURED"
+        assert initial_status["token_expiry_warning"] is False
+        assert ctx.stream_manager.is_intraday_safe() is False
     finally:
         await ctx.scheduler.shutdown()
         await ctx.stream_manager.stop()

@@ -208,6 +208,7 @@ async def test_premarket_happy_path_and_token_warning(tmp_path: Path) -> None:
         assert result["instrument_count"] == 5  # 2 indices + 1 eq + 1 fut + 1 discovered option
         assert result["baseline_count"] == 1
         assert result["banned_symbols"] == ["BANDHANBNK", "IDEA"]
+        assert result["token_expired"] is False
         assert result["token_expiry_warning"] is True
         assert result["fno_enabled"] is True
 
@@ -251,6 +252,7 @@ async def test_premarket_expired_token_disables_scanners(tmp_path: Path) -> None
             )
         assert result["market_open"] is False
         assert result["fno_enabled"] is False
+        assert result["token_expired"] is True
         assert result["token_expiry_warning"] is True
         assert any("expired" in m.lower() for m in messages)
         assert all(_SECRET_TOKEN not in m for m in messages)

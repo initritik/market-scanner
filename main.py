@@ -18,7 +18,7 @@ from common.rate_limiter import AsyncRateLimiter
 from config import Settings, load_settings
 from data.aggregator import CandleAggregator
 from jobs.grading import SignalGrader
-from jobs.premarket import run_premarket
+from jobs.premarket import _check_token_status, run_premarket
 from jobs.scheduler import ScannerScheduler
 from risk.portfolio import PortfolioRiskManager
 from scanners.fno import FNOScanner
@@ -115,12 +115,16 @@ async def build_application(settings: Settings) -> ApplicationContext:
     )
 
     # Shared runtime state updated by pre-market job and read by /status.
+    token_expired, token_warning, _days_left = _check_token_status(settings, current_trading_date())
+    initial_auth_status = (
+        "EXPIRED" if token_expired else ("EXPIRING_SOON" if token_warning else "CONFIGURED")
+    )
     runtime_state: dict[str, Any] = {
         "premarket_status": "PENDING",
-        "token_expiry_warning": False,
-        "upstox_auth_status": "UNKNOWN",
+        "token_expiry_warning": token_warning,
+        "upstox_auth_status": initial_auth_status,
         "fno_freshness": "PENDING",
-        "fno_enabled": True,
+        "fno_enabled": not token_expired,
         "banned_symbols": set(),
     }
     shutting_down = False
@@ -196,9 +200,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
         )
         runtime_state["premarket_status"] = "COMPLETED" if result.get("market_open") else "CLOSED"
         runtime_state["token_expiry_warning"] = bool(result.get("token_expiry_warning"))
-        runtime_state["upstox_auth_status"] = (
-            "EXPIRED" if (result.get("token_expiry_warning") and not result.get("market_open")) else "OK"
-        )
+        if result.get("token_expired"):
+            runtime_state["upstox_auth_status"] = "EXPIRED"
+        elif result.get("token_expiry_warning"):
+            runtime_state["upstox_auth_status"] = "EXPIRING_SOON"
+        else:
+            runtime_state["upstox_auth_status"] = "OK"
         runtime_state["fno_enabled"] = bool(result.get("fno_enabled", False))
         runtime_state["banned_symbols"] = set(result.get("banned_symbols") or ())
         return result

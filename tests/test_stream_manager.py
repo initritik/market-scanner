@@ -144,16 +144,19 @@ async def test_stream_manager_callbacks_subscriptions_and_thread_safety() -> Non
         heartbeat_interval_seconds=0.01,
     )
     assert _SECRET_TOKEN not in repr(manager)
+    assert manager.is_intraday_safe() is False
 
     await manager.start(["NSE_INDEX|Nifty 50", "NSE_EQ|HDFCBANK"])
     assert len(created) == 1
     streamer = created[0]
     assert streamer.auto_reconnect_calls == [False]
+    assert manager.is_intraday_safe() is False
 
-    # Emit open + active trade subscription
+    # Emit open + active trade subscription (still no ticks -> not intraday safe)
     streamer.emit("open")
     await asyncio.sleep(0.02)
     assert manager.is_connected() is True
+    assert manager.is_intraday_safe() is False
     assert streamer.subscribe_calls[-1][1] == "full"
 
     await manager.subscribe_active_trade_instruments(["NSE_FO|OPT_1"])
@@ -182,10 +185,12 @@ async def test_stream_manager_callbacks_subscriptions_and_thread_safety() -> Non
 
     assert agg.get_latest_price("NSE_EQ|HDFCBANK") == pytest.approx(1755.0)
     assert manager.get_last_tick_timestamp() == current_time
+    assert manager.is_intraday_safe() is True
 
     await manager.unsubscribe_instruments(["NSE_FO|OPT_1"])
     assert "NSE_FO|OPT_1" not in manager.get_subscribed_keys()
     await manager.stop()
+    assert manager.is_intraday_safe() is False
     assert streamer.disconnect_count == 1
 
 
