@@ -13,7 +13,7 @@ from typing import Any
 
 from alerts.telegram_bot import ScannerTelegramBot
 from common.clock import current_trading_date, to_ist
-from common.errors import UpstoxAuthenticationError
+from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
 from common.logging_config import configure_logging, redact_secrets
 from common.models import Candle, Instrument, Section
 from common.rate_limiter import AsyncRateLimiter
@@ -31,6 +31,7 @@ from storage.db import Database
 from storage.repositories import ScannerRepository
 from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
 from upstox.instruments import select_nearest_futures
+from upstox.quotes import get_ltp_quotes
 from upstox.rest_client import UpstoxRestClient
 from upstox.stream_manager import StreamManager
 
@@ -109,17 +110,50 @@ def _load_cached_nifty50_isins(cache_dir: Path) -> set[str]:
     return {item["isin"].strip().upper() for item in constituents if item.get("isin")}
 
 
-def _resolve_benchmark_index(indices: list[Instrument]) -> Instrument | None:
-    """Resolve the benchmark index instrument using settings/universe.json."""
-    universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
-    benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50")).strip().casefold()
+def _resolve_index_by_name(indices: list[Instrument], target_name: str) -> Instrument | None:
+    """Resolve an active NSE_INDEX instrument by name or trading_symbol (case-insensitive)."""
+    norm_name = target_name.strip().casefold()
+    if not norm_name:
+        return None
     active_indices = [
         inst for inst in indices if inst.active and inst.segment == "NSE_INDEX" and inst.instrument_type == "INDEX"
     ]
-    matched = next((inst for inst in active_indices if inst.name.strip().casefold() == benchmark_name), None)
+    matched = next((inst for inst in active_indices if inst.name.strip().casefold() == norm_name), None)
     if matched is not None:
         return matched
-    return next((inst for inst in active_indices if inst.trading_symbol.strip().casefold() == benchmark_name), None)
+    return next((inst for inst in active_indices if inst.trading_symbol.strip().casefold() == norm_name), None)
+
+
+def _resolve_benchmark_index(indices: list[Instrument]) -> Instrument | None:
+    """Resolve the benchmark index instrument using settings/universe.json."""
+    universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+    benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+    return _resolve_index_by_name(indices, benchmark_name)
+
+
+def _resolve_india_vix_index(indices: list[Instrument]) -> Instrument | None:
+    """Resolve the India VIX index instrument using settings/universe.json (no hardcoded fallback)."""
+    universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+    raw_name = universe_config.get("indices", {}).get("india_vix")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    return _resolve_index_by_name(indices, raw_name)
+
+
+def _is_poll_quote_fresh(
+    quote: dict[str, Any] | None,
+    trading_day: date,
+    now_ts: datetime,
+    max_age_seconds: float,
+) -> bool:
+    if quote is None:
+        return False
+    quote_ts = quote.get("timestamp")
+    quote_day = quote.get("trade_date")
+    if quote_ts is None or quote_day != trading_day:
+        return False
+    age_seconds = (to_ist(now_ts) - to_ist(quote_ts)).total_seconds()
+    return age_seconds <= max_age_seconds
 
 
 def _derive_fno_eligible_symbols(
@@ -362,11 +396,103 @@ async def build_application(settings: Settings) -> ApplicationContext:
         nifty_candles_fetcher=_fetch_swing_nifty_candles,
         sector_candles_fetcher=_fetch_swing_sector_candles,
     )
+    fno_cycle_state: dict[str, Any] = {
+        "trading_day": None,
+        "india_vix": None,
+        "baselines": {},
+        "nearest_by_key": {},
+        "nearest_by_symbol": {},
+        "prev_futures_oi": {},
+    }
+
+    async def _fetch_fno_india_vix() -> float | None:
+        return fno_cycle_state["india_vix"]
+
+    def _fno_market_context(underlying: Instrument) -> dict[str, Any]:
+        trading_day: date | None = fno_cycle_state["trading_day"]
+        if trading_day is None:
+            return {}
+        now_ts = to_ist(fno_scanner._clock())
+        spot_quote = aggregator.get_latest_quote(underlying.instrument_key)
+        if not _is_poll_quote_fresh(spot_quote, trading_day, now_ts, settings.fno_poll_interval_seconds):
+            return {}
+        assert spot_quote is not None
+        spot = float(spot_quote["ltp"])
+
+        baseline = fno_cycle_state["baselines"].get(underlying.instrument_key)
+        pdh = baseline.get("pdh") if baseline is not None else None
+        pdl = baseline.get("pdl") if baseline is not None else None
+        opening_range = aggregator.get_opening_range(underlying.instrument_key)
+        orh = opening_range.get("high") if (opening_range and opening_range.get("trading_day") == trading_day) else None
+        orl = opening_range.get("low") if (opening_range and opening_range.get("trading_day") == trading_day) else None
+
+        level_breakout = False
+        breakout_direction: str | None = None
+        if (
+            pdh is not None
+            and pdl is not None
+            and orh is not None
+            and orl is not None
+            and pdh > 0
+            and pdl > 0
+            and orh > 0
+            and orl > 0
+        ):
+            if spot > max(float(orh), float(pdh)):
+                level_breakout = True
+                breakout_direction = "BULLISH"
+            elif spot < min(float(orl), float(pdl)):
+                level_breakout = True
+                breakout_direction = "BEARISH"
+
+        return {
+            "spot": spot,
+            "level_breakout": level_breakout,
+            "breakout_direction": breakout_direction,
+        }
+
+    def _fno_futures_state(underlying: Instrument) -> dict[str, Any]:
+        trading_day: date | None = fno_cycle_state["trading_day"]
+        if trading_day is None:
+            return {}
+        fut: Instrument | None = fno_cycle_state["nearest_by_key"].get(underlying.instrument_key)
+        if fut is None:
+            fut = fno_cycle_state["nearest_by_symbol"].get(underlying.trading_symbol.strip().upper())
+        if fut is None:
+            return {}
+
+        now_ts = to_ist(fno_scanner._clock())
+        fut_quote = aggregator.get_latest_quote(fut.instrument_key)
+        if not _is_poll_quote_fresh(fut_quote, trading_day, now_ts, settings.fno_poll_interval_seconds):
+            return {}
+        assert fut_quote is not None
+
+        prev_fut = fno_cycle_state["prev_futures_oi"].get(fut.instrument_key)
+        if prev_fut is None:
+            return {}
+        prev_day = date.fromisoformat(str(prev_fut["trading_day"]))
+        if (trading_day - prev_day).days > _MAX_FUTURES_OI_AGE_DAYS:
+            return {}
+
+        state: dict[str, Any] = {
+            "instrument_key": fut.instrument_key,
+            "trading_symbol": fut.trading_symbol,
+            "ltp": fut_quote["ltp"],
+            "previous_close": prev_fut["closing_price"],
+        }
+        if fut_quote.get("oi") is not None and prev_fut.get("open_interest") is not None:
+            state["oi"] = fut_quote["oi"]
+            state["previous_oi"] = prev_fut["open_interest"]
+        return state
+
     fno_scanner = FNOScanner(
         settings,
         repository,
         risk_manager,
         rest_client=upstox_client,
+        india_vix_provider=_fetch_fno_india_vix,
+        futures_state_provider=_fno_futures_state,
+        market_context_provider=_fno_market_context,
     )
     grader = SignalGrader(
         settings,
@@ -461,10 +587,85 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _fno_poll_job():
         if shutting_down:
             return []
+        trading_day = to_ist(fno_scanner._clock()).date()
         active_eq = await repository.get_active_instruments(segment="NSE_EQ")
         active_idx = await repository.get_active_instruments(segment="NSE_INDEX")
+        active_fo = await repository.get_active_instruments(segment="NSE_FO")
         underlyings = [*active_idx, *active_eq]
-        signals = await fno_scanner.poll_all(underlyings)
+
+        nearest_futures = select_nearest_futures(active_fo, trading_day)
+        nearest_by_key: dict[str, Instrument] = {}
+        nearest_by_symbol: dict[str, Instrument] = {}
+        prev_futures_oi: dict[str, dict[str, Any]] = {}
+        for fut in nearest_futures:
+            if fut.underlying_key:
+                nearest_by_key.setdefault(fut.underlying_key, fut)
+            if fut.underlying_symbol:
+                nearest_by_symbol.setdefault(fut.underlying_symbol.strip().upper(), fut)
+            prev_row = await repository.get_latest_futures_oi(fut.instrument_key, before_date=trading_day)
+            if prev_row is not None:
+                prev_futures_oi[fut.instrument_key] = prev_row
+
+        baselines: dict[str, dict[str, Any]] = {}
+        for inst in underlyings:
+            bl = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+            if bl is not None:
+                baselines[inst.instrument_key] = bl
+
+        india_vix: float | None = None
+        vix_inst = _resolve_india_vix_index(active_idx)
+        if vix_inst is None:
+            logger.warning(
+                "India VIX instrument from settings/universe.json not found in active NSE_INDEX instruments; "
+                "breakout signals will be skipped."
+            )
+        else:
+            try:
+                quotes = await get_ltp_quotes(upstox_client, [vix_inst.instrument_key])
+                india_vix = quotes.get(vix_inst.instrument_key)
+                if india_vix is None:
+                    logger.warning(
+                        "India VIX quote missing from /v3/market-quote/ltp response; breakout signals will be skipped."
+                    )
+            except UpstoxAuthenticationError as exc:
+                runtime_state["upstox_auth_status"] = "EXPIRED"
+                logger.error("F&O poll aborted due to authentication error fetching India VIX: %s", redact_secrets(str(exc)))
+                await telegram_bot.send_notification(
+                    f"F&O poll aborted ({trading_day.isoformat()}): Upstox authentication failed (HTTP 401). "
+                    "Renew token manually and restart."
+                )
+                raise
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning(
+                    "Failed to fetch India VIX (%s); breakout signals will be skipped.",
+                    redact_secrets(str(exc)),
+                )
+
+        fno_cycle_state["trading_day"] = trading_day
+        fno_cycle_state["india_vix"] = india_vix
+        fno_cycle_state["baselines"] = baselines
+        fno_cycle_state["nearest_by_key"] = nearest_by_key
+        fno_cycle_state["nearest_by_symbol"] = nearest_by_symbol
+        fno_cycle_state["prev_futures_oi"] = prev_futures_oi
+
+        try:
+            signals = await fno_scanner.poll_all(underlyings)
+        except UpstoxAuthenticationError as exc:
+            runtime_state["upstox_auth_status"] = "EXPIRED"
+            logger.error("F&O poll aborted due to authentication error: %s", redact_secrets(str(exc)))
+            await telegram_bot.send_notification(
+                f"F&O poll aborted ({trading_day.isoformat()}): Upstox authentication failed (HTTP 401). "
+                "Renew token manually and restart."
+            )
+            raise
+        finally:
+            fno_cycle_state["trading_day"] = None
+            fno_cycle_state["india_vix"] = None
+            fno_cycle_state["baselines"] = {}
+            fno_cycle_state["nearest_by_key"] = {}
+            fno_cycle_state["nearest_by_symbol"] = {}
+            fno_cycle_state["prev_futures_oi"] = {}
+
         runtime_state["fno_freshness"] = "FRESH"
         for sig in signals:
             await telegram_bot.send_signal(sig)

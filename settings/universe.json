@@ -24,6 +24,7 @@
   },
   "indices": {
     "benchmark": "Nifty 50",
+    "india_vix": "India VIX",
     "core_sector_indices": [
       "Nifty Bank",
       "Nifty IT",

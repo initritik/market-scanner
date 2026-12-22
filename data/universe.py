@@ -257,6 +257,9 @@ def select_stream_subscriptions(
 
     for idx_inst in indices:
         _queue(idx_inst.instrument_key, "indices")
+        idx_fut = nearest_by_key.get(idx_inst.instrument_key)
+        if idx_fut is not None:
+            _queue(idx_fut.instrument_key, "futures")
 
     for eq_group in (nifty_equities, other_equities):
         for eq in eq_group:
@@ -366,13 +369,19 @@ def build_target_universe(
         if isinstance(v, str) and v.strip()
     }
 
-    # Resolve Nifty 50 and sector index instruments from actual BOD records.
+    # Resolve Nifty 50, India VIX, and sector index instruments from actual BOD records.
     indices_cfg = (universe_config or {}).get("indices", {}) if isinstance(universe_config, dict) else {}
     benchmark_name = indices_cfg.get("benchmark", _DEFAULT_BENCHMARK)
+    india_vix_name = indices_cfg.get("india_vix")
     core_sectors = list(indices_cfg.get("core_sector_indices", _DEFAULT_CORE_SECTOR_INDICES))
     additional_sectors = list(indices_cfg.get("additional_sector_indices", []))
 
-    desired_index_names = [benchmark_name, *core_sectors, *additional_sectors]
+    desired_index_names = [
+        benchmark_name,
+        *([india_vix_name] if isinstance(india_vix_name, str) and india_vix_name.strip() else []),
+        *core_sectors,
+        *additional_sectors,
+    ]
     index_instruments_by_key: dict[str, Instrument] = {}
     for name in desired_index_names:
         if not isinstance(name, str) or not name.strip():
@@ -381,12 +390,17 @@ def build_target_universe(
         if matched is not None:
             index_instruments_by_key.setdefault(matched.instrument_key, matched)
 
-    # Select nearest valid futures and filter eligible stock-F&O underlyings.
+    # Select nearest valid futures and filter eligible stock-F&O and index-F&O underlyings.
     all_nearest_futures = select_nearest_futures(active_instruments, effective_date)
     stock_futures_raw: list[Instrument] = []
+    index_futures_raw: list[Instrument] = []
     fno_underlyings_by_key: dict[str, Instrument] = {}
 
     for fut in all_nearest_futures:
+        if fut.underlying_key and fut.underlying_key in index_instruments_by_key:
+            index_futures_raw.append(fut)
+            continue
+
         underlying_eq: Instrument | None = None
         if fut.underlying_key and fut.underlying_key in eq_by_key:
             underlying_eq = eq_by_key[fut.underlying_key]
@@ -446,6 +460,8 @@ def build_target_universe(
     ]
 
     enriched_futures: list[Instrument] = []
+    for fut in index_futures_raw:
+        enriched_futures.append(dataclasses.replace(fut, sector="INDEX", sector_index_key=fut.underlying_key))
     for fut in stock_futures_raw:
         underlying_key = fut.underlying_key
         if underlying_key not in enriched_equities_by_key and fut.underlying_symbol:
