@@ -80,24 +80,7 @@ fi
 chown -R "${APP_USER}:${APP_GROUP}" "${APP_DIR}"
 chown -R "${APP_USER}:${APP_GROUP}" "${LOG_DIR}"
 
-# 8-9. Create Python virtual environment and install runtime dependencies
-if [[ ! -x "${APP_DIR}/.venv/bin/python" ]]; then
-    sudo -u "${APP_USER}" python3 -m venv "${APP_DIR}/.venv"
-fi
-sudo -u "${APP_USER}" "${APP_DIR}/.venv/bin/python" -m pip install --upgrade pip
-sudo -u "${APP_USER}" "${APP_DIR}/.venv/bin/python" -m pip install -r "${APP_DIR}/requirements.txt"
-
-# 10-11. Validate .env exists (never generate dummy API tokens or overwrite existing .env)
-if [[ ! -f "${APP_DIR}/.env" ]]; then
-    echo "ERROR: ${APP_DIR}/.env does not exist." >&2
-    echo "Copy ${APP_DIR}/.env.example to ${APP_DIR}/.env, populate real credentials," >&2
-    echo "set LOG_PATH=${LOG_DIR}/scanner.log, chmod 600 it (owner ${APP_USER}:${APP_GROUP}), and re-run." >&2
-    exit 1
-fi
-chown "${APP_USER}:${APP_GROUP}" "${APP_DIR}/.env"
-chmod 0640 "${APP_DIR}/.env"
-
-# 13-14. Ensure 2 GB swap exists and persists in /etc/fstab (idempotent)
+# 8-9. Ensure 2 GB swap exists and persists in /etc/fstab before pip install (idempotent)
 current_swap_bytes="$(awk '/SwapTotal/ {print $2 * 1024}' /proc/meminfo)"
 if [[ "${current_swap_bytes}" -lt "${MIN_SWAP_BYTES}" ]]; then
     if [[ ! -f "${SWAP_FILE}" ]]; then
@@ -115,6 +98,23 @@ fi
 if [[ -f "${SWAP_FILE}" ]] && ! grep -Eq '^/swapfile[[:space:]]+' /etc/fstab; then
     echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
+
+# 10-11. Create Python virtual environment and install runtime dependencies
+if [[ ! -x "${APP_DIR}/.venv/bin/python" ]]; then
+    sudo -u "${APP_USER}" python3 -m venv "${APP_DIR}/.venv"
+fi
+sudo -u "${APP_USER}" "${APP_DIR}/.venv/bin/python" -m pip install --upgrade pip
+sudo -u "${APP_USER}" "${APP_DIR}/.venv/bin/python" -m pip install -r "${APP_DIR}/requirements.txt"
+
+# 12-13. Validate .env exists (never generate dummy API tokens or overwrite existing .env)
+if [[ ! -f "${APP_DIR}/.env" ]]; then
+    echo "ERROR: ${APP_DIR}/.env does not exist." >&2
+    echo "Copy ${APP_DIR}/.env.example to ${APP_DIR}/.env, populate real credentials," >&2
+    echo "set LOG_PATH=${LOG_DIR}/scanner.log, chmod 600 it (owner ${APP_USER}:${APP_GROUP}), and re-run." >&2
+    exit 1
+fi
+chown "${APP_USER}:${APP_GROUP}" "${APP_DIR}/.env"
+chmod 0640 "${APP_DIR}/.env"
 
 # 15-16. Install systemd unit and logrotate configuration
 install -m 0644 -o root -g root "${APP_DIR}/deploy/scanner.service" "${SERVICE_DEST}"
