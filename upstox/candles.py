@@ -14,6 +14,7 @@ from common.models import Candle
 from upstox.rest_client import UpstoxRestClient
 
 _ALLOWED_V3_UNITS = frozenset({"minutes", "hours", "days", "weeks", "months"})
+_ALLOWED_INTRADAY_V3_UNITS = frozenset({"minutes", "hours", "days"})
 _UNIT_SUFFIX: dict[str, str] = {
     "minutes": "m",
     "hours": "h",
@@ -148,6 +149,44 @@ async def get_intraday_candles(
         f"/v3/historical-candle/{encoded_key}/{norm_unit}/{interval_int}/"
         f"{end.isoformat()}/{start.isoformat()}"
     )
+    interval_label = f"{interval_int}{_UNIT_SUFFIX[norm_unit]}"
+    payload = await client.get_json(path)
+    return _parse_candle_rows(payload, instrument_key.strip(), interval_label)
+
+
+async def get_current_day_candles(
+    client: UpstoxRestClient,
+    instrument_key: str,
+    unit: str = "days",
+    interval: int | str = 1,
+) -> list[Candle]:
+    """Fetch current trading day OHLCV(+OI) candles via Upstox V3 intraday endpoint."""
+    if not isinstance(instrument_key, str) or not instrument_key.strip():
+        raise DataValidationError("instrument_key must be a non-empty string.")
+
+    norm_unit = unit.strip().lower() if isinstance(unit, str) else ""
+    if norm_unit not in _ALLOWED_INTRADAY_V3_UNITS:
+        raise DataValidationError(
+            f"Unsupported intraday candle unit '{unit}'. "
+            f"Expected one of: {', '.join(sorted(_ALLOWED_INTRADAY_V3_UNITS))}."
+        )
+
+    if isinstance(interval, bool):
+        raise DataValidationError("interval must be a positive integer.")
+    try:
+        interval_int = int(interval)
+    except (TypeError, ValueError) as exc:
+        raise DataValidationError("interval must be a positive integer.") from exc
+
+    if norm_unit == "days" and interval_int != 1:
+        raise DataValidationError("interval must be 1 for intraday 'days' candles.")
+    if norm_unit == "hours" and not (1 <= interval_int <= 5):
+        raise DataValidationError("interval must be between 1 and 5 for intraday 'hours' candles.")
+    if norm_unit == "minutes" and not (1 <= interval_int <= 300):
+        raise DataValidationError("interval must be between 1 and 300 for intraday 'minutes' candles.")
+
+    encoded_key = quote(instrument_key.strip(), safe="")
+    path = f"/v3/historical-candle/intraday/{encoded_key}/{norm_unit}/{interval_int}"
     interval_label = f"{interval_int}{_UNIT_SUFFIX[norm_unit]}"
     payload = await client.get_json(path)
     return _parse_candle_rows(payload, instrument_key.strip(), interval_label)

@@ -13,7 +13,8 @@ from uuid import uuid4
 import pandas as pd
 
 from common.clock import to_ist
-from common.errors import DataValidationError
+from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
+from common.logging_config import redact_secrets
 from common.models import Candle, Direction, Instrument, Section, Signal, SignalStatus
 from config import Settings
 from indicators.technicals import (
@@ -46,6 +47,23 @@ def _dedupe_sorted_daily(candles: list[Candle], *, exclude_last_incomplete: bool
     return [by_day[d] for d in sorted(by_day)]
 
 
+def _filter_bars_up_to_date(
+    candles: list[Candle],
+    expected_date: date,
+    *,
+    exclude_last_incomplete: bool = False,
+) -> tuple[list[Candle], bool, date | None]:
+    bars = [
+        bar
+        for bar in _dedupe_sorted_daily(candles, exclude_last_incomplete=exclude_last_incomplete)
+        if to_ist(bar.timestamp).date() <= expected_date
+    ]
+    if not bars:
+        return [], False, None
+    latest = to_ist(bars[-1].timestamp).date()
+    return bars, latest == expected_date, latest
+
+
 class SwingScanner:
     """Evaluates completed daily candles for 2-15 session swing setups.
 
@@ -76,6 +94,7 @@ class SwingScanner:
         self._fno_eligible_symbols = frozenset(s.strip().upper() for s in (fno_eligible_symbols or ()))
         self._banned_symbols = frozenset(s.strip().upper() for s in (banned_symbols or ()))
         self._exclude_incomplete_last = exclude_incomplete_last
+        self.last_scan_summary: dict[str, Any] | None = None
 
         chosen_atr = settings.swing_atr_multiplier if atr_multiplier is None else float(atr_multiplier)
         if not math.isfinite(chosen_atr) or not (1.5 <= chosen_atr <= settings.swing_max_atr_multiplier):
@@ -84,35 +103,224 @@ class SwingScanner:
             )
         self._atr_multiplier = chosen_atr
 
-    def _is_short_futures_eligible(self, instrument: Instrument) -> bool:
+    def _is_short_futures_eligible(
+        self,
+        instrument: Instrument,
+        *,
+        fno_eligible_symbols: set[str] | frozenset[str] | None = None,
+    ) -> bool:
         symbol_upper = instrument.trading_symbol.strip().upper()
         if symbol_upper in self._banned_symbols:
             return False
-        return instrument.instrument_type == "FUT" or symbol_upper in self._fno_eligible_symbols
+        eligible = (
+            frozenset(s.strip().upper() for s in fno_eligible_symbols)
+            if fno_eligible_symbols is not None
+            else self._fno_eligible_symbols
+        )
+        return instrument.instrument_type == "FUT" or symbol_upper in eligible
 
-    async def scan_all(self, universe: list[Instrument]) -> list[Signal]:
+    async def scan_all(
+        self,
+        universe: list[Instrument],
+        *,
+        expected_date: date | None = None,
+        fno_eligible_symbols: set[str] | frozenset[str] | None = None,
+    ) -> list[Signal]:
         """Scan all instruments in ``universe`` using injected daily candle fetchers."""
         if self._daily_fetcher is None or self._nifty_fetcher is None:
             raise DataValidationError("scan_all requires daily_candles_fetcher and nifty_candles_fetcher.")
 
-        nifty_candles = await self._nifty_fetcher()
-        sector_cache: dict[str, list[Candle]] = {}
+        eligible = [inst for inst in universe if inst.active and inst.segment != "NSE_INDEX"]
+        scanned = 0
+        skipped = 0
+        failed_fetches = 0
+        missing_today = 0
+        failed_sectors: list[str] = []
+        skipped_symbols: list[str] = []
+        nifty_missing = False
+        date_label = expected_date.isoformat() if expected_date is not None else "unspecified"
+
+        try:
+            nifty_candles = await self._nifty_fetcher()
+        except UpstoxAuthenticationError:
+            logger.error("Swing scan aborted due to Upstox authentication error (401) fetching Nifty candles.")
+            raise
+        except (UpstoxAPIError, DataValidationError) as exc:
+            logger.warning("Skipping swing scan: Nifty daily candle fetch failed: %s", redact_secrets(str(exc)))
+            nifty_candles = []
+
+        if not nifty_candles:
+            logger.warning("Skipping swing scan (%s): Nifty daily candles unavailable.", date_label)
+            nifty_missing = True
+        elif expected_date is not None:
+            nifty_candles, has_today, latest = _filter_bars_up_to_date(
+                nifty_candles,
+                expected_date,
+                exclude_last_incomplete=self._exclude_incomplete_last,
+            )
+            if not has_today:
+                logger.warning(
+                    "Skipping swing scan: Nifty daily candle missing for %s (latest: %s).",
+                    date_label,
+                    latest.isoformat() if latest is not None else "none",
+                )
+                nifty_missing = True
+
+        if nifty_missing:
+            skipped = len(eligible)
+            missing_today = len(eligible)
+            skipped_symbols = [inst.trading_symbol.strip().upper() for inst in eligible]
+            self.last_scan_summary = {
+                "trading_day": expected_date.isoformat() if expected_date is not None else None,
+                "scanned": 0,
+                "skipped": skipped,
+                "signals": 0,
+                "failed_fetches": 0,
+                "missing_today": missing_today,
+                "failed_sectors": failed_sectors,
+                "skipped_symbols": skipped_symbols,
+                "nifty_missing": True,
+            }
+            logger.info(
+                "Swing scan summary (%s): scanned=0, skipped=%d, signals=0, nifty_missing=True.",
+                date_label,
+                skipped,
+            )
+            return []
+
+        sector_cache: dict[str, list[Candle] | None] = {}
         signals: list[Signal] = []
 
-        for inst in universe:
-            if not inst.active or inst.segment == "NSE_INDEX":
-                continue
+        for inst in eligible:
+            symbol_upper = inst.trading_symbol.strip().upper()
             sector_candles: list[Candle] | None = None
+
             if inst.sector_index_key and self._sector_fetcher is not None:
                 if inst.sector_index_key not in sector_cache:
-                    sector_cache[inst.sector_index_key] = await self._sector_fetcher(inst.sector_index_key)
-                sector_candles = sector_cache[inst.sector_index_key]
+                    try:
+                        fetched_sector = await self._sector_fetcher(inst.sector_index_key)
+                    except UpstoxAuthenticationError:
+                        logger.error(
+                            "Swing scan aborted due to Upstox authentication error (401) fetching sector %s.",
+                            inst.sector_index_key,
+                        )
+                        raise
+                    except (UpstoxAPIError, DataValidationError) as exc:
+                        logger.warning(
+                            "Sector daily candle fetch failed for %s; skipping dependent symbols: %s",
+                            inst.sector_index_key,
+                            redact_secrets(str(exc)),
+                        )
+                        failed_sectors.append(inst.sector_index_key)
+                        sector_cache[inst.sector_index_key] = None
+                    else:
+                        if not fetched_sector:
+                            logger.warning(
+                                "Sector %s returned no daily candles; skipping dependent symbols.",
+                                inst.sector_index_key,
+                            )
+                            sector_cache[inst.sector_index_key] = None
+                        elif expected_date is not None:
+                            sector_bars, has_today, latest = _filter_bars_up_to_date(
+                                fetched_sector,
+                                expected_date,
+                                exclude_last_incomplete=self._exclude_incomplete_last,
+                            )
+                            if not has_today:
+                                logger.warning(
+                                    "Skipping sector %s: daily candle missing for %s (latest: %s).",
+                                    inst.sector_index_key,
+                                    date_label,
+                                    latest.isoformat() if latest is not None else "none",
+                                )
+                                sector_cache[inst.sector_index_key] = None
+                            else:
+                                sector_cache[inst.sector_index_key] = sector_bars
+                        else:
+                            sector_cache[inst.sector_index_key] = fetched_sector
 
-            daily_candles = await self._daily_fetcher(inst)
-            sig = await self.evaluate_symbol(inst, daily_candles, nifty_candles, sector_candles)
+                sector_candles = sector_cache[inst.sector_index_key]
+                if sector_candles is None:
+                    skipped += 1
+                    skipped_symbols.append(symbol_upper)
+                    if inst.sector_index_key not in failed_sectors:
+                        missing_today += 1
+                    continue
+            elif expected_date is not None:
+                logger.warning("Skipping %s: sector index mapping unavailable.", symbol_upper)
+                skipped += 1
+                skipped_symbols.append(symbol_upper)
+                continue
+
+            try:
+                daily_candles = await self._daily_fetcher(inst)
+            except UpstoxAuthenticationError:
+                logger.error(
+                    "Swing scan aborted due to Upstox authentication error (401) fetching %s.",
+                    symbol_upper,
+                )
+                raise
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning(
+                    "Daily candle fetch failed for %s; skipping symbol: %s",
+                    symbol_upper,
+                    redact_secrets(str(exc)),
+                )
+                skipped += 1
+                failed_fetches += 1
+                skipped_symbols.append(symbol_upper)
+                continue
+
+            if expected_date is not None:
+                daily_candles, has_today, latest = _filter_bars_up_to_date(
+                    daily_candles,
+                    expected_date,
+                    exclude_last_incomplete=self._exclude_incomplete_last,
+                )
+                if not has_today:
+                    logger.warning(
+                        "Skipping %s: daily candle missing for %s (latest: %s).",
+                        symbol_upper,
+                        date_label,
+                        latest.isoformat() if latest is not None else "none",
+                    )
+                    skipped += 1
+                    missing_today += 1
+                    skipped_symbols.append(symbol_upper)
+                    continue
+
+            sig = await self.evaluate_symbol(
+                inst,
+                daily_candles,
+                nifty_candles,
+                sector_candles,
+                fno_eligible_symbols=fno_eligible_symbols,
+            )
+            scanned += 1
             if sig is not None:
                 signals.append(sig)
 
+        self.last_scan_summary = {
+            "trading_day": expected_date.isoformat() if expected_date is not None else None,
+            "scanned": scanned,
+            "skipped": skipped,
+            "signals": len(signals),
+            "failed_fetches": failed_fetches,
+            "missing_today": missing_today,
+            "failed_sectors": failed_sectors,
+            "skipped_symbols": skipped_symbols,
+            "nifty_missing": False,
+        }
+        logger.info(
+            "Swing scan summary (%s): scanned=%d, skipped=%d, signals=%d, failed_fetches=%d, missing_today=%d, failed_sectors=%d.",
+            date_label,
+            scanned,
+            skipped,
+            len(signals),
+            failed_fetches,
+            missing_today,
+            len(failed_sectors),
+        )
         return signals
 
     async def evaluate_symbol(
@@ -121,6 +329,8 @@ class SwingScanner:
         daily_candles: list[Candle],
         nifty_candles: list[Candle],
         sector_candles: list[Candle] | None,
+        *,
+        fno_eligible_symbols: set[str] | frozenset[str] | None = None,
     ) -> Signal | None:
         """Evaluate one symbol across the 5 swing conditions; persist and return Signal if triggered."""
         # Missing sector data cannot satisfy the five-condition score.
@@ -242,7 +452,10 @@ class SwingScanner:
         if total_score >= threshold:
             direction = Direction.BULLISH
         elif total_score <= -threshold:
-            if not self._is_short_futures_eligible(instrument):
+            if not self._is_short_futures_eligible(
+                instrument,
+                fno_eligible_symbols=fno_eligible_symbols,
+            ):
                 return None
             direction = Direction.BEARISH
         else:

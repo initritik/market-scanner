@@ -11,7 +11,7 @@ from common.clock import IST
 from common.errors import DataValidationError
 from common.rate_limiter import AsyncRateLimiter
 from config import load_settings
-from upstox.candles import get_daily_candles, get_intraday_candles
+from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
 from upstox.rest_client import UpstoxRestClient
 
 
@@ -129,3 +129,42 @@ async def test_candle_validation_rejects_malformed_array_and_bad_dates() -> None
 
         with pytest.raises(DataValidationError, match="from_date"):
             await get_daily_candles(client, "NSE_EQ|X", "2026-12-22", "2026-12-21")
+
+
+@pytest.mark.asyncio
+async def test_get_current_day_candles_endpoint_and_validation() -> None:
+    requested_raw_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_raw_paths.append(request.url.raw_path.decode("ascii"))
+        return httpx.Response(
+            200,
+            json={
+                "status": "success",
+                "data": {
+                    "candles": [
+                        ["2026-12-23T00:00:00+05:30", 104.0, 108.0, 103.5, 107.5, 35000, None],
+                    ]
+                },
+            },
+        )
+
+    async with _make_client(handler) as client:
+        candles = await get_current_day_candles(client, "NSE_INDEX|Nifty 50", "days", 1)
+
+        with pytest.raises(DataValidationError, match="Unsupported intraday candle unit"):
+            await get_current_day_candles(client, "NSE_EQ|X", "weeks", 1)
+
+        with pytest.raises(DataValidationError, match="interval must be 1"):
+            await get_current_day_candles(client, "NSE_EQ|X", "days", 2)
+
+        with pytest.raises(DataValidationError, match="between 1 and 5"):
+            await get_current_day_candles(client, "NSE_EQ|X", "hours", 6)
+
+    assert requested_raw_paths == [
+        "/v3/historical-candle/intraday/NSE_INDEX%7CNifty%2050/days/1"
+    ]
+    assert len(candles) == 1
+    assert candles[0].interval == "1d"
+    assert candles[0].timestamp.date() == date(2026, 12, 23)
+    assert candles[0].close == 107.5

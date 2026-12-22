@@ -7,18 +7,21 @@ import logging
 import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 from alerts.telegram_bot import ScannerTelegramBot
-from common.clock import current_trading_date
+from common.clock import current_trading_date, to_ist
+from common.errors import UpstoxAuthenticationError
 from common.logging_config import configure_logging, redact_secrets
-from common.models import Candle, Section
+from common.models import Candle, Instrument, Section
 from common.rate_limiter import AsyncRateLimiter
-from config import Settings, load_settings
+from config import PROJECT_ROOT, Settings, load_settings
 from data.aggregator import CandleAggregator
+from data.universe import load_json_settings
 from jobs.grading import SignalGrader
-from jobs.premarket import _check_token_status, run_premarket
+from jobs.premarket import _DAILY_CALENDAR_LOOKBACK_DAYS, _check_token_status, run_premarket
 from jobs.scheduler import ScannerScheduler
 from risk.portfolio import PortfolioRiskManager
 from scanners.fno import FNOScanner
@@ -26,7 +29,7 @@ from scanners.intraday import IntradayScanner
 from scanners.swing import SwingScanner
 from storage.db import Database
 from storage.repositories import ScannerRepository
-from upstox.candles import get_daily_candles, get_intraday_candles
+from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
 from upstox.rest_client import UpstoxRestClient
 from upstox.stream_manager import StreamManager
 
@@ -88,6 +91,73 @@ def _restore_signal_handlers(previous: list[tuple[signal.Signals, Any]]) -> None
             signal.signal(sig, handler)
         except (ValueError, OSError):
             pass
+
+
+def _resolve_benchmark_index(indices: list[Instrument]) -> Instrument | None:
+    """Resolve the benchmark index instrument using settings/universe.json."""
+    universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+    benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50")).strip().casefold()
+    active_indices = [
+        inst for inst in indices if inst.active and inst.segment == "NSE_INDEX" and inst.instrument_type == "INDEX"
+    ]
+    matched = next((inst for inst in active_indices if inst.name.strip().casefold() == benchmark_name), None)
+    if matched is not None:
+        return matched
+    return next((inst for inst in active_indices if inst.trading_symbol.strip().casefold() == benchmark_name), None)
+
+
+def _derive_fno_eligible_symbols(
+    fo_instruments: list[Instrument],
+    equity_instruments: list[Instrument],
+    trading_day: date,
+) -> frozenset[str]:
+    """Derive F&O-eligible equity symbols from active unexpired stored stock futures."""
+    eq_symbol_by_key = {
+        eq.instrument_key: eq.trading_symbol.strip().upper()
+        for eq in equity_instruments
+        if eq.active and eq.segment == "NSE_EQ"
+    }
+    eq_symbols = set(eq_symbol_by_key.values())
+    eligible: set[str] = set()
+    for inst in fo_instruments:
+        if not inst.active or inst.segment != "NSE_FO" or inst.instrument_type != "FUT":
+            continue
+        if inst.expiry_date is None or inst.expiry_date < trading_day:
+            continue
+        if inst.underlying_key and inst.underlying_key in eq_symbol_by_key:
+            eligible.add(eq_symbol_by_key[inst.underlying_key])
+        elif inst.underlying_symbol:
+            symbol_upper = inst.underlying_symbol.strip().upper()
+            if symbol_upper in eq_symbols:
+                eligible.add(symbol_upper)
+    return frozenset(eligible)
+
+
+async def _fetch_daily_candles_through_today(
+    upstox_client: UpstoxRestClient,
+    instrument_key: str,
+    trading_day: date,
+) -> list[Candle]:
+    """Fetch daily history plus today's intraday daily bar when missing, deduplicated by IST date."""
+    history_end = trading_day - timedelta(days=1)
+    start_date = history_end - timedelta(days=_DAILY_CALENDAR_LOOKBACK_DAYS)
+    historical = await get_daily_candles(upstox_client, instrument_key, start_date, trading_day)
+
+    by_day: dict[date, Candle] = {}
+    for bar in sorted(historical, key=lambda c: c.timestamp):
+        bar_day = to_ist(bar.timestamp).date()
+        if bar_day <= trading_day:
+            by_day[bar_day] = bar
+
+    # Upstox V3 historical-candle may omit today's bar at 15:45 IST until EOD rollover.
+    if trading_day not in by_day:
+        today_bars = await get_current_day_candles(upstox_client, instrument_key, "days", 1)
+        for bar in sorted(today_bars, key=lambda c: c.timestamp):
+            bar_day = to_ist(bar.timestamp).date()
+            if bar_day == trading_day:
+                by_day[bar_day] = bar
+
+    return [by_day[day] for day in sorted(by_day)]
 
 
 async def build_application(settings: Settings) -> ApplicationContext:
@@ -165,13 +235,41 @@ async def build_application(settings: Settings) -> ApplicationContext:
     telegram_bot._stream_manager = stream_manager
 
     # 8. Scanner engines & grading engine.
+    swing_scan_state: dict[str, date] = {}
+
+    async def _fetch_swing_daily_candles(inst: Instrument) -> list[Candle]:
+        trading_day = swing_scan_state.get("trading_day") or current_trading_date()
+        return await _fetch_daily_candles_through_today(upstox_client, inst.instrument_key, trading_day)
+
+    async def _fetch_swing_nifty_candles() -> list[Candle]:
+        indices = await repository.get_active_instruments(segment="NSE_INDEX")
+        nifty_inst = _resolve_benchmark_index(indices)
+        if nifty_inst is None:
+            logger.warning(
+                "Benchmark index from settings/universe.json not found in active NSE_INDEX instruments."
+            )
+            return []
+        trading_day = swing_scan_state.get("trading_day") or current_trading_date()
+        return await _fetch_daily_candles_through_today(upstox_client, nifty_inst.instrument_key, trading_day)
+
+    async def _fetch_swing_sector_candles(sector_key: str) -> list[Candle]:
+        trading_day = swing_scan_state.get("trading_day") or current_trading_date()
+        return await _fetch_daily_candles_through_today(upstox_client, sector_key, trading_day)
+
     intraday_scanner = IntradayScanner(
         settings,
         repository,
         risk_manager,
         feed_is_safe=stream_manager.is_intraday_safe,
     )
-    swing_scanner = SwingScanner(settings, repository, risk_manager)
+    swing_scanner = SwingScanner(
+        settings,
+        repository,
+        risk_manager,
+        daily_candles_fetcher=_fetch_swing_daily_candles,
+        nifty_candles_fetcher=_fetch_swing_nifty_candles,
+        sector_candles_fetcher=_fetch_swing_sector_candles,
+    )
     fno_scanner = FNOScanner(
         settings,
         repository,
@@ -245,10 +343,40 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _swing_scan_job():
         if shutting_down:
             return []
+        trading_day = current_trading_date()
         active_eq = await repository.get_active_instruments(segment="NSE_EQ")
-        signals = await swing_scanner.scan_all(active_eq)
+        fo_instruments = await repository.get_active_instruments(segment="NSE_FO")
+        fno_eligible = _derive_fno_eligible_symbols(fo_instruments, active_eq, trading_day)
+        swing_scan_state["trading_day"] = trading_day
+        try:
+            signals = await swing_scanner.scan_all(
+                active_eq,
+                expected_date=trading_day,
+                fno_eligible_symbols=fno_eligible,
+            )
+        except UpstoxAuthenticationError as exc:
+            runtime_state["upstox_auth_status"] = "EXPIRED"
+            logger.error("Swing EOD scan aborted due to authentication error: %s", redact_secrets(str(exc)))
+            await telegram_bot.send_notification(
+                f"Swing EOD scan aborted ({trading_day.isoformat()}): Upstox authentication failed (HTTP 401). "
+                "Renew token manually and restart."
+            )
+            raise
+        finally:
+            swing_scan_state.pop("trading_day", None)
+
         for sig in signals:
             await telegram_bot.send_signal(sig)
+
+        summary = swing_scanner.last_scan_summary or {
+            "scanned": 0,
+            "skipped": 0,
+            "signals": len(signals),
+        }
+        await telegram_bot.send_notification(
+            f"Swing EOD scan complete ({trading_day.isoformat()}): "
+            f"scanned={summary['scanned']}, skipped={summary['skipped']}, signals={summary['signals']}."
+        )
         return signals
 
     async def _intraday_candle_handler(candle: Candle):
