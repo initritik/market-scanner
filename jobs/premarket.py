@@ -292,6 +292,7 @@ async def run_premarket(
         "trading_date": effective_date.isoformat(),
         "market_open": False,
         "instrument_count": 0,
+        "deactivated_count": 0,
         "baseline_count": 0,
         "banned_symbols": [],
         "token_expired": False,
@@ -485,11 +486,13 @@ async def run_premarket(
 
         # 7. F&O contract discovery (actual keys & lot sizes, no assumed expiry weekdays).
         discovered_options: dict[str, Instrument] = {}
+        failed_option_underlyings: set[str] = set()
         for underlying_key in universe["option_chain_underlying_keys"]:
             try:
                 contracts = await fetch_contracts(rest_client, underlying_key)
             except (UpstoxAPIError, DataValidationError) as exc:
                 logger.warning("Option contract discovery failed for %s: %s", underlying_key, exc)
+                failed_option_underlyings.add(underlying_key)
                 continue
 
             for contract in contracts:
@@ -512,6 +515,27 @@ async def run_premarket(
         if discovered_options:
             instrument_count += await repository.upsert_instruments(list(discovered_options.values()))
 
+        # Reconcile active flags only after BOD, Nifty 50, and universe ingestion succeeded.
+        keep_keys = {
+            *(inst.instrument_key for inst in universe["index_instruments"]),
+            *(inst.instrument_key for inst in universe["equity_instruments"]),
+            *(inst.instrument_key for inst in universe["nearest_futures"]),
+            *discovered_options.keys(),
+        }
+        protected_keys = await repository.get_open_trade_instrument_keys(include_underlyings=True)
+        deactivated_count = await repository.deactivate_instruments(
+            keep_keys=keep_keys,
+            protected_keys=protected_keys,
+            as_of=effective_date,
+            skip_option_deactivation_for_underlyings=failed_option_underlyings,
+        )
+        if deactivated_count:
+            logger.info(
+                "Marked %d expired/dropped instrument(s) inactive (protected=%d).",
+                deactivated_count,
+                len(protected_keys),
+            )
+
         # 8. NSE F&O ban list (never reuse a previous day's list).
         banned_symbols: list[str] = []
         fno_enabled = True
@@ -530,6 +554,7 @@ async def run_premarket(
             logger.error(ban_warning)
 
         result["instrument_count"] = instrument_count
+        result["deactivated_count"] = deactivated_count
         result["baseline_count"] = baseline_count
         result["banned_symbols"] = banned_symbols
         result["fno_enabled"] = fno_enabled

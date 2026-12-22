@@ -173,6 +173,133 @@ def _resolve_sector(
     return target_index_name, target_index_name, sector_index_key
 
 
+def _match_future_for_equity(
+    eq: Instrument,
+    nearest_by_key: dict[str, Instrument],
+    nearest_by_symbol: dict[str, Instrument],
+) -> Instrument | None:
+    matched = nearest_by_key.get(eq.instrument_key)
+    if matched is not None:
+        return matched
+    return nearest_by_symbol.get(eq.trading_symbol.strip().upper())
+
+
+def select_stream_subscriptions(
+    instruments: list[Instrument],
+    *,
+    as_of: date,
+    open_trade_keys: set[str] | frozenset[str] = frozenset(),
+    nifty50_isins: set[str] | frozenset[str] = frozenset(),
+    max_subscriptions: int = _DEFAULT_MAX_SUBSCRIPTIONS,
+    benchmark_name: str = _DEFAULT_BENCHMARK,
+) -> dict[str, Any]:
+    """Select bounded WebSocket subscription keys (never the full option chain).
+
+    Fixed priority:
+    1. Open trade legs (option/future/equity keys of OPEN trades)
+    2. Active NSE_INDEX instruments (benchmark first)
+    3. Nifty 50 equities, each paired immediately with its nearest unexpired future
+    4. Remaining active equities paired with their nearest unexpired futures, then orphan futures
+    """
+    if max_subscriptions <= 0:
+        raise DataValidationError("max_subscriptions must be greater than zero.")
+
+    norm_benchmark = benchmark_name.strip().casefold()
+    norm_nifty_isins = {i.strip().upper() for i in nifty50_isins if isinstance(i, str) and i.strip()}
+    active_by_key: dict[str, Instrument] = {}
+    for inst in instruments:
+        if inst.active and inst.instrument_key not in active_by_key:
+            active_by_key[inst.instrument_key] = inst
+    active_instruments = list(active_by_key.values())
+
+    indices = sorted(
+        (i for i in active_instruments if i.segment == "NSE_INDEX" and i.instrument_type == "INDEX"),
+        key=lambda i: (
+            0
+            if (i.name.strip().casefold() == norm_benchmark or i.trading_symbol.strip().casefold() == norm_benchmark)
+            else 1,
+            i.instrument_key,
+        ),
+    )
+    equities = [i for i in active_instruments if i.segment == "NSE_EQ" and i.instrument_type == "EQ"]
+    nearest_futures = select_nearest_futures(active_instruments, as_of)
+
+    nearest_by_key: dict[str, Instrument] = {}
+    nearest_by_symbol: dict[str, Instrument] = {}
+    for fut in nearest_futures:
+        if fut.underlying_key:
+            nearest_by_key.setdefault(fut.underlying_key, fut)
+        if fut.underlying_symbol:
+            nearest_by_symbol.setdefault(fut.underlying_symbol.strip().upper(), fut)
+
+    nifty_equities = sorted(
+        (eq for eq in equities if eq.isin and eq.isin.strip().upper() in norm_nifty_isins),
+        key=lambda i: i.instrument_key,
+    )
+    nifty_eq_keys = {eq.instrument_key for eq in nifty_equities}
+    other_equities = sorted(
+        (eq for eq in equities if eq.instrument_key not in nifty_eq_keys),
+        key=lambda i: (i.trading_symbol.strip().upper(), i.instrument_key),
+    )
+
+    # Ordered unique candidate stream entries: (instrument_key, category).
+    candidates: list[tuple[str, str]] = []
+    queued: set[str] = set()
+
+    def _queue(key: str, category: str) -> None:
+        cleaned = key.strip() if isinstance(key, str) else ""
+        if cleaned and cleaned not in queued:
+            queued.add(cleaned)
+            candidates.append((cleaned, category))
+
+    for trade_key in sorted(open_trade_keys):
+        _queue(trade_key, "open_trade_legs")
+
+    for idx_inst in indices:
+        _queue(idx_inst.instrument_key, "indices")
+
+    for eq_group in (nifty_equities, other_equities):
+        for eq in eq_group:
+            _queue(eq.instrument_key, "equities")
+            fut = _match_future_for_equity(eq, nearest_by_key, nearest_by_symbol)
+            if fut is not None:
+                _queue(fut.instrument_key, "futures")
+
+    for fut in nearest_futures:
+        _queue(fut.instrument_key, "futures")
+
+    selected: list[str] = []
+    dropped: list[str] = []
+    counts = {
+        "open_trade_legs": 0,
+        "indices": 0,
+        "equities": 0,
+        "futures": 0,
+    }
+    dropped_open_trade_legs: list[str] = []
+
+    for key, category in candidates:
+        if len(selected) < max_subscriptions:
+            selected.append(key)
+            counts[category] += 1
+        else:
+            dropped.append(key)
+            if category == "open_trade_legs":
+                dropped_open_trade_legs.append(key)
+
+    return {
+        "subscription_keys": selected,
+        "dropped_keys": dropped,
+        "dropped_open_trade_legs": dropped_open_trade_legs,
+        "truncated": bool(dropped),
+        "counts": {
+            **counts,
+            "total": len(selected),
+            "dropped": len(dropped),
+        },
+    }
+
+
 def build_target_universe(
     instruments: list[Instrument],
     nifty50_constituents: list[dict[str, str]],
@@ -340,8 +467,7 @@ def build_target_universe(
             option_chain_keys_set.add(idx_key)
     option_chain_underlying_keys = sorted(option_chain_keys_set)
 
-    # Enforce maximum stream subscription count deterministically:
-    # priority = indices -> Nifty 50 equities -> remaining F&O equities -> nearest futures.
+    # Enforce maximum stream subscription count via the shared priority selector.
     index_instruments = list(index_instruments_by_key.values())
     nifty_priority = [enriched_equities_by_key[k] for k in sorted(nifty_equities_by_key)]
     other_equities = [
@@ -351,27 +477,18 @@ def build_target_universe(
     ]
     prioritized_equities = [*nifty_priority, *other_equities]
 
-    remaining = configured_max
-    bounded_indices = index_instruments[:remaining]
-    remaining -= len(bounded_indices)
-
-    bounded_equities = prioritized_equities[:remaining]
-    remaining -= len(bounded_equities)
-
-    bounded_futures = enriched_futures[:remaining]
-    remaining -= len(bounded_futures)
-
-    subscription_keys = [
-        *[inst.instrument_key for inst in bounded_indices],
-        *[inst.instrument_key for inst in bounded_equities],
-        *[inst.instrument_key for inst in bounded_futures],
-    ]
-
-    truncated = (
-        len(bounded_indices) < len(index_instruments)
-        or len(bounded_equities) < len(prioritized_equities)
-        or len(bounded_futures) < len(enriched_futures)
+    stream_plan = select_stream_subscriptions(
+        [*index_instruments, *prioritized_equities, *enriched_futures],
+        as_of=effective_date,
+        nifty50_isins={str(item.get("isin", "")).strip().upper() for item in nifty50_constituents},
+        max_subscriptions=configured_max,
+        benchmark_name=benchmark_name,
     )
+    selected_set = set(stream_plan["subscription_keys"])
+
+    bounded_indices = [inst for inst in index_instruments if inst.instrument_key in selected_set]
+    bounded_equities = [inst for inst in prioritized_equities if inst.instrument_key in selected_set]
+    bounded_futures = [inst for inst in enriched_futures if inst.instrument_key in selected_set]
 
     return {
         "equity_instruments": bounded_equities,
@@ -380,8 +497,9 @@ def build_target_universe(
         "sector_mapping": sector_mapping,
         "fno_underlyings": enriched_fno_underlyings,
         "option_chain_underlying_keys": option_chain_underlying_keys,
-        "subscription_keys": subscription_keys,
-        "truncated": truncated,
+        "subscription_keys": stream_plan["subscription_keys"],
+        "dropped_keys": stream_plan["dropped_keys"],
+        "truncated": stream_plan["truncated"],
     }
 
 

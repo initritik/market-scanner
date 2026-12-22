@@ -56,6 +56,12 @@
       "option_greeks": 3000,
       "full": 2000,
       "full_d30": 50
+    },
+    "combined_subscription_limits_by_mode": {
+      "ltpc": 2000,
+      "option_greeks": 2000,
+      "full": 1500,
+      "full_d30": 1500
     }
   }
 }

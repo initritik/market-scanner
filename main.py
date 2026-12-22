@@ -19,7 +19,7 @@ from common.models import Candle, Instrument, Section
 from common.rate_limiter import AsyncRateLimiter
 from config import PROJECT_ROOT, Settings, load_settings
 from data.aggregator import CandleAggregator
-from data.universe import load_json_settings
+from data.universe import _parse_constituents_csv, load_json_settings, select_stream_subscriptions
 from jobs.grading import SignalGrader
 from jobs.premarket import _DAILY_CALENDAR_LOOKBACK_DAYS, _check_token_status, run_premarket
 from jobs.scheduler import ScannerScheduler
@@ -94,6 +94,19 @@ def _restore_signal_handlers(previous: list[tuple[signal.Signals, Any]]) -> None
             signal.signal(sig, handler)
         except (ValueError, OSError):
             pass
+
+
+def _load_cached_nifty50_isins(cache_dir: Path) -> set[str]:
+    csv_path = cache_dir / "ind_nifty50list.csv"
+    if not csv_path.is_file():
+        logger.warning("Cached Nifty 50 CSV not found at %s; equities will share non-Nifty priority.", csv_path.name)
+        return set()
+    try:
+        constituents = _parse_constituents_csv(csv_path.read_text(encoding="utf-8"), str(csv_path))
+    except Exception as exc:
+        logger.warning("Failed to parse cached Nifty 50 CSV (%s); using default equity priority.", exc)
+        return set()
+    return {item["isin"].strip().upper() for item in constituents if item.get("isin")}
 
 
 def _resolve_benchmark_index(indices: list[Instrument]) -> Instrument | None:
@@ -390,10 +403,56 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _start_stream_job() -> None:
         if shutting_down:
             return
+        trading_day = current_trading_date()
+        universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+        streaming_cfg = universe_config.get("streaming") or {}
+        max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
+        benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+
         active_instruments = await repository.get_active_instruments()
-        keys = [inst.instrument_key for inst in active_instruments]
-        if keys:
-            await stream_manager.start(keys)
+        open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=False)
+        nifty50_isins = _load_cached_nifty50_isins(cache_dir)
+
+        plan = select_stream_subscriptions(
+            active_instruments,
+            as_of=trading_day,
+            open_trade_keys=open_trade_keys,
+            nifty50_isins=nifty50_isins,
+            max_subscriptions=max_subscriptions,
+            benchmark_name=benchmark_name,
+        )
+        counts = plan["counts"]
+        logger.info(
+            "Starting WebSocket stream with %d/%d keys "
+            "(open_trade_legs=%d, indices=%d, equities=%d, futures=%d, dropped=%d).",
+            counts["total"],
+            max_subscriptions,
+            counts["open_trade_legs"],
+            counts["indices"],
+            counts["equities"],
+            counts["futures"],
+            counts["dropped"],
+        )
+        if plan["dropped_open_trade_legs"]:
+            logger.error(
+                "Dropped %d open trade leg subscription(s) due to limit %d: %s",
+                len(plan["dropped_open_trade_legs"]),
+                max_subscriptions,
+                plan["dropped_open_trade_legs"][:20],
+            )
+        if plan["dropped_keys"]:
+            preview = plan["dropped_keys"][:20]
+            suffix = f" (+{len(plan['dropped_keys']) - 20} more)" if len(plan["dropped_keys"]) > 20 else ""
+            logger.warning(
+                "Dropped %d instrument(s) from stream subscription due to limit %d: %s%s",
+                len(plan["dropped_keys"]),
+                max_subscriptions,
+                preview,
+                suffix,
+            )
+
+        if plan["subscription_keys"]:
+            await stream_manager.start(plan["subscription_keys"])
 
     async def _stop_stream_job() -> None:
         await stream_manager.stop()

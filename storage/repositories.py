@@ -376,6 +376,76 @@ class ScannerRepository:
             )
         return [_row_to_instrument(row) for row in rows]
 
+    async def get_open_trade_instrument_keys(self, *, include_underlyings: bool = True) -> set[str]:
+        """Return unique instrument keys referenced by OPEN trades."""
+        trades = await self.get_active_trades()
+        keys: set[str] = set()
+        for trade in trades:
+            if trade.legs:
+                for leg in trade.legs:
+                    keys.add(leg.instrument_key)
+                if include_underlyings:
+                    keys.add(trade.instrument_key)
+            else:
+                keys.add(trade.instrument_key)
+        return keys
+
+    async def deactivate_instruments(
+        self,
+        *,
+        keep_keys: set[str] | frozenset[str],
+        protected_keys: set[str] | frozenset[str] = frozenset(),
+        as_of: date,
+        skip_option_deactivation_for_underlyings: set[str] | frozenset[str] = frozenset(),
+    ) -> int:
+        """Mark active instruments inactive when expired or absent from ``keep_keys``.
+
+        Preserves all database rows/history, never deactivates ``protected_keys``,
+        and leaves unexpired CE/PE contracts active when discovery failed for their underlying.
+        """
+        rows = await self._db.fetch_all(
+            """
+            SELECT instrument_key, segment, instrument_type, expiry_date, underlying_key
+            FROM instruments
+            WHERE active = 1
+            """
+        )
+        to_deactivate: list[str] = []
+        for row in rows:
+            key = str(row["instrument_key"])
+            if key in protected_keys:
+                continue
+
+            expiry_raw = row["expiry_date"]
+            is_expired = bool(expiry_raw) and date.fromisoformat(str(expiry_raw)) < as_of
+            if is_expired:
+                to_deactivate.append(key)
+                continue
+
+            if key in keep_keys:
+                continue
+
+            if (
+                row["segment"] == "NSE_FO"
+                and row["instrument_type"] in ("CE", "PE")
+                and row["underlying_key"] in skip_option_deactivation_for_underlyings
+            ):
+                continue
+
+            to_deactivate.append(key)
+
+        if not to_deactivate:
+            return 0
+
+        now_iso = _format_aware_timestamp(now_ist())
+        async with self._db.transaction() as conn:
+            for key in to_deactivate:
+                await conn.execute(
+                    "UPDATE instruments SET active = 0, updated_at = ? WHERE instrument_key = ?",
+                    (now_iso, key),
+                )
+        return len(to_deactivate)
+
     async def upsert_daily_baseline(self, baseline: dict[str, Any]) -> None:
         """Insert or update a daily baseline record."""
         if not isinstance(baseline, Mapping):
