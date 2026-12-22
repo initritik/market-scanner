@@ -14,7 +14,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from common.clock import IST, current_trading_date, is_weekday
+from common.clock import IST, current_trading_date, is_weekday, to_ist
 from common.errors import DataValidationError, UpstoxAPIError
 from common.models import Candle, Instrument
 from config import PROJECT_ROOT, Settings
@@ -229,10 +229,16 @@ async def fetch_nse_fno_ban_list(
     return banned
 
 
-def _baseline_row_from_computed(computed: dict[str, Any], trade_date: date) -> dict[str, Any]:
+def _baseline_row_from_computed(
+    computed: dict[str, Any],
+    trade_date: date,
+    *,
+    instrument_key: str | None = None,
+    rvol_baseline_volume: float | None = None,
+) -> dict[str, Any]:
     return {
-        "instrument_key": computed["instrument_key"],
-        "trade_date": computed["trade_date"] or trade_date,
+        "instrument_key": instrument_key or computed["instrument_key"],
+        "trade_date": trade_date,
         "pdh": computed["pdh"],
         "pdl": computed["pdl"],
         "pdc": computed["pdc"],
@@ -245,6 +251,7 @@ def _baseline_row_from_computed(computed: dict[str, Any], trade_date: date) -> d
         "rs_vs_nifty20_pct": computed["rs_vs_nifty20_pct"],
         "rs_vs_sector20_pct": computed["rs_vs_sector20_pct"],
         "previous_futures_oi": computed["previous_futures_oi"],
+        "rvol_baseline_volume": rvol_baseline_volume,
         "is_complete": computed["is_complete"],
     }
 
@@ -394,6 +401,20 @@ async def run_premarket(
         baselines_by_eq_key: dict[str, dict[str, Any]] = {}
         baseline_count = 0
 
+        # Persist index baselines (previous-session close for live intraday index/sector state).
+        for idx_inst in universe["index_instruments"]:
+            idx_candles = sector_candles_cache.get(idx_inst.instrument_key) or []
+            if not idx_candles:
+                continue
+            idx_computed = compute_daily_baseline(idx_candles, nifty_candles, None)
+            await repository.upsert_daily_baseline(
+                _baseline_row_from_computed(
+                    idx_computed,
+                    effective_date,
+                    instrument_key=idx_inst.instrument_key,
+                )
+            )
+
         for eq in universe["equity_instruments"]:
             try:
                 stock_daily = await fetch_daily(rest_client, eq.instrument_key, daily_start, history_end)
@@ -401,13 +422,20 @@ async def run_premarket(
                 logger.warning("Daily candle fetch failed for %s: %s", eq.trading_symbol, exc)
                 continue
 
+            rvol_baseline_volume: float | None = None
             try:
                 bars_15m = await fetch_intraday(
                     rest_client, eq.instrument_key, "minutes", 15, rvol_start, history_end
                 )
                 rvol_info = calculate_intraday_rvol_baseline(bars_15m, periods=20, current_candle_complete=True)
-                if not rvol_info["is_complete"]:
-                    logger.info("Insufficient 15m RVOL history for %s (%d bars).", eq.trading_symbol, rvol_info["bars_used"])
+                if rvol_info["is_complete"]:
+                    rvol_baseline_volume = rvol_info["baseline_volume"]
+                else:
+                    logger.info(
+                        "Insufficient 15m RVOL history for %s (%d bars).",
+                        eq.trading_symbol,
+                        rvol_info["bars_used"],
+                    )
             except (UpstoxAPIError, DataValidationError) as exc:
                 logger.warning("15m RVOL candle fetch failed for %s: %s", eq.trading_symbol, exc)
 
@@ -417,7 +445,12 @@ async def run_premarket(
                 else None
             )
             computed = compute_daily_baseline(stock_daily, nifty_candles, sector_candles)
-            baseline_row = _baseline_row_from_computed(computed, effective_date)
+            baseline_row = _baseline_row_from_computed(
+                computed,
+                effective_date,
+                instrument_key=eq.instrument_key,
+                rvol_baseline_volume=rvol_baseline_volume,
+            )
             baselines_by_eq_key[eq.instrument_key] = baseline_row
             await repository.upsert_daily_baseline(baseline_row)
             baseline_count += 1
@@ -439,7 +472,7 @@ async def run_premarket(
                     instrument_key=fut.instrument_key,
                     symbol=fut.underlying_symbol or fut.trading_symbol,
                     expiry_date=fut.expiry_date,
-                    trading_day=bar.timestamp.date(),
+                    trading_day=to_ist(bar.timestamp).date(),
                     closing_price=bar.close,
                     open_interest=bar.oi_close,
                 )

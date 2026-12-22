@@ -212,11 +212,19 @@ async def test_premarket_happy_path_and_token_warning(tmp_path: Path) -> None:
         assert result["token_expiry_warning"] is True
         assert result["fno_enabled"] is True
 
-        # Verify previous_futures_oi populated on daily_baselines
-        baseline = await repo.get_daily_baseline("NSE_EQ|HDFCBANK", date(2026, 8, 8))
+        # Verify baseline saved under trading_day (session used) with previous_futures_oi and complete RVOL
+        baseline = await repo.get_daily_baseline("NSE_EQ|HDFCBANK", trading_day)
         assert baseline is not None
         assert baseline["is_complete"] is True
         assert baseline["previous_futures_oi"] == 52_000
+        assert baseline["rvol_baseline_volume"] == pytest.approx(1500.0)
+        assert await repo.get_daily_baseline("NSE_EQ|HDFCBANK", date(2026, 8, 8)) is None
+
+        # Verify index baselines persisted for Nifty 50 and sector index
+        nifty_bl = await repo.get_daily_baseline("NSE_INDEX|Nifty 50", trading_day)
+        bank_bl = await repo.get_daily_baseline("NSE_INDEX|Nifty Bank", trading_day)
+        assert nifty_bl is not None and nifty_bl["pdc"] == pytest.approx(100.0 + 219 * 0.5)
+        assert bank_bl is not None and bank_bl["pdc"] == pytest.approx(100.0 + 219 * 0.5)
 
         # Token must never appear in notifications
         assert all(_SECRET_TOKEN not in m for m in messages)
@@ -359,10 +367,11 @@ async def test_premarket_partial_history_and_corrupt_bod(tmp_path: Path) -> None
             )
         assert result["baseline_count"] == 1
         assert result["fno_enabled"] is True
-        row = await repo.get_daily_baseline("NSE_EQ|HDFCBANK", date(2026, 2, 19))
+        row = await repo.get_daily_baseline("NSE_EQ|HDFCBANK", trading_day)
         assert row is not None
         assert row["is_complete"] is False
         assert row["sma200"] is None
+        assert row["rvol_baseline_volume"] is None
 
         # Corrupted BOD file aborts pipeline and notifies failure
         async def corrupt_bod(dest: Path, **kwargs: Any) -> Path:

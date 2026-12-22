@@ -7,7 +7,7 @@ import logging
 import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -30,10 +30,12 @@ from scanners.swing import SwingScanner
 from storage.db import Database
 from storage.repositories import ScannerRepository
 from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
+from upstox.instruments import select_nearest_futures
 from upstox.rest_client import UpstoxRestClient
 from upstox.stream_manager import StreamManager
 
 logger = logging.getLogger(__name__)
+_MAX_FUTURES_OI_AGE_DAYS = 7
 
 
 @dataclass
@@ -52,6 +54,7 @@ class ApplicationContext:
     swing_scanner: SwingScanner
     fno_scanner: FNOScanner
     grader: SignalGrader
+    _flush_intraday_summaries: Callable[[], None] | None = None
 
 
 def _flush_log_handlers() -> None:
@@ -158,6 +161,82 @@ async def _fetch_daily_candles_through_today(
                 by_day[bar_day] = bar
 
     return [by_day[day] for day in sorted(by_day)]
+
+
+def _is_quote_fresh(quote: dict[str, Any] | None, trading_day: date, candle_start: datetime) -> bool:
+    """Return True only if ``quote`` is from ``trading_day`` and not older than ``candle_start``."""
+    if quote is None:
+        return False
+    quote_ts = quote.get("timestamp")
+    quote_day = quote.get("trade_date")
+    if quote_ts is None or quote_day != trading_day:
+        return False
+    return to_ist(quote_ts) >= to_ist(candle_start)
+
+
+async def _build_live_index_state(
+    instrument_key: str | None,
+    trading_day: date,
+    candle_start: datetime,
+    aggregator: CandleAggregator,
+    repository: ScannerRepository,
+) -> tuple[dict[str, Any], str | None]:
+    """Build live index/sector state using stored premarket pdc (fallback: same-session feed cp)."""
+    if not instrument_key:
+        return {}, "missing"
+    quote = aggregator.get_latest_quote(instrument_key)
+    if quote is None:
+        return {}, "missing"
+    if not _is_quote_fresh(quote, trading_day, candle_start):
+        return {}, "stale"
+    ltp = quote.get("ltp")
+    if ltp is None:
+        return {}, "missing"
+
+    baseline = await repository.get_daily_baseline(instrument_key, trading_day)
+    prev_close = baseline.get("pdc") if baseline is not None else None
+    if prev_close is None or prev_close <= 0:
+        feed_cp = quote.get("previous_close")
+        prev_close = feed_cp if feed_cp is not None and feed_cp > 0 else None
+    if prev_close is None:
+        return {}, "missing_prev_close"
+
+    return {"ltp": ltp, "previous_close": prev_close}, None
+
+
+async def _build_live_futures_state(
+    nearest_fut: Instrument | None,
+    trading_day: date,
+    candle_start: datetime,
+    aggregator: CandleAggregator,
+    repository: ScannerRepository,
+) -> tuple[dict[str, Any], str | None]:
+    """Build futures state for the nearest unexpired future vs prior-session close and OI."""
+    if nearest_fut is None:
+        return {}, "missing_contract"
+
+    quote = aggregator.get_latest_quote(nearest_fut.instrument_key)
+    if quote is None:
+        return {}, "missing_quote"
+    if not _is_quote_fresh(quote, trading_day, candle_start):
+        return {}, "stale_quote"
+
+    prev_fut = await repository.get_latest_futures_oi(nearest_fut.instrument_key, before_date=trading_day)
+    if prev_fut is None:
+        return {}, "missing_prev_oi"
+    prev_day = date.fromisoformat(str(prev_fut["trading_day"]))
+    if (trading_day - prev_day).days > _MAX_FUTURES_OI_AGE_DAYS:
+        return {}, "stale_prev_oi"
+
+    state: dict[str, Any] = {
+        "ltp": quote["ltp"],
+        "previous_close": prev_fut["closing_price"],
+    }
+    if quote.get("oi") is not None and prev_fut.get("open_interest") is not None:
+        state["oi"] = quote["oi"]
+        state["previous_oi"] = prev_fut["open_interest"]
+        return state, None
+    return state, "missing_live_oi"
 
 
 async def build_application(settings: Settings) -> ApplicationContext:
@@ -318,6 +397,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
 
     async def _stop_stream_job() -> None:
         await stream_manager.stop()
+        _flush_intraday_summaries()
 
     async def _fno_poll_job():
         if shutting_down:
@@ -379,19 +459,84 @@ async def build_application(settings: Settings) -> ApplicationContext:
         )
         return signals
 
+    interval_stats: dict[datetime, dict[str, Any]] = {}
+    interval_context: dict[str, Any] = {
+        "bucket_start": None,
+        "nifty_key": None,
+        "nearest_by_key": {},
+        "nearest_by_symbol": {},
+    }
+
+    def _get_interval_stats(bucket_start: datetime) -> dict[str, Any]:
+        stats = interval_stats.get(bucket_start)
+        if stats is None:
+            stats = {
+                "evaluated": 0,
+                "signals": 0,
+                "skipped_by_reason": {},
+                "degraded_inputs": {},
+            }
+            interval_stats[bucket_start] = stats
+        return stats
+
+    def _inc_counter(bucket: dict[str, int], key: str) -> None:
+        bucket[key] = bucket.get(key, 0) + 1
+
+    def _flush_intraday_summaries(*, before: datetime | None = None) -> None:
+        to_flush = sorted(
+            ts for ts in interval_stats if before is None or ts < before
+        )
+        for ts in to_flush:
+            stats = interval_stats.pop(ts)
+            skipped_by_reason = dict(sorted(stats["skipped_by_reason"].items()))
+            degraded_inputs = dict(sorted(stats["degraded_inputs"].items()))
+            total_skipped = sum(skipped_by_reason.values())
+            logger.info(
+                "Intraday 15m summary (%s): evaluated=%d, skipped=%d, signals=%d, "
+                "skipped_by_reason=%s, degraded_inputs=%s.",
+                ts.isoformat(),
+                stats["evaluated"],
+                total_skipped,
+                stats["signals"],
+                skipped_by_reason,
+                degraded_inputs,
+            )
+
+    async def _get_interval_lookup(bucket_start: datetime, trading_day: date) -> tuple[str | None, dict[str, Instrument], dict[str, Instrument]]:
+        if interval_context["bucket_start"] != bucket_start:
+            indices = await repository.get_active_instruments(segment="NSE_INDEX")
+            nifty_inst = _resolve_benchmark_index(indices)
+            fo_instruments = await repository.get_active_instruments(segment="NSE_FO")
+            nearest_futures = select_nearest_futures(fo_instruments, trading_day)
+            nearest_by_key: dict[str, Instrument] = {}
+            nearest_by_symbol: dict[str, Instrument] = {}
+            for fut in nearest_futures:
+                if fut.underlying_key:
+                    nearest_by_key.setdefault(fut.underlying_key, fut)
+                if fut.underlying_symbol:
+                    nearest_by_symbol.setdefault(fut.underlying_symbol.strip().upper(), fut)
+            interval_context["bucket_start"] = bucket_start
+            interval_context["nifty_key"] = nifty_inst.instrument_key if nifty_inst is not None else None
+            interval_context["nearest_by_key"] = nearest_by_key
+            interval_context["nearest_by_symbol"] = nearest_by_symbol
+        return (
+            interval_context["nifty_key"],
+            interval_context["nearest_by_key"],
+            interval_context["nearest_by_symbol"],
+        )
+
     async def _intraday_candle_handler(candle: Candle):
         if shutting_down:
             return None
+        bucket_start = to_ist(candle.timestamp)
+        trading_day = bucket_start.date()
+        _flush_intraday_summaries(before=bucket_start)
+        stats = _get_interval_stats(bucket_start)
+
         inst = await repository.get_instrument(candle.instrument_key)
         if inst is None:
+            _inc_counter(stats["skipped_by_reason"], "missing_instrument")
             return None
-
-        trading_day = current_trading_date()
-        baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day) or {}
-        opening_range = aggregator.get_opening_range(inst.instrument_key)
-        if opening_range is not None:
-            baseline["orh"] = opening_range["high"]
-            baseline["orl"] = opening_range["low"]
 
         latest_price = aggregator.get_latest_price(inst.instrument_key)
         if latest_price is not None:
@@ -399,15 +544,67 @@ async def build_application(settings: Settings) -> ApplicationContext:
             for action in actions:
                 await telegram_bot.notify_trade_action(action)
 
+        if inst.segment != "NSE_EQ":
+            return None
+
+        stored_baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+        if (
+            stored_baseline is None
+            or stored_baseline.get("pdh") is None
+            or stored_baseline.get("pdl") is None
+        ):
+            _inc_counter(stats["skipped_by_reason"], "missing_baseline")
+            return None
+
+        opening_range = aggregator.get_opening_range(inst.instrument_key)
+        if opening_range is None or opening_range.get("trading_day") != trading_day:
+            _inc_counter(stats["skipped_by_reason"], "missing_opening_range")
+            return None
+
+        if not stream_manager.is_intraday_safe():
+            _inc_counter(stats["skipped_by_reason"], "stale_feed")
+            return None
+
+        baseline = dict(stored_baseline)
+        baseline["orh"] = opening_range["high"]
+        baseline["orl"] = opening_range["low"]
+
+        if baseline.get("rvol_baseline_volume") is None:
+            _inc_counter(stats["degraded_inputs"], "missing_rvol_baseline")
+
+        nifty_key, nearest_by_key, nearest_by_symbol = await _get_interval_lookup(bucket_start, trading_day)
+        index_state, idx_issue = await _build_live_index_state(
+            nifty_key, trading_day, bucket_start, aggregator, repository
+        )
+        if idx_issue is not None:
+            _inc_counter(stats["degraded_inputs"], f"index_{idx_issue}")
+
+        sector_state, sec_issue = await _build_live_index_state(
+            inst.sector_index_key, trading_day, bucket_start, aggregator, repository
+        )
+        if sec_issue is not None:
+            _inc_counter(stats["degraded_inputs"], f"sector_{sec_issue}")
+
+        nearest_fut = nearest_by_key.get(inst.instrument_key) or nearest_by_symbol.get(
+            inst.trading_symbol.strip().upper()
+        )
+        futures_state, fut_issue = await _build_live_futures_state(
+            nearest_fut, trading_day, bucket_start, aggregator, repository
+        )
+        if fut_issue is not None:
+            _inc_counter(stats["degraded_inputs"], f"futures_{fut_issue}")
+
         signal = await intraday_scanner.evaluate_completed_candle(
             instrument=inst,
             candle=candle,
             baseline=baseline,
-            index_state={},
-            sector_state={},
-            futures_state={},
+            index_state=index_state,
+            sector_state=sector_state,
+            futures_state=futures_state,
         )
+        stats["evaluated"] += 1
         if signal is not None:
+            stats["signals"] += 1
             await telegram_bot.send_signal(signal)
         return signal
 
@@ -442,6 +639,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         swing_scanner=swing_scanner,
         fno_scanner=fno_scanner,
         grader=grader,
+        _flush_intraday_summaries=_flush_intraday_summaries,
     )
 
 
@@ -458,6 +656,12 @@ async def _shutdown_application(ctx: ApplicationContext, *, send_notice: bool = 
         await ctx.stream_manager.stop()
     except Exception as exc:
         logger.error("Error stopping stream manager: %s", redact_secrets(str(exc)))
+
+    if ctx._flush_intraday_summaries is not None:
+        try:
+            ctx._flush_intraday_summaries()
+        except Exception as exc:
+            logger.error("Error flushing intraday summaries: %s", redact_secrets(str(exc)))
 
     # 5. Send optional Telegram shutdown notification.
     if send_notice:

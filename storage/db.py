@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -170,8 +170,17 @@ async def _migrate_v1(conn: aiosqlite.Connection) -> None:
         await conn.execute(statement)
 
 
+async def _migrate_v2(conn: aiosqlite.Connection) -> None:
+    """Add rvol_baseline_volume column to daily_baselines for existing databases."""
+    async with conn.execute("PRAGMA table_info(daily_baselines);") as cursor:
+        columns = {str(row[1]) for row in await cursor.fetchall()}
+    if "rvol_baseline_volume" not in columns:
+        await conn.execute("ALTER TABLE daily_baselines ADD COLUMN rvol_baseline_volume REAL;")
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
+    (2, _migrate_v2),
 )
 
 

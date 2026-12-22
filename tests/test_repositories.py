@@ -229,15 +229,22 @@ async def test_mute_daily_controls_iv_history_oi_and_jobs(tmp_path: Path) -> Non
         assert await repo.get_iv_history("NSE_EQ|T1", expiry) == [15.0, 16.5, 17.2, 19.5]
         assert await repo.get_iv_history("NSE_EQ|T1", expiry, limit=2) == [17.2, 19.5]
 
-        # Futures OI persistence
+        # Futures OI persistence & lookup strictly before trading day
+        await repo.save_futures_oi("NSE_FO|F1", "TESTBANK", expiry, day - timedelta(days=2), 100.0, 120000.0)
         await repo.save_futures_oi("NSE_FO|F1", "TESTBANK", expiry, day, 102.5, 125000.0)
         row = await db.fetch_one(
-            "SELECT closing_price, open_interest FROM futures_oi_history WHERE instrument_key = ?",
-            ("NSE_FO|F1",),
+            "SELECT closing_price, open_interest FROM futures_oi_history WHERE instrument_key = ? AND trading_day = ?",
+            ("NSE_FO|F1", day.isoformat()),
         )
         assert row is not None
         assert row["closing_price"] == 102.5
         assert row["open_interest"] == 125000
+        prev_oi = await repo.get_latest_futures_oi("NSE_FO|F1", before_date=day)
+        assert prev_oi is not None
+        assert prev_oi["trading_day"] == (day - timedelta(days=2)).isoformat()
+        assert prev_oi["closing_price"] == 100.0
+        assert prev_oi["open_interest"] == 120000
+        assert await repo.get_latest_futures_oi("NSE_FO|F1", before_date=day - timedelta(days=2)) is None
 
         # Job run tracking & idempotency
         job_id = await repo.start_job("eod_sync", "eod_sync:2026-12-21")

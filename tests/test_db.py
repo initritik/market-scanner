@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from storage.db import SCHEMA_VERSION, Database
+from storage.db import _V1_STATEMENTS, SCHEMA_VERSION, Database
 
 
 @pytest.mark.asyncio
@@ -273,6 +273,55 @@ async def test_concurrent_writes_are_serialized(tmp_path: Path) -> None:
         await asyncio.gather(*(insert_control(i) for i in range(1, 21)))
         rows = await db.fetch_all("SELECT trading_day FROM daily_controls;")
         assert len(rows) == 20
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v1.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for stmt in _V1_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute(
+            """
+            INSERT INTO daily_baselines (
+                instrument_key, trade_date, pdh, pdl, pdc, is_complete, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("NSE_EQ|OLD", "2026-12-21", 110.0, 95.0, 102.0, 1, "2026-12-21T08:45:00+05:30"),
+        )
+        conn.execute("PRAGMA user_version = 1;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        version_row = await db.fetch_one("PRAGMA user_version;")
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 2
+
+        col_rows = await db.fetch_all("PRAGMA table_info(daily_baselines);")
+        columns = {str(r["name"]) for r in col_rows}
+        assert "rvol_baseline_volume" in columns
+
+        row = await db.fetch_one(
+            "SELECT pdh, pdl, pdc, rvol_baseline_volume, is_complete FROM daily_baselines WHERE instrument_key = ?",
+            ("NSE_EQ|OLD",),
+        )
+        assert row is not None
+        assert row["pdh"] == 110.0
+        assert row["pdl"] == 95.0
+        assert row["pdc"] == 102.0
+        assert row["rvol_baseline_volume"] is None
+        assert row["is_complete"] == 1
+
+        # Re-initializing is idempotent
+        await db.initialize()
+        version_row2 = await db.fetch_one("PRAGMA user_version;")
+        assert version_row2 is not None and int(version_row2[0]) == 2
     finally:
         await db.close()
 

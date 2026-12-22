@@ -81,6 +81,8 @@ class _InstrumentState:
     bars_1m: deque[Candle]
     bars_15m: deque[Candle]
     latest_price: float | None = None
+    latest_oi: int | None = None
+    previous_close: float | None = None
     last_timestamp: datetime | None = None
     last_vtt: int | None = None
     last_trade_date: date | None = None
@@ -180,6 +182,8 @@ class CandleAggregator:
             self._finalize_15m(state, emitted)
             state.last_vtt = None
             state.opening_range = None
+            state.latest_oi = None
+            state.previous_close = None
 
         # Determine volume_delta from cumulative vtt differences.
         volume_delta = 0
@@ -191,6 +195,8 @@ class CandleAggregator:
                 state.last_vtt = tick.vtt
             elif (
                 tick.ltp == state.latest_price
+                and (tick.oi is None or tick.oi == state.latest_oi)
+                and (tick.previous_close is None or tick.previous_close == state.previous_close)
                 and (
                     state.current_1m is None
                     or (tick.oi == state.current_1m.oi_close and tick.atp == state.current_1m.vwap)
@@ -213,6 +219,10 @@ class CandleAggregator:
                 volume_delta = tick.volume_delta
 
         state.latest_price = tick.ltp
+        if tick.oi is not None:
+            state.latest_oi = tick.oi
+        if tick.previous_close is not None:
+            state.previous_close = tick.previous_close
         state.last_timestamp = ts_ist
         state.last_trade_date = tick_date
 
@@ -265,6 +275,19 @@ class CandleAggregator:
         """Return the latest observed LTP for ``instrument_key``."""
         state = self._states.get(instrument_key)
         return state.latest_price if state is not None else None
+
+    def get_latest_quote(self, instrument_key: str) -> dict[str, Any] | None:
+        """Return the latest live quote snapshot (ltp, previous_close, oi, timestamp, trade_date)."""
+        state = self._states.get(instrument_key)
+        if state is None or state.latest_price is None or state.last_timestamp is None:
+            return None
+        return {
+            "ltp": state.latest_price,
+            "previous_close": state.previous_close,
+            "oi": state.latest_oi,
+            "timestamp": state.last_timestamp,
+            "trade_date": state.last_trade_date,
+        }
 
     def get_latest_1m(self, instrument_key: str) -> Candle | None:
         """Return the most recently completed 1-minute candle, if any."""

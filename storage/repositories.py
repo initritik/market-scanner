@@ -44,6 +44,7 @@ _BASELINE_COLUMNS: frozenset[str] = frozenset(
         "rs_vs_nifty20_pct",
         "rs_vs_sector20_pct",
         "previous_futures_oi",
+        "rvol_baseline_volume",
         "is_complete",
         "updated_at",
     }
@@ -62,6 +63,7 @@ _BASELINE_OPTIONAL_COLUMNS: tuple[str, ...] = (
     "rs_vs_nifty20_pct",
     "rs_vs_sector20_pct",
     "previous_futures_oi",
+    "rvol_baseline_volume",
 )
 
 _ALLOWED_TRADE_UPDATE_COLUMNS: frozenset[str] = frozenset(
@@ -414,8 +416,8 @@ class ScannerRepository:
                 instrument_key, trade_date,
                 pdh, pdl, pdc, sma20_volume, ema20, ema50, sma200, atr14,
                 return20_pct, rs_vs_nifty20_pct, rs_vs_sector20_pct, previous_futures_oi,
-                is_complete, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                rvol_baseline_volume, is_complete, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(instrument_key, trade_date) DO UPDATE SET
                 pdh = excluded.pdh,
                 pdl = excluded.pdl,
@@ -429,6 +431,7 @@ class ScannerRepository:
                 rs_vs_nifty20_pct = excluded.rs_vs_nifty20_pct,
                 rs_vs_sector20_pct = excluded.rs_vs_sector20_pct,
                 previous_futures_oi = excluded.previous_futures_oi,
+                rvol_baseline_volume = excluded.rvol_baseline_volume,
                 is_complete = excluded.is_complete,
                 updated_at = excluded.updated_at
             """,
@@ -982,6 +985,25 @@ class ScannerRepository:
                 created_at,
             ),
         )
+
+    async def get_latest_futures_oi(
+        self,
+        instrument_key: str,
+        *,
+        before_date: date,
+    ) -> dict[str, Any] | None:
+        """Return the most recent futures OI snapshot strictly before ``before_date``."""
+        row = await self._db.fetch_one(
+            """
+            SELECT symbol, instrument_key, expiry_date, trading_day, closing_price, open_interest
+            FROM futures_oi_history
+            WHERE instrument_key = ? AND trading_day < ?
+            ORDER BY trading_day DESC
+            LIMIT 1
+            """,
+            (instrument_key, before_date.isoformat()),
+        )
+        return dict(row) if row is not None else None
 
     async def start_job(self, job_name: str, run_key: str) -> int | None:
         """Record the start of a job run; return None if ``run_key`` already exists."""
