@@ -273,6 +273,7 @@ async def test_fno_poll_e2e_breakouts_high_iv_filters_caching_and_summary(
             Instrument("NSE_FO|HIGHIV_FUT", "NSE_FO", "FUT", "NSE", "HIGHIV26DECFUT", "HIGHIV", underlying_symbol="HIGHIV", underlying_key=high_iv_co.instrument_key, expiry_date=expiry, lot_size=50),
         ]
         await ctx.repository.upsert_instruments([nifty, vix, bear_co, mismatch, no_or, no_fut, stale_co, fail_co, high_iv_co, *futures])
+        await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
 
         for fut in futures:
             await ctx.repository.save_futures_oi(fut.instrument_key, fut.underlying_symbol or fut.trading_symbol, expiry, prev_day, 24000.0, 100_000)
@@ -476,6 +477,7 @@ async def test_fno_quote_going_stale_mid_cycle(
                 Instrument("NSE_FO|ZZZ_FUT", "NSE_FO", "FUT", "NSE", "ZZZFUT", "ZZZ", underlying_symbol="ZZZCORP", underlying_key=second_eq.instrument_key, expiry_date=expiry, lot_size=50),
             ]
         )
+        await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
         for fut_key, sym in (("NSE_FO|AAA_FUT", "AAACORP"), ("NSE_FO|ZZZ_FUT", "ZZZCORP")):
             await ctx.repository.save_futures_oi(fut_key, sym, expiry, prev_day, 24000.0, 100_000)
         for eq in (first_eq, second_eq):
@@ -551,6 +553,7 @@ async def test_fno_bid_ask_sizing_and_zero_max_loss_skipped(
                 Instrument("NSE_FO|ASKCAP_FUT", "NSE_FO", "FUT", "NSE", "ASKFUT", "ASK", underlying_symbol="ASKCAP", underlying_key=ask_cap.instrument_key, expiry_date=expiry, lot_size=50),
             ]
         )
+        await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
         await ctx.repository.save_futures_oi("NSE_FO|ASKCAP_FUT", "ASKCAP", expiry, prev_day, 24000.0, 100_000)
         await ctx.repository.upsert_daily_baseline(
             {"instrument_key": ask_cap.instrument_key, "trade_date": _TRADING_DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "is_complete": True}
@@ -635,6 +638,7 @@ async def test_fno_401_stops_cycle_and_surfaces(
         first_eq = Instrument("NSE_EQ|AAACORP", "NSE_EQ", "EQ", "NSE", "AAACORP", "AAA Corp", lot_size=50)
         second_eq = Instrument("NSE_EQ|ZZZCORP", "NSE_EQ", "EQ", "NSE", "ZZZCORP", "ZZZ Corp", lot_size=50)
         await ctx.repository.upsert_instruments([vix, first_eq, second_eq])
+        await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
 
         requested: list[str] = []
 

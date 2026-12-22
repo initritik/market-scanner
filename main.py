@@ -15,7 +15,7 @@ from alerts.telegram_bot import ScannerTelegramBot
 from common.clock import current_trading_date, to_ist
 from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
 from common.logging_config import configure_logging, redact_secrets
-from common.models import Candle, Instrument, Section
+from common.models import Candle, Instrument, Section, Signal
 from common.rate_limiter import AsyncRateLimiter
 from config import PROJECT_ROOT, Settings, load_settings
 from data.aggregator import CandleAggregator
@@ -408,6 +408,39 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _fetch_fno_india_vix() -> float | None:
         return fno_cycle_state["india_vix"]
 
+    ban_warning_sent_days: set[date] = set()
+    sent_signal_ids: set[str] = set()
+
+    async def _send_signal_once(sig: Signal) -> None:
+        if sig.id in sent_signal_ids:
+            return
+        sent_signal_ids.add(sig.id)
+        try:
+            await telegram_bot.send_signal(sig)
+        except Exception as exc:
+            logger.error(
+                "Failed to send Telegram alert for %s (%s): %s",
+                sig.symbol,
+                sig.section.value,
+                redact_secrets(str(exc)),
+            )
+
+    async def _load_ban_status_for_day(trading_day: date) -> dict[str, Any]:
+        ban_status = await repository.get_fno_ban_status(trading_day)
+        runtime_state["fno_enabled"] = bool(ban_status["fetched_ok"])
+        runtime_state["banned_symbols"] = set(ban_status["banned_symbols"])
+        if not ban_status["fetched_ok"] and trading_day not in ban_warning_sent_days:
+            ban_warning_sent_days.add(trading_day)
+            detail = f" ({ban_status['error_message']})" if ban_status.get("error_message") else ""
+            try:
+                await telegram_bot.send_notification(
+                    f"Warning ({trading_day.isoformat()}): F&O ban list status is {ban_status['status']}{detail}. "
+                    "Stock F&O signals disabled; index options unaffected."
+                )
+            except Exception as exc:
+                logger.error("Failed to send F&O ban list warning: %s", redact_secrets(str(exc)))
+        return ban_status
+
     def _fno_market_context(underlying: Instrument) -> dict[str, Any]:
         trading_day: date | None = fno_cycle_state["trading_day"]
         if trading_day is None:
@@ -447,6 +480,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
 
         return {
             "spot": spot,
+            "spot_timestamp": to_ist(spot_quote["timestamp"]).isoformat(),
             "level_breakout": level_breakout,
             "breakout_direction": breakout_direction,
         }
@@ -647,9 +681,15 @@ async def build_application(settings: Settings) -> ApplicationContext:
         fno_cycle_state["nearest_by_key"] = nearest_by_key
         fno_cycle_state["nearest_by_symbol"] = nearest_by_symbol
         fno_cycle_state["prev_futures_oi"] = prev_futures_oi
+        ban_status = await _load_ban_status_for_day(trading_day)
 
         try:
-            signals = await fno_scanner.poll_all(underlyings)
+            signals = await fno_scanner.poll_all(
+                underlyings,
+                banned_symbols=ban_status["banned_symbols"],
+                fno_enabled=ban_status["fetched_ok"],
+                on_signal=_send_signal_once,
+            )
         except UpstoxAuthenticationError as exc:
             runtime_state["upstox_auth_status"] = "EXPIRED"
             logger.error("F&O poll aborted due to authentication error: %s", redact_secrets(str(exc)))
@@ -667,8 +707,6 @@ async def build_application(settings: Settings) -> ApplicationContext:
             fno_cycle_state["prev_futures_oi"] = {}
 
         runtime_state["fno_freshness"] = "FRESH"
-        for sig in signals:
-            await telegram_bot.send_signal(sig)
         return signals
 
     async def _swing_gap_job() -> None:
@@ -686,13 +724,20 @@ async def build_application(settings: Settings) -> ApplicationContext:
         trading_day = current_trading_date()
         active_eq = await repository.get_active_instruments(segment="NSE_EQ")
         fo_instruments = await repository.get_active_instruments(segment="NSE_FO")
-        fno_eligible = _derive_fno_eligible_symbols(fo_instruments, active_eq, trading_day)
+        ban_status = await _load_ban_status_for_day(trading_day)
+        fno_eligible = (
+            _derive_fno_eligible_symbols(fo_instruments, active_eq, trading_day)
+            if ban_status["fetched_ok"]
+            else frozenset()
+        )
         swing_scan_state["trading_day"] = trading_day
         try:
             signals = await swing_scanner.scan_all(
                 active_eq,
                 expected_date=trading_day,
                 fno_eligible_symbols=fno_eligible,
+                banned_symbols=ban_status["banned_symbols"],
+                on_signal=_send_signal_once,
             )
         except UpstoxAuthenticationError as exc:
             runtime_state["upstox_auth_status"] = "EXPIRED"
@@ -704,9 +749,6 @@ async def build_application(settings: Settings) -> ApplicationContext:
             raise
         finally:
             swing_scan_state.pop("trading_day", None)
-
-        for sig in signals:
-            await telegram_bot.send_signal(sig)
 
         summary = swing_scanner.last_scan_summary or {
             "scanned": 0,
@@ -828,6 +870,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
         baseline = dict(stored_baseline)
         baseline["orh"] = opening_range["high"]
         baseline["orl"] = opening_range["low"]
+        ban_status = await _load_ban_status_for_day(trading_day)
+        if ban_status["fetched_ok"] and inst.trading_symbol.strip().upper() in ban_status["banned_symbols"]:
+            baseline["is_banned"] = True
 
         if baseline.get("rvol_baseline_volume") is None:
             _inc_counter(stats["degraded_inputs"], "missing_rvol_baseline")

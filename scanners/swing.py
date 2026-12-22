@@ -108,9 +108,15 @@ class SwingScanner:
         instrument: Instrument,
         *,
         fno_eligible_symbols: set[str] | frozenset[str] | None = None,
+        banned_symbols: set[str] | frozenset[str] | None = None,
     ) -> bool:
         symbol_upper = instrument.trading_symbol.strip().upper()
-        if symbol_upper in self._banned_symbols:
+        active_bans = (
+            frozenset(s.strip().upper() for s in banned_symbols)
+            if banned_symbols is not None
+            else self._banned_symbols
+        )
+        if symbol_upper in active_bans:
             return False
         eligible = (
             frozenset(s.strip().upper() for s in fno_eligible_symbols)
@@ -125,6 +131,8 @@ class SwingScanner:
         *,
         expected_date: date | None = None,
         fno_eligible_symbols: set[str] | frozenset[str] | None = None,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        on_signal: Callable[[Signal], Awaitable[None]] | None = None,
     ) -> list[Signal]:
         """Scan all instruments in ``universe`` using injected daily candle fetchers."""
         if self._daily_fetcher is None or self._nifty_fetcher is None:
@@ -295,10 +303,20 @@ class SwingScanner:
                 nifty_candles,
                 sector_candles,
                 fno_eligible_symbols=fno_eligible_symbols,
+                banned_symbols=banned_symbols,
             )
             scanned += 1
             if sig is not None:
                 signals.append(sig)
+                if on_signal is not None:
+                    try:
+                        await on_signal(sig)
+                    except Exception as exc:
+                        logger.error(
+                            "Swing signal alert callback failed for %s: %s",
+                            sig.symbol,
+                            redact_secrets(str(exc)),
+                        )
 
         self.last_scan_summary = {
             "trading_day": expected_date.isoformat() if expected_date is not None else None,
@@ -331,6 +349,7 @@ class SwingScanner:
         sector_candles: list[Candle] | None,
         *,
         fno_eligible_symbols: set[str] | frozenset[str] | None = None,
+        banned_symbols: set[str] | frozenset[str] | None = None,
     ) -> Signal | None:
         """Evaluate one symbol across the 5 swing conditions; persist and return Signal if triggered."""
         # Missing sector data cannot satisfy the five-condition score.
@@ -455,6 +474,7 @@ class SwingScanner:
             if not self._is_short_futures_eligible(
                 instrument,
                 fno_eligible_symbols=fno_eligible_symbols,
+                banned_symbols=banned_symbols,
             ):
                 return None
             direction = Direction.BEARISH

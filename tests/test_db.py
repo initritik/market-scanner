@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from storage.db import _V1_STATEMENTS, SCHEMA_VERSION, Database
+from storage.db import _V1_STATEMENTS, _migrate_v2, SCHEMA_VERSION, Database
 
 
 @pytest.mark.asyncio
@@ -52,6 +52,7 @@ async def test_initialize_creates_tables_indexes_and_user_version(tmp_path: Path
             "option_iv_history",
             "futures_oi_history",
             "daily_controls",
+            "fno_ban_status",
             "job_runs",
         }
 
@@ -301,7 +302,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 2
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 3
 
         col_rows = await db.fetch_all("PRAGMA table_info(daily_baselines);")
         columns = {str(r["name"]) for r in col_rows}
@@ -321,7 +322,52 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
         # Re-initializing is idempotent
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 2
+        assert version_row2 is not None and int(version_row2[0]) == 3
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v2.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for stmt in _V1_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute("ALTER TABLE daily_baselines ADD COLUMN rvol_baseline_volume REAL;")
+        conn.execute(
+            """
+            INSERT INTO daily_baselines (
+                instrument_key, trade_date, pdh, pdl, pdc, rvol_baseline_volume, is_complete, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("NSE_EQ|KEEP", "2026-12-21", 120.0, 100.0, 110.0, 2500.0, 1, "2026-12-21T08:45:00+05:30"),
+        )
+        conn.execute("PRAGMA user_version = 2;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        version_row = await db.fetch_one("PRAGMA user_version;")
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 3
+
+        table_row = await db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='fno_ban_status';"
+        )
+        assert table_row is not None
+
+        bl = await db.fetch_one(
+            "SELECT rvol_baseline_volume FROM daily_baselines WHERE instrument_key = ?",
+            ("NSE_EQ|KEEP",),
+        )
+        assert bl is not None and bl["rvol_baseline_volume"] == 2500.0
+
+        await db.initialize()
+        version_row2 = await db.fetch_one("PRAGMA user_version;")
+        assert version_row2 is not None and int(version_row2[0]) == 3
     finally:
         await db.close()
 

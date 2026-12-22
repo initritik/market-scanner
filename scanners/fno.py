@@ -152,13 +152,25 @@ class FNOScanner:
         t = current_ist.timetz().replace(tzinfo=None)
         return _FNO_START <= t <= _FNO_END
 
-    def _is_banned(self, underlying: Instrument) -> bool:
+    def _is_banned(
+        self,
+        underlying: Instrument,
+        *,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool | None = None,
+    ) -> bool:
         # Stock bans never apply to unrelated index options.
         if underlying.segment == "NSE_INDEX":
             return False
-        if not self._fno_enabled:
+        enabled = self._fno_enabled if fno_enabled is None else bool(fno_enabled)
+        if not enabled:
             return True
-        return underlying.trading_symbol.strip().upper() in self._banned_symbols
+        active_bans = (
+            frozenset(s.strip().upper() for s in banned_symbols)
+            if banned_symbols is not None
+            else self._banned_symbols
+        )
+        return underlying.trading_symbol.strip().upper() in active_bans
 
     def calculate_pcr(self, option_chain: list[dict[str, Any]]) -> float:
         """Compute Put-Call Ratio by total OI; returns NaN when call OI is zero/missing."""
@@ -659,7 +671,14 @@ class FNOScanner:
 
         return _order_legs_buy_first(built)
 
-    async def scan_underlying(self, underlying: Instrument, expiry_date: date) -> Signal | None:
+    async def scan_underlying(
+        self,
+        underlying: Instrument,
+        expiry_date: date,
+        *,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool | None = None,
+    ) -> Signal | None:
         """Scan one underlying/expiry, persist IV snapshot, and emit a sized Signal if valid."""
         self._last_skip_reason = None
         current_ist = to_ist(self._clock())
@@ -667,7 +686,7 @@ class FNOScanner:
         if not self._is_within_trading_window(current_ist):
             self._last_skip_reason = "outside_window"
             return None
-        if self._is_banned(underlying):
+        if self._is_banned(underlying, banned_symbols=banned_symbols, fno_enabled=fno_enabled):
             self._last_skip_reason = "banned"
             return None
         if await self._risk_manager.should_suppress_signal(Section.FNO):
@@ -831,6 +850,7 @@ class FNOScanner:
             "regime": regime,
             "regime_reasons": regime_reasons,
             "strategy_name": strategy["name"],
+            "spot_timestamp": market_data.get("spot_timestamp"),
             "expiry": expiry_date.isoformat(),
             "pcr": None if math.isnan(pcr) else pcr,
             "max_call_oi_strike": walls["max_call_oi_strike"],
@@ -882,7 +902,14 @@ class FNOScanner:
             return None
         return persisted
 
-    async def poll_all(self, underlyings: list[Instrument]) -> list[Signal]:
+    async def poll_all(
+        self,
+        underlyings: list[Instrument],
+        *,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool | None = None,
+        on_signal: Callable[[Signal], Awaitable[None]] | None = None,
+    ) -> list[Signal]:
         """Discover actual expiry dates (cached per day) and scan all underlyings."""
         started = time_mod.monotonic()
         current_ist = to_ist(self._clock())
@@ -908,7 +935,7 @@ class FNOScanner:
             if not underlying.active:
                 _skip("inactive")
                 continue
-            if self._is_banned(underlying):
+            if self._is_banned(underlying, banned_symbols=banned_symbols, fno_enabled=fno_enabled):
                 _skip("banned")
                 continue
 
@@ -946,7 +973,12 @@ class FNOScanner:
 
             nearest_expiry = expiries[0]
             try:
-                sig = await self.scan_underlying(underlying, nearest_expiry)
+                sig = await self.scan_underlying(
+                    underlying,
+                    nearest_expiry,
+                    banned_symbols=banned_symbols,
+                    fno_enabled=fno_enabled,
+                )
             except UpstoxAuthenticationError:
                 logger.error(
                     "F&O poll aborted due to Upstox authentication error (401) scanning %s.",
@@ -965,6 +997,15 @@ class FNOScanner:
             scanned += 1
             if sig is not None:
                 signals.append(sig)
+                if on_signal is not None:
+                    try:
+                        await on_signal(sig)
+                    except Exception as exc:
+                        logger.error(
+                            "F&O signal alert callback failed for %s: %s",
+                            sig.symbol,
+                            redact_secrets(str(exc)),
+                        )
             elif self._last_skip_reason is not None:
                 skipped_by_reason[self._last_skip_reason] = (
                     skipped_by_reason.get(self._last_skip_reason, 0) + 1

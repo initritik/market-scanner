@@ -210,6 +210,7 @@ async def test_swing_eod_scan_end_to_end_merges_today_handles_failure_and_stale(
         await ctx.repository.upsert_instruments(
             [nifty, bank, bull, bear, cash_bear, fail_co, stale_co, bear_fut, expired_cash_fut]
         )
+        await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
 
         bull_all = _candle_rows_ending_on(_TRADING_DAY, _bullish_rows(220))
         bear_all = _candle_rows_ending_on(_TRADING_DAY, _bearish_rows(220))
@@ -379,6 +380,7 @@ async def test_swing_eod_scan_stops_and_surfaces_401(
         first_eq = _equity("AAACORP", bank.instrument_key)
         second_eq = _equity("ZZZCORP", bank.instrument_key)
         await ctx.repository.upsert_instruments([nifty, bank, first_eq, second_eq])
+        await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
 
         nifty_all = _candle_rows_ending_on(_TRADING_DAY, _flat_rows(24000.0, 220))
         bank_all = _candle_rows_ending_on(_TRADING_DAY, _flat_rows(52000.0, 220))

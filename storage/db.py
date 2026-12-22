@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -178,9 +178,25 @@ async def _migrate_v2(conn: aiosqlite.Connection) -> None:
         await conn.execute("ALTER TABLE daily_baselines ADD COLUMN rvol_baseline_volume REAL;")
 
 
+async def _migrate_v3(conn: aiosqlite.Connection) -> None:
+    """Add fno_ban_status table to persist daily NSE F&O ban list fetch status."""
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS fno_ban_status (
+            trading_day TEXT PRIMARY KEY,
+            fetched_ok INTEGER NOT NULL,
+            banned_symbols_json TEXT NOT NULL DEFAULT '[]',
+            error_message TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
+    (3, _migrate_v3),
 )
 
 

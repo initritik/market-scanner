@@ -6,7 +6,7 @@ import html
 import math
 from typing import Any
 
-from common.clock import to_ist
+from common.clock import parse_exchange_timestamp, to_ist
 from common.models import ActiveTrade, Direction, Signal
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
@@ -235,6 +235,18 @@ def format_swing_alert(signal: Signal) -> str:
     return _clamp_for_single_message("\n".join(lines))
 
 
+def _fmt_ist_timestamp(value: Any) -> str:
+    if value is None:
+        return _UNAVAILABLE
+    if isinstance(value, str) and value.strip():
+        try:
+            dt_ist = to_ist(parse_exchange_timestamp(value.strip()))
+            return dt_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+        except Exception:
+            return value.strip()
+    return _UNAVAILABLE
+
+
 def format_fno_alert(signal: Signal) -> str:
     """Format an F&O strategy signal into a Telegram HTML alert (BUY legs first)."""
     meta = signal.metadata
@@ -251,6 +263,7 @@ def format_fno_alert(signal: Signal) -> str:
         f"<b>F&amp;O MARKET REGIME:</b> {_esc(meta.get('regime'))}",
         f"Underlying: <b>{_esc(signal.symbol)}</b>",
         f"Spot: {_fmt_inr(signal.entry_price)}",
+        f"Spot Timestamp (IST): {_esc(_fmt_ist_timestamp(meta.get('spot_timestamp')))}",
         f"Expiry: {_esc(meta.get('expiry'))}",
         f"PCR: {_fmt_num(meta.get('pcr'))}",
         f"India VIX: {_fmt_num((meta.get('regime_reasons') or {}).get('india_vix'))}",
@@ -346,6 +359,11 @@ def format_status(status: dict[str, Any]) -> str:
         f"Mute All: {_esc(status.get('mute_all'))}",
         f"Daily Loss Locked: {_esc(status.get('daily_loss_locked'))}",
         f"Token Expiry Warning: {_esc(status.get('token_expiry_warning'))}",
+        (
+            f"F&amp;O Ban List: {_esc(status.get('ban_list_status'))} ({_fmt_int(status.get('ban_list_count'))})"
+            if status.get("ban_list_status") is not None
+            else "F&amp;O Ban List: N/A"
+        ),
     ]
     return _clamp_for_single_message("\n".join(lines))
 

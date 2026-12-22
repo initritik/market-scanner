@@ -964,6 +964,89 @@ class ScannerRepository:
             "updated_at": row["updated_at"],
         }
 
+    async def save_fno_ban_status(
+        self,
+        trading_day: date,
+        *,
+        fetched_ok: bool,
+        banned_symbols: Sequence[str] = (),
+        error_message: str | None = None,
+    ) -> None:
+        """Upsert today's NSE F&O ban list and whether it was fetched successfully."""
+        normalized = sorted({s.strip().upper() for s in banned_symbols if isinstance(s, str) and s.strip()})
+        symbols_json = _serialize_json(normalized if fetched_ok else [], field_name="banned_symbols")
+        updated_at = _format_aware_timestamp(now_ist())
+        await self._db.execute(
+            """
+            INSERT INTO fno_ban_status (
+                trading_day, fetched_ok, banned_symbols_json, error_message, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(trading_day) DO UPDATE SET
+                fetched_ok = excluded.fetched_ok,
+                banned_symbols_json = excluded.banned_symbols_json,
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at
+            """,
+            (
+                trading_day.isoformat(),
+                1 if fetched_ok else 0,
+                symbols_json,
+                error_message,
+                updated_at,
+            ),
+        )
+
+    async def get_fno_ban_status(self, trading_day: date) -> dict[str, Any]:
+        """Return F&O ban status strictly for ``trading_day`` (never reuses earlier days)."""
+        day_iso = trading_day.isoformat()
+        row = await self._db.fetch_one(
+            """
+            SELECT trading_day, fetched_ok, banned_symbols_json, error_message, updated_at
+            FROM fno_ban_status
+            WHERE trading_day = ?
+            """,
+            (day_iso,),
+        )
+        if row is None:
+            return {
+                "trading_day": day_iso,
+                "status": "MISSING",
+                "fetched_ok": False,
+                "banned_symbols": frozenset(),
+                "count": 0,
+                "error_message": None,
+                "updated_at": None,
+            }
+
+        fetched_ok = bool(row["fetched_ok"])
+        if not fetched_ok:
+            return {
+                "trading_day": row["trading_day"],
+                "status": "FAILED",
+                "fetched_ok": False,
+                "banned_symbols": frozenset(),
+                "count": 0,
+                "error_message": row["error_message"],
+                "updated_at": row["updated_at"],
+            }
+
+        try:
+            parsed = json.loads(row["banned_symbols_json"] or "[]")
+        except json.JSONDecodeError as exc:
+            raise DataValidationError("Corrupted banned_symbols_json in fno_ban_status.") from exc
+        if not isinstance(parsed, list):
+            raise DataValidationError("Expected JSON list for banned_symbols_json in fno_ban_status.")
+        symbols = frozenset(str(s).strip().upper() for s in parsed if str(s).strip())
+        return {
+            "trading_day": row["trading_day"],
+            "status": "OK",
+            "fetched_ok": True,
+            "banned_symbols": symbols,
+            "count": len(symbols),
+            "error_message": None,
+            "updated_at": row["updated_at"],
+        }
+
     async def save_iv_snapshot(
         self,
         underlying_key: str,

@@ -547,11 +547,22 @@ async def run_premarket(
                 cache_path=effective_cache / f"fno_ban_{effective_date.isoformat()}.json",
                 transport=transport,
             )
+            await repository.save_fno_ban_status(
+                effective_date,
+                fetched_ok=True,
+                banned_symbols=banned_symbols,
+            )
         except (UpstoxAPIError, DataValidationError) as exc:
             fno_enabled = False
             banned_symbols = []
             ban_warning = f"F&O ban list unverified ({exc}); fresh stock-F&O signals disabled."
             logger.error(ban_warning)
+            await repository.save_fno_ban_status(
+                effective_date,
+                fetched_ok=False,
+                banned_symbols=(),
+                error_message=str(exc),
+            )
 
         result["instrument_count"] = instrument_count
         result["deactivated_count"] = deactivated_count

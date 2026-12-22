@@ -560,6 +560,7 @@ class ScannerTelegramBot:
             return
         today = self._trading_day_provider()
         control = await self._repo.get_daily_control(today)
+        ban_status = await self._repo.get_fno_ban_status(today)
         open_trades = await self._repo.get_active_trades()
         runtime = self._status_provider() if self._status_provider is not None else {}
 
@@ -584,6 +585,8 @@ class ScannerTelegramBot:
             "mute_all": control["mute_all"],
             "daily_loss_locked": control["daily_loss_locked"],
             "token_expiry_warning": runtime.get("token_expiry_warning"),
+            "ban_list_status": ban_status["status"],
+            "ban_list_count": ban_status["count"],
         }
         text = format_status(status_payload)
         extras: list[str] = []

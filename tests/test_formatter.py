@@ -166,6 +166,7 @@ def test_format_fno_alert_buy_first_and_message_splitting() -> None:
         },
     )
     text = format_fno_alert(sig)
+    assert "Spot Timestamp (IST): N/A" in text
     assert "IV Rank: N/A" in text
     assert text.index("<b>BUY</b>") < text.index("<b>SELL</b>")
     assert "Manual execution on Kite." in text
@@ -230,7 +231,10 @@ def test_squareoff_summary_status_and_positions() -> None:
             "mute_all": False,
             "daily_loss_locked": False,
             "token_expiry_warning": False,
+            "ban_list_status": "OK",
+            "ban_list_count": 2,
         }
     )
     assert "Feed Age: 1.2s" in status
     assert "Subscribed Instruments: 210" in status
+    assert "F&amp;O Ban List: OK (2)" in status
