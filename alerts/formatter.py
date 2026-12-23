@@ -415,6 +415,12 @@ def format_daily_summary(summary: dict[str, Any]) -> str:
         f"Daily Loss Locked: {_esc(summary.get('daily_loss_locked'))}",
         f"F&amp;O Banned Symbols: {banned_str}",
     ]
+    missing_data = summary.get("missing_data_count")
+    if _is_finite(missing_data) and int(missing_data) > 0:
+        lines.append(f"⚠️ Grading Missing Data: {_fmt_int(missing_data)}")
+    not_sent = summary.get("not_sent_count")
+    if _is_finite(not_sent) and int(not_sent) > 0:
+        lines.append(f"Intraday Not Sent (excluded): {_fmt_int(not_sent)}")
     daily_stats = summary.get("daily_stats")
     if isinstance(daily_stats, dict):
         lines.extend(["", *_fmt_stats_block("Today Intraday Stats (net of costs)", daily_stats)])

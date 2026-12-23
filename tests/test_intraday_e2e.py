@@ -645,7 +645,7 @@ async def test_intraday_e2e_no_orb_chase_skip_tod_rvol_and_nifty500_sector(
                 {"symbol": "NONNIFTY", "industry": "Information Technology", "isin": "INE101A01011"},
                 {"symbol": "CHASECO", "industry": "Information Technology", "isin": "INE102A01012"},
                 {"symbol": "NOORBCO", "industry": "Information Technology", "isin": "INE103A01013"},
-                {"symbol": "UNMAPPED", "industry": "Chemicals", "isin": "INE104A01014"},
+                {"symbol": "UNMAPPED", "industry": "Diversified", "isin": "INE104A01014"},
             ]
 
         async def fake_ban(url: str, **kwargs: Any) -> list[str]:
@@ -688,8 +688,12 @@ async def test_intraday_e2e_no_orb_chase_skip_tod_rvol_and_nifty500_sector(
             pm_res = await ctx.scheduler._premarket_job()
         send_message.reset_mock()
 
-        assert pm_res["unmapped_sector_count"] == 1
-        assert any("UNMAPPED" in r.message and "Chemicals" in r.message for r in caplog.records)
+        assert pm_res["mapped_sector_count"] == 3
+        assert pm_res["fallback_sector_count"] == 1
+        assert pm_res["unmapped_sector_count"] == 0
+        fallback_inst = await ctx.repository.get_instrument("NSE_EQ|UNMAPPED")
+        assert fallback_inst is not None and fallback_inst.sector == "Nifty 50 (fallback)"
+        assert fallback_inst.sector_index_key == "NSE_INDEX|Nifty 50"
         non_nifty = await ctx.repository.get_instrument("NSE_EQ|NONNIFTY")
         assert non_nifty is not None and non_nifty.sector == "Nifty IT" and non_nifty.sector_index_key == "NSE_INDEX|Nifty IT"
 

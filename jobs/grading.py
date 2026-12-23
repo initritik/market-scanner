@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import date, datetime, time, timedelta
 from typing import Any
 
-from common.clock import IST, now_ist, to_ist
+from common.clock import IST, is_weekday, now_ist, to_ist
 from common.errors import DataValidationError, UpstoxAPIError
 from common.models import (
     Candle,
@@ -37,23 +37,36 @@ def _finite_float(value: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
+def _subtract_trading_days(end_day: date, count: int) -> date:
+    """Return the start date covering ``count`` weekday sessions ending on ``end_day``."""
+    remaining = max(0, count - 1)
+    cursor = end_day
+    while remaining > 0:
+        cursor -= timedelta(days=1)
+        if is_weekday(cursor):
+            remaining -= 1
+    return cursor
+
+
 def _compute_trade_costs_and_r(
     direction: Direction,
-    entry_price: float,
+    planned_entry_price: float,
     stop_loss: float,
     exit_price: float,
     qty: int,
     *,
+    fill_price: float | None = None,
     slippage_bps_per_side: float,
     charges_bps_round_trip: float,
 ) -> dict[str, float]:
-    """Compute gross/net R-multiple and rupee P&L after slippage and charge estimates."""
-    risk_per_share = abs(entry_price - stop_loss)
-    raw_move = (exit_price - entry_price) if direction == Direction.BULLISH else (entry_price - exit_price)
-    entry_slip = entry_price * (slippage_bps_per_side / 10_000.0)
+    """Compute gross/net R-multiple and rupee P&L using worse-of fill and planned 1R."""
+    actual_entry = planned_entry_price if fill_price is None else fill_price
+    risk_per_share = abs(planned_entry_price - stop_loss)
+    raw_move = (exit_price - actual_entry) if direction == Direction.BULLISH else (actual_entry - exit_price)
+    entry_slip = actual_entry * (slippage_bps_per_side / 10_000.0)
     exit_slip = exit_price * (slippage_bps_per_side / 10_000.0)
     slip_per_share = entry_slip + exit_slip
-    charges_per_share = ((entry_price + exit_price) * 0.5) * (charges_bps_round_trip / 10_000.0)
+    charges_per_share = ((actual_entry + exit_price) * 0.5) * (charges_bps_round_trip / 10_000.0)
     net_move = raw_move - slip_per_share - charges_per_share
 
     gross_r = (raw_move / risk_per_share) if risk_per_share > 0 else 0.0
@@ -98,21 +111,27 @@ def _evaluate_bars_conservative(
     return None, None, False, len(bars)
 
 
-def _evaluate_intraday_bars(
+def _evaluate_triggered_bars(
     direction: Direction,
     bars: list[Candle],
     entry_price: float,
     stop_loss: float,
     target: float,
+    *,
+    resolve_unresolved: bool = True,
+    unresolved_resolution: str = "squared_off_at_squareoff",
+    not_triggered_resolution: str = "not_triggered_at_squareoff",
 ) -> dict[str, Any]:
-    """Evaluate intraday 1m bars requiring entry trigger before checking stop/target.
+    """Evaluate bars requiring entry trigger before checking stop/target.
 
-    Conservative rule: if the same bar touches both stop and target after entry
-    is reached (including on the trigger bar), STOP_LOSS_HIT wins. Unresolved
-    positions exit at the final bar's close (typically 15:14 bar closing at 15:15 IST).
+    Fills at the worse of the trigger and the first available price (``bar.open``)
+    when the bar opens already beyond the trigger. Conservative rule: if one bar
+    touches both stop and target after entry is reached (including on the trigger
+    bar), STOP_LOSS_HIT wins.
     """
     triggered = False
     trigger_ts: str | None = None
+    fill_price: float | None = None
 
     for idx, bar in enumerate(bars, start=1):
         bar_ts_iso = to_ist(bar.timestamp).isoformat()
@@ -122,6 +141,11 @@ def _evaluate_intraday_bars(
                 continue
             triggered = True
             trigger_ts = bar_ts_iso
+            fill_price = (
+                max(float(entry_price), float(bar.open))
+                if direction == Direction.BULLISH
+                else min(float(entry_price), float(bar.open))
+            )
 
         if direction == Direction.BULLISH:
             sl_hit = bar.low <= stop_loss
@@ -134,6 +158,7 @@ def _evaluate_intraday_bars(
             return {
                 "outcome": GradedOutcome.STOP_LOSS_HIT,
                 "outcome_timestamp": bar_ts_iso,
+                "fill_price": fill_price,
                 "exit_price": float(stop_loss),
                 "triggered": True,
                 "trigger_timestamp": trigger_ts,
@@ -145,6 +170,7 @@ def _evaluate_intraday_bars(
             return {
                 "outcome": GradedOutcome.STOP_LOSS_HIT,
                 "outcome_timestamp": bar_ts_iso,
+                "fill_price": fill_price,
                 "exit_price": float(stop_loss),
                 "triggered": True,
                 "trigger_timestamp": trigger_ts,
@@ -156,6 +182,7 @@ def _evaluate_intraday_bars(
             return {
                 "outcome": GradedOutcome.TARGET_HIT,
                 "outcome_timestamp": bar_ts_iso,
+                "fill_price": fill_price,
                 "exit_price": float(target),
                 "triggered": True,
                 "trigger_timestamp": trigger_ts,
@@ -166,27 +193,52 @@ def _evaluate_intraday_bars(
 
     last_bar = bars[-1]
     last_ts_iso = to_ist(last_bar.timestamp).isoformat()
+    if not resolve_unresolved:
+        return {
+            "outcome": None,
+            "outcome_timestamp": None,
+            "fill_price": fill_price,
+            "exit_price": None,
+            "triggered": triggered,
+            "trigger_timestamp": trigger_ts,
+            "same_candle_conflict": False,
+            "resolution": "pending",
+            "bars_evaluated": len(bars),
+        }
     if not triggered:
         return {
             "outcome": GradedOutcome.NOT_TRIGGERED,
             "outcome_timestamp": last_ts_iso,
+            "fill_price": None,
             "exit_price": float(last_bar.close),
             "triggered": False,
             "trigger_timestamp": None,
             "same_candle_conflict": False,
-            "resolution": "not_triggered_at_squareoff",
+            "resolution": not_triggered_resolution,
             "bars_evaluated": len(bars),
         }
     return {
         "outcome": GradedOutcome.EXPIRED,
         "outcome_timestamp": last_ts_iso,
+        "fill_price": fill_price,
         "exit_price": float(last_bar.close),
         "triggered": True,
         "trigger_timestamp": trigger_ts,
         "same_candle_conflict": False,
-        "resolution": "squared_off_at_squareoff",
+        "resolution": unresolved_resolution,
         "bars_evaluated": len(bars),
     }
+
+
+def _evaluate_intraday_bars(
+    direction: Direction,
+    bars: list[Candle],
+    entry_price: float,
+    stop_loss: float,
+    target: float,
+) -> dict[str, Any]:
+    """Backward-compatible wrapper for intraday 1m evaluation."""
+    return _evaluate_triggered_bars(direction, bars, entry_price, stop_loss, target)
 
 
 def _score_bucket_label(score: int | float) -> str:
@@ -201,6 +253,7 @@ def _empty_bucket() -> dict[str, Any]:
         "signals": 0,
         "triggered": 0,
         "not_triggered": 0,
+        "not_sent": 0,
         "wins": 0,
         "losses": 0,
         "expired": 0,
@@ -220,6 +273,7 @@ def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
         "signals": bucket["signals"],
         "triggered": bucket["triggered"],
         "not_triggered": bucket["not_triggered"],
+        "not_sent": bucket["not_sent"],
         "wins": wins,
         "losses": losses,
         "expired": bucket["expired"],
@@ -235,7 +289,11 @@ def build_performance_stats(
     *,
     market_open: time = time(9, 15),
 ) -> dict[str, Any]:
-    """Aggregate trustworthy intraday performance metrics split by score and 15m bucket."""
+    """Aggregate trustworthy intraday performance metrics split by score and 15m bucket.
+
+    Intraday signals without ``alert_sent_at`` (never delivered) are counted under
+    ``not_sent`` and excluded from ``signals``, ``triggered``, win rate, and R totals.
+    """
     overall = _empty_bucket()
     by_score: dict[str, dict[str, Any]] = {}
     by_time_bucket: dict[str, dict[str, Any]] = {}
@@ -251,6 +309,11 @@ def build_performance_stats(
 
         score_bucket = by_score.setdefault(score_key, _empty_bucket())
         time_bucket = by_time_bucket.setdefault(time_key, _empty_bucket())
+
+        if sig.alert_sent_at is None:
+            for bucket in (overall, score_bucket, time_bucket):
+                bucket["not_sent"] += 1
+            continue
 
         grading = sig.metadata.get("grading") if isinstance(sig.metadata.get("grading"), dict) else {}
         outcome = sig.graded_outcome
@@ -299,44 +362,55 @@ class SignalGrader:
         self._repo = repository
         self._intraday_1m_fetcher = intraday_1m_fetcher
         self._daily_candles_fetcher = daily_candles_fetcher
+        self._last_intraday_missing_data: dict[str, int] = {}
 
     async def grade_intraday_signals(self, trading_date: date) -> dict[str, Any]:
-        """Grade eligible Intraday signals strictly after alert delivery through square-off."""
-        signals = await self._repo.get_signals(trading_date, section=Section.INTRADAY.value)
+        """Grade delivered Intraday signals from the last N trading days strictly post-alert."""
+        retry_start = _subtract_trading_days(trading_date, self._settings.intraday_grading_retry_days)
+        ungraded = await self._repo.get_ungraded_signals(Section.INTRADAY, up_to_day=trading_date)
+        todays_all = await self._repo.get_signals(trading_date, section=Section.INTRADAY.value)
+        already_graded_today = sum(1 for s in todays_all if s.graded_outcome is not None)
         counts = {
             "graded": 0,
-            "skipped": 0,
+            "skipped": already_graded_today,
             "missing_data": 0,
+            "not_sent": 0,
             "target_hit": 0,
             "stop_loss_hit": 0,
             "expired": 0,
             "not_triggered": 0,
         }
-        squareoff_dt = datetime.combine(trading_date, self._settings.intraday_squareoff_time, tzinfo=IST)
         slippage_bps = self._settings.intraday_slippage_bps_per_side
         charges_bps = self._settings.intraday_charges_bps_round_trip
+        today_missing = 0
 
-        for sig in signals:
+        for sig in ungraded:
+            if sig.trading_day < retry_start:
+                continue
             if sig.graded_outcome is not None or sig.status in _SKIP_STATUSES:
                 counts["skipped"] += 1
                 continue
+            if sig.alert_sent_at is None:
+                counts["not_sent"] += 1
+                continue
             if sig.stop_loss is None or sig.target_1 is None or self._intraday_1m_fetcher is None:
                 counts["missing_data"] += 1
+                if sig.trading_day == trading_date:
+                    today_missing += 1
                 continue
 
+            sig_day = sig.trading_day
+            squareoff_dt = datetime.combine(sig_day, self._settings.intraday_squareoff_time, tzinfo=IST)
             try:
-                raw_bars = await self._intraday_1m_fetcher(sig, trading_date)
+                raw_bars = await self._intraday_1m_fetcher(sig, sig_day)
             except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning("Missing 1m candles for grading %s: %s", sig.id, exc)
+                logger.warning("Missing 1m candles for grading %s (%s): %s", sig.id, sig_day.isoformat(), exc)
                 counts["missing_data"] += 1
+                if sig_day == trading_date:
+                    today_missing += 1
                 continue
 
-            if sig.alert_sent_at is not None:
-                cutoff_ts = to_ist(sig.alert_sent_at)
-                cutoff_source = "alert_sent_at"
-            else:
-                cutoff_ts = to_ist(sig.timestamp)
-                cutoff_source = "signal_timestamp_fallback"
+            cutoff_ts = to_ist(sig.alert_sent_at)
 
             # Strict post-alert window up to square-off (e.g. 15:14 bar closes at 15:15:00 IST).
             subsequent = sorted(
@@ -344,6 +418,7 @@ class SignalGrader:
                     bar
                     for bar in raw_bars
                     if bar.interval == "1m"
+                    and to_ist(bar.timestamp).date() == sig_day
                     and to_ist(bar.timestamp) > cutoff_ts
                     and to_ist(bar.timestamp) < squareoff_dt
                 ),
@@ -351,9 +426,11 @@ class SignalGrader:
             )
             if not subsequent:
                 counts["missing_data"] += 1
+                if sig_day == trading_date:
+                    today_missing += 1
                 continue
 
-            ev = _evaluate_intraday_bars(
+            ev = _evaluate_triggered_bars(
                 sig.direction,
                 subsequent,
                 sig.entry_price,
@@ -362,13 +439,15 @@ class SignalGrader:
             )
             outcome: GradedOutcome = ev["outcome"]
             exit_price: float = ev["exit_price"]
-            if ev["triggered"]:
+            fill_price: float | None = ev["fill_price"]
+            if ev["triggered"] and fill_price is not None:
                 economics = _compute_trade_costs_and_r(
                     sig.direction,
                     sig.entry_price,
                     sig.stop_loss,
                     exit_price,
                     sig.suggested_qty,
+                    fill_price=fill_price,
                     slippage_bps_per_side=slippage_bps,
                     charges_bps_round_trip=charges_bps,
                 )
@@ -386,11 +465,12 @@ class SignalGrader:
                 "outcome": outcome.value,
                 "outcome_timestamp": ev["outcome_timestamp"],
                 "cutoff_timestamp": cutoff_ts.isoformat(),
-                "cutoff_source": cutoff_source,
+                "cutoff_source": "alert_sent_at",
                 "squareoff_time": self._settings.intraday_squareoff_time.strftime("%H:%M"),
                 "triggered": ev["triggered"],
                 "trigger_timestamp": ev["trigger_timestamp"],
                 "entry_price": float(sig.entry_price),
+                "fill_price": fill_price,
                 "exit_price": exit_price,
                 **economics,
                 "slippage_bps_per_side": slippage_bps,
@@ -408,10 +488,11 @@ class SignalGrader:
             else:
                 counts["skipped"] += 1
 
+        self._last_intraday_missing_data[trading_date.isoformat()] = today_missing
         return counts
 
     async def grade_swing_signals(self, trading_date: date) -> dict[str, Any]:
-        """Grade ungraded Swing signals across their holding horizon (max 15 sessions)."""
+        """Grade ungraded Swing signals requiring entry trigger before checking stop/target."""
         signals = await self._repo.get_ungraded_signals(Section.SWING, up_to_day=trading_date)
         max_sessions = self._settings.swing_max_holding_sessions
         counts = {
@@ -422,6 +503,7 @@ class SignalGrader:
             "target_hit": 0,
             "stop_loss_hit": 0,
             "expired": 0,
+            "not_triggered": 0,
         }
 
         for sig in signals:
@@ -453,24 +535,33 @@ class SignalGrader:
                 counts["missing_data"] += 1
                 continue
 
-            outcome, outcome_ts, same_candle, evaluated = _evaluate_bars_conservative(
-                sig.direction, subsequent, sig.stop_loss, sig.target_1
+            ev = _evaluate_triggered_bars(
+                sig.direction,
+                subsequent,
+                sig.entry_price,
+                sig.stop_loss,
+                sig.target_1,
+                resolve_unresolved=len(subsequent) >= max_sessions,
+                unresolved_resolution="expired_after_horizon",
+                not_triggered_resolution="not_triggered_after_horizon",
             )
+            outcome: GradedOutcome | None = ev["outcome"]
             if outcome is None:
-                if len(subsequent) < max_sessions:
-                    # Keep eligible until 15 trading sessions complete.
-                    counts["pending"] += 1
-                    continue
-                outcome = GradedOutcome.EXPIRED
-                outcome_ts = to_ist(subsequent[-1].timestamp).isoformat()
+                counts["pending"] += 1
+                continue
 
             details = {
                 "outcome": outcome.value,
-                "outcome_timestamp": outcome_ts,
+                "outcome_timestamp": ev["outcome_timestamp"],
+                "triggered": ev["triggered"],
+                "trigger_timestamp": ev["trigger_timestamp"],
+                "entry_price": float(sig.entry_price),
+                "fill_price": ev["fill_price"],
+                "exit_price": ev["exit_price"],
                 "bar_interval": "1d",
-                "same_candle_conflict": same_candle,
-                "resolution": "conservative_stop_loss" if same_candle else "chronological",
-                "sessions_evaluated": evaluated,
+                "same_candle_conflict": ev["same_candle_conflict"],
+                "resolution": ev["resolution"],
+                "sessions_evaluated": ev["bars_evaluated"],
                 "max_holding_sessions": max_sessions,
                 "graded_at": now_ist().isoformat(),
             }
@@ -628,17 +719,32 @@ class SignalGrader:
 
         daily_stats = build_performance_stats(intraday_signals, market_open=self._settings.market_open)
         rolling_30d_stats = await self.build_rolling_summary(trading_date, days=30)
+        not_sent_count = sum(
+            1 for s in intraday_signals if s.status not in _SKIP_STATUSES and s.alert_sent_at is None
+        )
+        missing_data_count = self._last_intraday_missing_data.get(trading_date.isoformat(), 0)
+        if missing_data_count == 0:
+            missing_data_count = sum(
+                1
+                for s in intraday_signals
+                if s.status not in _SKIP_STATUSES
+                and s.alert_sent_at is not None
+                and s.graded_outcome is None
+            )
 
         win_rate_str = f"{win_rate_pct:.1f}%" if win_rate_pct is not None else "N/A"
         overall_day = daily_stats["overall"]
         avg_r_str = f"{overall_day['avg_r']:+.2f}R" if overall_day["avg_r"] is not None else "N/A"
+        missing_part = f" | MissingData={missing_data_count}" if missing_data_count > 0 else ""
+        not_sent_part = f" | NotSent={not_sent_count}" if not_sent_count > 0 else ""
         report_text = (
             f"Daily Report ({trading_date.isoformat()} 15:50 IST): "
             f"Intraday={intraday_count}, Swing={swing_count}, F&O={fno_count} | "
             f"Bull={bullish_count}, Bear={bearish_count} | "
             f"TGT={target_hit_count}, SL={stop_loss_hit_count}, EXP={expired_count}, "
             f"NT={not_triggered_count}, AMB={ambiguous_count} | "
-            f"WinRate={win_rate_str} | AvgR={avg_r_str} | NetR={overall_day['total_net_r']:+.2f}R | "
+            f"WinRate={win_rate_str} | AvgR={avg_r_str} | NetR={overall_day['total_net_r']:+.2f}R"
+            f"{missing_part}{not_sent_part} | "
             f"Taken={taken_count}, Ignored={ignored_count} | Active={len(active_trades)}"
         )
 
@@ -653,6 +759,8 @@ class SignalGrader:
             "stop_loss_hit_count": stop_loss_hit_count,
             "expired_count": expired_count,
             "not_triggered_count": not_triggered_count,
+            "not_sent_count": not_sent_count,
+            "missing_data_count": missing_data_count,
             "ambiguous_count": ambiguous_count,
             "win_rate_pct": win_rate_pct,
             "taken_count": taken_count,

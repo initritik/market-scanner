@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Sequence
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 from uuid import uuid4
@@ -168,6 +168,25 @@ class IntradayScanner:
             return None
         trading_day = breakout_ts.date()
         alert_time = alert_ts.timetz().replace(tzinfo=None)
+
+        # Record first 1m breakout close after opening range closes (09:30 IST),
+        # including during the midday pause so midday breakouts cannot alert later.
+        pdh = _positive_float(baseline.get("pdh"))
+        pdl = _positive_float(baseline.get("pdl"))
+        orh, orl = _extract_opening_range(baseline)
+        or_end_dt = datetime.combine(trading_day, self._settings.market_open, tzinfo=breakout_ts.tzinfo) + timedelta(minutes=15)
+        first_bull_breakout: datetime | None = None
+        first_bear_breakout: datetime | None = None
+        if pdh is not None and pdl is not None and orh is not None and orl is not None and breakout_ts >= or_end_dt:
+            if candle.close > orh and candle.close > pdh:
+                first_bull_breakout = await self._repo.record_first_breakout(
+                    trading_day, instrument.instrument_key, Direction.BULLISH, breakout_ts
+                )
+            if candle.close < orl and candle.close < pdl:
+                first_bear_breakout = await self._repo.record_first_breakout(
+                    trading_day, instrument.instrument_key, Direction.BEARISH, breakout_ts
+                )
+
         if not self._is_within_trading_window(alert_time):
             return None
 
@@ -185,9 +204,6 @@ class IntradayScanner:
             return None
 
         # Required baseline levels and ATP proxy.
-        pdh = _positive_float(baseline.get("pdh"))
-        pdl = _positive_float(baseline.get("pdl"))
-        orh, orl = _extract_opening_range(baseline)
         atp = _positive_float(candle.vwap)
         if pdh is None or pdl is None or orh is None or orl is None or atp is None:
             return None
@@ -282,6 +298,28 @@ class IntradayScanner:
         else:
             return None
 
+        # Enforce freshness against the day's FIRST breakout close (not the current candle).
+        first_breakout_ts = first_bull_breakout if direction == Direction.BULLISH else first_bear_breakout
+        if first_breakout_ts is None:
+            first_breakout_ts = await self._repo.get_first_breakout(
+                trading_day, instrument.instrument_key, direction
+            )
+        if first_breakout_ts is None:
+            first_breakout_ts = breakout_ts
+        breakout_age_minutes = (alert_ts - to_ist(first_breakout_ts)).total_seconds() / 60.0
+        if breakout_age_minutes > self._settings.intraday_max_breakout_age_minutes:
+            logger.info(
+                "Skipping intraday %s signal for %s: first breakout %s is %.1fm old (max %dm).",
+                direction.value,
+                symbol_upper,
+                to_ist(first_breakout_ts).strftime("%H:%M"),
+                breakout_age_minutes,
+                self._settings.intraday_max_breakout_age_minutes,
+            )
+            if on_skip is not None:
+                on_skip("stale_breakout")
+            return None
+
         # Stop-loss references the low (high for bearish) of the last completed 15m of 1m bars.
         window_start = breakout_ts - timedelta(minutes=self._settings.intraday_stop_lookback_minutes - 1)
         stop_window_bars: list[Candle] = []
@@ -374,7 +412,9 @@ class IntradayScanner:
         metadata: dict[str, Any] = {
             "alert_key": alert_key,
             "alert_time": alert_ts.isoformat(),
-            "breakout_time": breakout_ts.isoformat(),
+            "breakout_time": to_ist(first_breakout_ts).isoformat(),
+            "signal_candle_time": breakout_ts.isoformat(),
+            "breakout_age_minutes": round(breakout_age_minutes, 2),
             "current_price": live_price,
             "distance_from_entry_r": round(distance_from_entry_r, 4),
             "orh": orh,

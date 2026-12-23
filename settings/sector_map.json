@@ -1,8 +1,17 @@
 {
-  "version": 1,
-  "description": "Maps NSE industry classifications and explicit non-Nifty-50 F&O symbol overrides to Upstox NSE_INDEX sector names. Unknown industries remain unmapped (null).",
-  "unmapped_behavior": "leave_unmapped",
+  "version": 2,
+  "description": "Maps all official NSE Nifty 500 industries and non-Nifty-50 F&O overrides to Upstox NSE_INDEX sector names. Null entries have no dedicated sector index and fall back to Nifty 50 when SECTOR_FALLBACK_TO_BENCHMARK=true.",
+  "unmapped_behavior": "fallback_to_benchmark_if_enabled",
   "default_sector_index": null,
+  "index_aliases": {
+    "Nifty Consumer Durables": "NIFTY CONSR DURBL",
+    "Nifty Oil & Gas": "NIFTY OIL AND GAS",
+    "Nifty Healthcare Index": "NIFTY HEALTHCARE",
+    "Nifty Financial Services": "Nifty Fin Service",
+    "Nifty Services Sector": "Nifty Serv Sector",
+    "Nifty India Manufacturing": "NIFTY INDIA MFG",
+    "Nifty Infrastructure": "Nifty Infra"
+  },
   "industry_to_sector_index": {
     "Banking": "Nifty Bank",
     "Private Sector Bank": "Nifty Pvt Bank",
@@ -16,15 +25,24 @@
     "Automobiles": "Nifty Auto",
     "Auto Components": "Nifty Auto",
     "Automobile and Auto Components": "Nifty Auto",
+    "Capital Goods": "NIFTY INDIA MFG",
+    "Chemicals": "Nifty Chemicals",
+    "Construction": "Nifty Infra",
+    "Construction Materials": "Nifty Commodities",
+    "Consumer Durables": "NIFTY CONSR DURBL",
+    "Consumer Services": "Nifty Consumption",
+    "Diversified": null,
     "Fast Moving Consumer Goods": "Nifty FMCG",
-    "Healthcare": "Nifty Healthcare",
+    "Healthcare": "NIFTY HEALTHCARE",
     "Pharmaceuticals": "Nifty Pharma",
     "Metals & Mining": "Nifty Metal",
-    "Oil Gas & Consumable Fuels": "Nifty Oil and Gas",
+    "Oil Gas & Consumable Fuels": "NIFTY OIL AND GAS",
     "Power": "Nifty Energy",
     "Realty": "Nifty Realty",
     "Media Entertainment & Publication": "Nifty Media",
-    "Consumer Durables": "Nifty Consumer Durables"
+    "Services": "Nifty Serv Sector",
+    "Telecommunication": null,
+    "Textiles": null
   },
   "fno_symbol_overrides": {
     "BANKBARODA": "Nifty PSU Bank",

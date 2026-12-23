@@ -253,6 +253,7 @@ async def test_invalidate_tool_dry_run_apply_open_trades_and_grading_skip(
             ]
 
         grader = SignalGrader(_settings(), repo, intraday_1m_fetcher=fetch_1m)
+        await repo.record_signal_alert_sent("sig-good", ts)
         grade_res = await grader.grade_intraday_signals(day)
         assert grade_res["skipped"] == 2  # sig-bad-acutaas and sig-bad-5
         assert grade_res["graded"] == 1   # sig-good only

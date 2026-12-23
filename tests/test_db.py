@@ -54,6 +54,7 @@ async def test_initialize_creates_tables_indexes_and_user_version(tmp_path: Path
             "daily_controls",
             "fno_ban_status",
             "intraday_volume_baselines",
+            "intraday_breakouts",
             "job_runs",
         }
 
@@ -303,7 +304,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 5
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 6
 
         col_rows = await db.fetch_all("PRAGMA table_info(daily_baselines);")
         columns = {str(r["name"]) for r in col_rows}
@@ -323,7 +324,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
         # Re-initializing is idempotent
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 5
+        assert version_row2 is not None and int(version_row2[0]) == 6
     finally:
         await db.close()
 
@@ -353,7 +354,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 5
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 6
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='fno_ban_status';"
@@ -368,7 +369,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
 
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 5
+        assert version_row2 is not None and int(version_row2[0]) == 6
     finally:
         await db.close()
 
@@ -405,7 +406,7 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 5
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 6
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_volume_baselines';"
@@ -418,9 +419,14 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
         sig_cols = {str(r["name"]) for r in await db.fetch_all("PRAGMA table_info(signals_log);")}
         assert "alert_sent_at" in sig_cols
 
+        bo_table = await db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_breakouts';"
+        )
+        assert bo_table is not None
+
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 5
+        assert version_row2 is not None and int(version_row2[0]) == 6
     finally:
         await db.close()
 

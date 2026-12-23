@@ -42,9 +42,11 @@ Automated Indian stock-market scanner built on Python `>=3.11`, Upstox market da
 | Time (IST) | Job / Event | Responsibility |
 | :--- | :--- | :--- |
 | `08:30` | EventBridge EC2 Start | Starts EC2 instance (optional CloudFormation schedule) |
-| `08:45` | `PREMARKET_INGESTION` | Checks token expiry, NSE holidays, BOD `NSE.json.gz`, Nifty 50 / Nifty 500 CSVs, daily & 1m time-of-day RVOL baselines, futures OI, option contracts, and NSE F&O ban list |
+| `08:45` | `PREMARKET_INGESTION` | Checks token expiry, NSE holidays, BOD `NSE.json.gz`, Nifty 50 / Nifty 500 CSVs, daily & 1m time-of-day RVOL baselines, futures OI, option contracts, and direct NSE `fo_secban.csv` |
+| `09:00` | `FNO_BAN_RETRY_0900` | Retries only today's F&O ban list if premarket left it unverified (sends one recovery notice on success) |
 | `09:10` | `START_WEBSOCKET_STREAM` | Starts `MarketDataStreamerV3` (`full` mode) and heartbeat monitor (pre-open ticks excluded from bars/OR) |
-| `09:12` | `READINESS_CHECK` | Sends one Telegram readiness message (token days left, premarket status, ban list, baseline count, stream status, issues) |
+| `09:10` | `FNO_BAN_RETRY_0910` | Second retry of today's F&O ban list if still unverified |
+| `09:12` | `READINESS_CHECK` | Sends one Telegram readiness message (version, token days left, premarket status, ban list, baseline count, stream status, issues) |
 | `09:20` | `START_FNO_POLLING` | Launches non-overlapping F&O polling loop (auto-stops at `15:00`) |
 | `09:25` | `SWING_GAP_INVALIDATION` | Checks pending swing triggers against opening prices |
 | `09:31–14:45` | `INTRADAY_SCANNER` | Event-driven on clock-closed `1m` candles via decoupled ingestion/eval/alert queues (`11:30–13:30` muted) |
@@ -195,6 +197,9 @@ See [`.env.example`](.env.example) for the complete template. In production on E
 | `INTRADAY_MAX_POSITION_VALUE_INR` | `100000` | Caps intraday position notional value |
 | `INTRADAY_MIN_STOP_PCT` | `0.5` | Skips intraday signals with stops tighter than this % |
 | `INTRADAY_MAX_CHASE_R` | `0.3` | Skips intraday signals already more than this R past entry |
+| `INTRADAY_MAX_BREAKOUT_AGE_MINUTES` | `5` | Skips alerts when the day's first breakout close (OR + PDH/PDL) is older than this |
+| `INTRADAY_GRADING_RETRY_DAYS` | `5` | Retries ungraded delivered intraday signals across this many recent trading days |
+| `SECTOR_FALLBACK_TO_BENCHMARK` | `true` | Uses `Nifty 50 (fallback)` when no dedicated sector index exists for a stock |
 | `INTRADAY_RVOL_LOOKBACK_SESSIONS` | `10` | Prior sessions averaged for time-of-day cumulative RVOL |
 | `INTRADAY_STOP_LOOKBACK_MINUTES` | `15` | Completed `1m` bars used for intraday stop-loss reference |
 | `INTRADAY_START` / `INTRADAY_END` | `09:31` / `14:45` | Active intraday alert window (IST) |
@@ -214,13 +219,14 @@ See [`.env.example`](.env.example) for the complete template. In production on E
 
 ### Utility Tools
 
+- `tools/run_premarket.py` — Forces a premarket re-run for today even when `COMPLETED` (requires `--force` during market hours) and prints `tick_size` for `RELIANCE`, `ACUTAAS`, and `MANKIND`.
 - `tools/replay.py` — Zero-lookahead replay of past trading days from Upstox `1m` history through the live `IntradayScanner` and `SignalGrader` into a separate DB (sends nothing, prints limitations).
 - `tools/invalidate_wrong_price_signals.py` — Dry-run by default; `--apply` marks legacy wrong-tick-size signals `INVALIDATED` without altering `active_trades`.
 - `tools/check_memory.py` — Inspects Linux `/proc` RSS/swap usage.
 
 ### Daily Checklist
 
-- **08:45–09:12 IST (Pre-open):** Check the `09:12` Telegram `READINESS CHECK` for token days left (`> 7`), `Premarket Status: COMPLETED`, `F&O Ban List: OK`, non-zero `Daily Baselines`, and `Stream Connected: True`. Fix any listed issue before `09:30`.
+- **08:45–09:12 IST (Pre-open):** Check the `09:12` Telegram `READINESS CHECK` for deployed `Version`, token days left (`> 7`), `Premarket Status: COMPLETED`, `F&O Ban List: OK`, non-zero `Daily Baselines`, and `Stream Connected: True`. Fix any listed issue before `09:30`.
 - **09:31–14:45 IST (Market Hours):** Confirm any `TAKE` / `MUTE` actions promptly; verify all levels, quantities, and margins manually on Kite before placing orders.
 - **15:05–15:15 IST (Square-off):** Close open Intraday MIS positions manually on Kite after the `15:05` reminder.
 - **15:50–16:00 IST (Post-close):** Review the `15:50` daily + 30-day Telegram summary (triggered, win rate, avg R, total net R by score/time), confirm `15:55` backup had no low-disk warning, and check any job-failure or crash-restart alerts in logs.

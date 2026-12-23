@@ -437,11 +437,7 @@ async def test_premarket_partial_history_and_corrupt_bod(tmp_path: Path) -> None
 @pytest.mark.asyncio
 async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: Path) -> None:
     trading_day = date(2026, 12, 21)
-    reports_url = "https://www.nseindia.com/all-reports-derivatives"
-    reports_html = (
-        '<html><body><a href="/content/fo/fo_secban.csv">'
-        "F&amp;O - Security in ban period</a></body></html>"
-    )
+    ban_csv_url = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
 
     # HTTP 403 -> disables stock-F&O signals in run_premarket
     def forbidden_handler(request: httpx.Request) -> httpx.Response:
@@ -508,7 +504,7 @@ async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: P
         return httpx.Response(200, text=reports_html)
 
     assert await fetch_nse_fno_ban_list(
-        reports_url,
+        ban_csv_url,
         trading_day=trading_day,
         transport=httpx.MockTransport(empty_valid_handler),
     ) == []
@@ -517,11 +513,11 @@ async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: P
     def malformed_handler(request: httpx.Request) -> httpx.Response:
         if "fo_secban.csv" in str(request.url):
             return httpx.Response(200, text="random,garbage,not,a,ban,file\n1,2,3\n")
-        return httpx.Response(200, text=reports_html)
+        return httpx.Response(200, text="bad")
 
     with pytest.raises(DataValidationError):
         await fetch_nse_fno_ban_list(
-            reports_url,
+            ban_csv_url,
             trading_day=trading_day,
             transport=httpx.MockTransport(malformed_handler),
         )
@@ -533,11 +529,11 @@ async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: P
                 200,
                 text="Securities in Ban For Trade Date 18-DEC-2026:\n1,IDEA\n",
             )
-        return httpx.Response(200, text=reports_html)
+        return httpx.Response(200, text="bad")
 
     with pytest.raises(DataValidationError, match="does not match"):
         await fetch_nse_fno_ban_list(
-            reports_url,
+            ban_csv_url,
             trading_day=trading_day,
             transport=httpx.MockTransport(stale_handler),
         )

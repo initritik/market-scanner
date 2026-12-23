@@ -83,6 +83,18 @@ def _parse_time(environ: Mapping[str, str], key: str, default: time) -> time:
         raise ConfigurationError(f"Invalid time value for {key}; expected HH:MM.") from exc
 
 
+def _parse_bool(environ: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ConfigurationError(f"Invalid boolean value for {key}; expected true/false.")
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Immutable application settings validated at construction time."""
@@ -114,6 +126,9 @@ class Settings:
     vwap_buffer_pct: float = 0.0015
     intraday_min_stop_pct: float = 0.5
     intraday_max_chase_r: float = 0.3
+    intraday_max_breakout_age_minutes: int = 5
+    intraday_grading_retry_days: int = 5
+    sector_fallback_to_benchmark: bool = True
     intraday_rvol_lookback_sessions: int = 10
     intraday_stop_lookback_minutes: int = 15
     intraday_start: time = time(9, 31)
@@ -270,6 +285,10 @@ class Settings:
             raise ConfigurationError("intraday_min_stop_pct must be within [0, 100).")
         if not math.isfinite(self.intraday_max_chase_r) or self.intraday_max_chase_r < 0.0:
             raise ConfigurationError("intraday_max_chase_r must be a non-negative finite number.")
+        if self.intraday_max_breakout_age_minutes < 0:
+            raise ConfigurationError("intraday_max_breakout_age_minutes cannot be negative.")
+        if self.intraday_grading_retry_days < 1:
+            raise ConfigurationError("intraday_grading_retry_days must be greater than zero.")
         if self.intraday_rvol_lookback_sessions < 1:
             raise ConfigurationError("intraday_rvol_lookback_sessions must be greater than zero.")
         if self.intraday_stop_lookback_minutes < 1:
@@ -369,6 +388,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         vwap_buffer_pct=_parse_float(env, "VWAP_BUFFER_PCT", 0.0015),
         intraday_min_stop_pct=_parse_float(env, "INTRADAY_MIN_STOP_PCT", 0.5),
         intraday_max_chase_r=_parse_float(env, "INTRADAY_MAX_CHASE_R", 0.3),
+        intraday_max_breakout_age_minutes=_parse_int(env, "INTRADAY_MAX_BREAKOUT_AGE_MINUTES", 5),
+        intraday_grading_retry_days=_parse_int(env, "INTRADAY_GRADING_RETRY_DAYS", 5),
+        sector_fallback_to_benchmark=_parse_bool(env, "SECTOR_FALLBACK_TO_BENCHMARK", True),
         intraday_rvol_lookback_sessions=_parse_int(env, "INTRADAY_RVOL_LOOKBACK_SESSIONS", 10),
         intraday_stop_lookback_minutes=_parse_int(env, "INTRADAY_STOP_LOOKBACK_MINUTES", 15),
         intraday_start=_parse_time(env, "INTRADAY_START", time(9, 31)),

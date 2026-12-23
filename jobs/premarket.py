@@ -43,13 +43,9 @@ _TOKEN_EXPIRY_WARNING_DAYS = 7
 _DAILY_CALENDAR_LOOKBACK_DAYS = int(DEFAULT_DAILY_HISTORY_SESSIONS * 1.55)  # ~387 calendar days
 _MAX_1M_HISTORY_RANGE_DAYS = 27  # 28 inclusive days stays within Upstox V3 1-month limit even in February
 _FUTURES_OI_LOOKBACK_DAYS = 15
+DEFAULT_FNO_BAN_CSV_URL = "https://nsearchives.nseindia.com/content/fo/fo_secban.csv"
 _SYMBOL_RE = re.compile(r"^[A-Z0-9&-]{1,20}$")
 _BAN_DATE_RE = re.compile(r"(\d{1,2}-[A-Z]{3}-\d{4})", re.IGNORECASE)
-_HREF_LINK_RE = re.compile(
-    r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-    re.IGNORECASE | re.DOTALL,
-)
-_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 
 
 def _looks_like_html(text: str, content_type: str = "") -> bool:
@@ -137,17 +133,22 @@ def _parse_ban_csv(csv_text: str, trading_day: date) -> list[str]:
     if "ban" not in header.lower():
         raise DataValidationError("NSE ban list CSV is missing expected ban-period header.")
 
-    # Never accept a previous trading day's ban list as today's verified list.
+    # Never accept a ban list without a verified trade date matching today.
     date_match = _BAN_DATE_RE.search(header)
-    if date_match:
-        try:
-            header_date = datetime.strptime(date_match.group(1).upper(), "%d-%b-%Y").date()
-        except ValueError as exc:
-            raise DataValidationError("NSE ban list CSV header date could not be parsed.") from exc
-        if header_date != trading_day:
-            raise DataValidationError(
-                f"NSE ban list CSV date {header_date.isoformat()} does not match trading day {trading_day.isoformat()}."
-            )
+    if not date_match:
+        raise DataValidationError("NSE ban list CSV header is missing trade date.")
+    try:
+        header_date = datetime.strptime(date_match.group(1).upper(), "%d-%b-%Y").date()
+    except ValueError as exc:
+        raise DataValidationError("NSE ban list CSV header date could not be parsed.") from exc
+    if header_date != trading_day:
+        raise DataValidationError(
+            f"NSE ban list CSV date {header_date.isoformat()} does not match trading day {trading_day.isoformat()}."
+        )
+
+    if len(lines) == 1:
+        # Valid empty ban list (header only).
+        return []
 
     banned: set[str] = set()
     for line in lines[1:]:
@@ -170,30 +171,23 @@ def _parse_ban_csv(csv_text: str, trading_day: date) -> list[str]:
     return sorted(banned)
 
 
-def _extract_ban_csv_url(reports_html: str, base_url: str) -> str:
-    """Locate the 'F&O - Security in ban period' CSV download URL on NSE reports page."""
-    for href, raw_label in _HREF_LINK_RE.findall(reports_html):
-        label = unescape(_TAG_STRIP_RE.sub("", raw_label)).strip().lower()
-        href_clean = unescape(href).strip()
-        if "security in ban" in label or "fo_secban" in href_clean.lower():
-            return urljoin(base_url, href_clean)
-    raise DataValidationError(
-        "Could not locate 'F&O - Security in ban period' CSV link on NSE derivatives reports page."
-    )
-
-
 async def fetch_nse_fno_ban_list(
-    reports_url: str,
+    ban_csv_url: str,
     *,
     trading_day: date,
     cache_path: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     timeout_seconds: float = 20.0,
 ) -> list[str]:
-    """Download, verify, and cache today's NSE F&O ban list CSV."""
+    """Download, verify, and cache today's NSE F&O ban list CSV directly from nsearchives."""
     headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; market-scanner/1.0)",
-        "Accept": "text/html,text/csv,*/*;q=0.8",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/csv,text/plain;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.nseindia.com/",
     }
     try:
         async with httpx.AsyncClient(
@@ -202,14 +196,7 @@ async def fetch_nse_fno_ban_list(
             headers=headers,
             transport=transport,
         ) as client:
-            page_resp = await client.get(reports_url)
-            if not (200 <= page_resp.status_code < 300):
-                raise UpstoxAPIError(
-                    f"NSE derivatives reports page failed with HTTP {page_resp.status_code}."
-                )
-            csv_url = _extract_ban_csv_url(page_resp.text, str(page_resp.url))
-
-            csv_resp = await client.get(csv_url)
+            csv_resp = await client.get(ban_csv_url)
             if not (200 <= csv_resp.status_code < 300):
                 raise UpstoxAPIError(
                     f"NSE ban list CSV download failed with HTTP {csv_resp.status_code}."
@@ -229,6 +216,76 @@ async def fetch_nse_fno_ban_list(
             },
         )
     return banned
+
+
+async def retry_fno_ban_list(
+    repository: ScannerRepository,
+    notify: Callable[[str], Awaitable[None]],
+    *,
+    trading_date: date | None = None,
+    cache_dir: Path | None = None,
+    universe_config_path: Path | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    ban_list_fetcher: Callable[..., Awaitable[list[str]]] | None = None,
+) -> dict[str, Any]:
+    """Retry only today's NSE F&O ban list when previously unverified; sends one recovery notice."""
+    effective_date = trading_date or current_trading_date()
+    existing = await repository.get_fno_ban_status(effective_date)
+    if existing["fetched_ok"]:
+        return {
+            "trading_date": effective_date.isoformat(),
+            "retried": False,
+            "fetched_ok": True,
+            "banned_symbols": sorted(existing["banned_symbols"]),
+        }
+
+    effective_cache = cache_dir or (PROJECT_ROOT / "storage" / "cache")
+    uni_path = universe_config_path or (PROJECT_ROOT / "settings" / "universe.json")
+    universe_config = load_json_settings(uni_path)
+    ban_csv_url = str(
+        universe_config.get("derivatives", {}).get("nse_fno_ban_csv_url") or DEFAULT_FNO_BAN_CSV_URL
+    )
+    fetch_ban = ban_list_fetcher or fetch_nse_fno_ban_list
+    try:
+        banned_symbols = await fetch_ban(
+            ban_csv_url,
+            trading_day=effective_date,
+            cache_path=effective_cache / f"fno_ban_{effective_date.isoformat()}.json",
+            transport=transport,
+        )
+    except (UpstoxAPIError, DataValidationError) as exc:
+        logger.warning("F&O ban list retry failed (%s): %s", effective_date.isoformat(), exc)
+        await repository.save_fno_ban_status(
+            effective_date,
+            fetched_ok=False,
+            banned_symbols=(),
+            error_message=str(exc),
+        )
+        return {
+            "trading_date": effective_date.isoformat(),
+            "retried": True,
+            "fetched_ok": False,
+            "banned_symbols": [],
+            "error": str(exc),
+        }
+
+    await repository.save_fno_ban_status(
+        effective_date,
+        fetched_ok=True,
+        banned_symbols=banned_symbols,
+    )
+    msg = (
+        f"F&O ban list recovered ({effective_date.isoformat()}): "
+        f"{len(banned_symbols)} banned symbol(s). Stock F&O signals enabled."
+    )
+    logger.info(msg)
+    await notify(msg)
+    return {
+        "trading_date": effective_date.isoformat(),
+        "retried": True,
+        "fetched_ok": True,
+        "banned_symbols": banned_symbols,
+    }
 
 
 def _baseline_row_from_computed(
@@ -276,6 +333,7 @@ async def run_premarket(
     daily_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
     intraday_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
     option_contracts_fetcher: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Execute the full pre-market ingestion pipeline for ``trading_date`` (IST)."""
     started_mono = time_mod.monotonic()
@@ -300,6 +358,8 @@ async def run_premarket(
         "deactivated_count": 0,
         "baseline_count": 0,
         "tod_rvol_complete_count": 0,
+        "mapped_sector_count": 0,
+        "fallback_sector_count": 0,
         "unmapped_sector_count": 0,
         "banned_symbols": [],
         "token_expired": False,
@@ -308,10 +368,11 @@ async def run_premarket(
         "elapsed_seconds": 0.0,
     }
 
+    retry_statuses = ("FAILED", "TOKEN_EXPIRED", "COMPLETED") if force else ("FAILED", "TOKEN_EXPIRED")
     job_id = await repository.start_job(
         "premarket",
         f"premarket:{effective_date.isoformat()}",
-        retry_statuses=("FAILED", "TOKEN_EXPIRED"),
+        retry_statuses=retry_statuses,
     )
 
     try:
@@ -367,7 +428,9 @@ async def run_premarket(
         universe_config = load_json_settings(uni_path)
         sector_map = load_json_settings(sec_path)
         nifty_csv_url = universe_config["equities"]["nifty50"]["csv_url"]
-        fno_reports_url = universe_config["derivatives"]["nse_fno_reports_url"]
+        ban_csv_url = str(
+            universe_config.get("derivatives", {}).get("nse_fno_ban_csv_url") or DEFAULT_FNO_BAN_CSV_URL
+        )
 
         nifty_constituents = await fetch_nifty(
             nifty_csv_url,
@@ -396,9 +459,13 @@ async def run_premarket(
             industry_constituents=industry_constituents,
             universe_config=universe_config,
             as_of=effective_date,
+            sector_fallback_to_benchmark=settings.sector_fallback_to_benchmark,
         )
         instrument_count = await persist_universe_instruments(repository, universe)
-        unmapped_sector_count = len(universe.get("unmapped_sectors", ()))
+        sector_counts = universe.get("sector_counts") or {"mapped": 0, "fallback": 0, "unmapped": len(universe.get("unmapped_sectors", ()))}
+        mapped_sector_count = int(sector_counts["mapped"])
+        fallback_sector_count = int(sector_counts["fallback"])
+        unmapped_sector_count = int(sector_counts["unmapped"])
 
         # 5. Historical daily candles & 1m time-of-day cumulative RVOL baselines.
         history_end = effective_date - timedelta(days=1)
@@ -585,7 +652,7 @@ async def run_premarket(
         ban_warning: str | None = None
         try:
             banned_symbols = await fetch_ban(
-                fno_reports_url,
+                ban_csv_url,
                 trading_day=effective_date,
                 cache_path=effective_cache / f"fno_ban_{effective_date.isoformat()}.json",
                 transport=transport,
@@ -612,6 +679,8 @@ async def run_premarket(
         result["deactivated_count"] = deactivated_count
         result["baseline_count"] = baseline_count
         result["tod_rvol_complete_count"] = tod_rvol_complete_count
+        result["mapped_sector_count"] = mapped_sector_count
+        result["fallback_sector_count"] = fallback_sector_count
         result["unmapped_sector_count"] = unmapped_sector_count
         result["banned_symbols"] = banned_symbols
         result["fno_enabled"] = fno_enabled
@@ -622,7 +691,8 @@ async def run_premarket(
             f"Pre-market complete ({effective_date.isoformat()}): "
             f"instruments={instrument_count}, baselines={baseline_count}, "
             f"tod_rvol_complete={tod_rvol_complete_count}/{baseline_count}, "
-            f"unmapped_sectors={unmapped_sector_count}, "
+            f"sectors_mapped={mapped_sector_count}, sectors_fallback={fallback_sector_count}, "
+            f"sectors_unmapped={unmapped_sector_count}, "
             f"banned={len(banned_symbols)}, fno_enabled={fno_enabled}, "
             f"elapsed={elapsed_seconds:.1f}s."
         )

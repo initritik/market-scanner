@@ -89,6 +89,7 @@ async def run_startup_recovery(
     backfill_fn: Callable[[date, datetime], Awaitable[dict[str, Any]]],
     clock: Callable[[], datetime] = now_ist,
     holiday_checker: Callable[[date], Awaitable[bool]] | None = None,
+    ban_retry_fn: Callable[[date], Awaitable[dict[str, Any]]] | None = None,
     was_crash: bool = False,
     suppress_crash_alert: bool = False,
     on_crash_alert_sent: Callable[[datetime], None] | None = None,
@@ -170,6 +171,15 @@ async def run_startup_recovery(
     if current_time >= _PREMARKET_TIME:
         if pm_sched_status == "COMPLETED" or pm_inner_status == "COMPLETED":
             report["already_completed"].append("PREMARKET_INGESTION")
+            # Retry only the F&O ban list once on restart if premarket succeeded earlier without it.
+            if ban_retry_fn is not None:
+                ban_state = await repository.get_fno_ban_status(trading_day)
+                if not ban_state["fetched_ok"]:
+                    retry_res = await ban_retry_fn(trading_day)
+                    if retry_res.get("fetched_ok"):
+                        report["recovered"].append("FNO_BAN_LIST")
+                    else:
+                        report["not_recovered"].append("FNO_BAN_LIST (FAILED)")
         else:
             pm_outcome = await scheduler._run_premarket()
             new_pm_status = await repository.get_job_status(pm_sched_key)

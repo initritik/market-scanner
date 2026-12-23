@@ -663,6 +663,7 @@ class ScannerTelegramBot:
             ("Upstox Auth", "upstox_auth_status"),
             ("Premarket", "premarket_status"),
             ("F&O Freshness", "fno_freshness"),
+            ("Version", "version"),
         ):
             if runtime.get(key) is not None:
                 extras.append(f"{label}: {html.escape(str(runtime[key]))}")
@@ -707,9 +708,10 @@ class ScannerTelegramBot:
 
         lines = [f"<b>WATCHLIST ({today.isoformat()})</b>", ""]
         for sig in signals:
+            not_sent_tag = " (not sent)" if (sig.section == Section.INTRADAY and sig.alert_sent_at is None) else ""
             lines.append(
                 f"• <b>{html.escape(sig.symbol)}</b> ({sig.section.value} {sig.direction.value}) | "
-                f"Score {sig.score:+} | Status: {sig.status.value}"
+                f"Score {sig.score:+} | Status: {sig.status.value}{not_sent_tag}"
             )
         await self._safe_reply(update, "\n".join(lines))
 

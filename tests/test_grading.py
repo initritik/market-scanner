@@ -115,14 +115,24 @@ async def test_intraday_grading_ignores_pre_signal_bars_and_uses_conservative_sl
         )
         for s in (s_tgt, s_conflict, s_exp):
             await repo.insert_signal_if_new(s)
+            await repo.record_signal_alert_sent(s.id, s.timestamp)
 
         async def fetch_1m(sig: Signal, d: date) -> list[Candle]:
             if sig.id == "i-tgt":
                 return [
                     # Pre-signal bar hits SL (MUST BE IGNORED!)
                     _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 9, 30, tzinfo=IST), 100.0, 90.0, 99.0),
-                    # Post-signal bar hits target
-                    _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 10, 0, tzinfo=IST), 112.0, 99.0, 111.0),
+                    # Post-signal bar opens at trigger 100 and hits target 110
+                    Candle(
+                        instrument_key=sig.instrument_key,
+                        timestamp=datetime(2026, 12, 21, 10, 0, tzinfo=IST),
+                        interval="1m",
+                        open=100.0,
+                        high=112.0,
+                        low=99.0,
+                        close=111.0,
+                        volume=1000,
+                    ),
                 ]
             if sig.id == "i-conf":
                 return [
@@ -391,6 +401,8 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
         for sig in (s_cutoff, s_nt, s_sl, s_tgt, s_both, s_exp, s_prev):
             await repo.insert_signal_if_new(sig)
         await repo.record_signal_alert_sent("s-cutoff", datetime(2026, 12, 21, 9, 35, 4, tzinfo=IST))
+        for delivered_sig in (s_nt, s_sl, s_tgt, s_both, s_exp, s_prev):
+            await repo.record_signal_alert_sent(delivered_sig.id, delivered_sig.timestamp)
         # Second call must not overwrite first delivery timestamp.
         assert await repo.record_signal_alert_sent("s-cutoff", datetime(2026, 12, 21, 9, 40, 0, tzinfo=IST)) is False
 
@@ -411,24 +423,24 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
                 ]
             if sig.id == "s-sl":
                 return [
-                    _bar_1m(k, datetime(2026, 12, 21, 9, 51, tzinfo=IST), 100.5, 99.5, 100.2),
+                    Candle(k, datetime(2026, 12, 21, 9, 51, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
                     _bar_1m(k, datetime(2026, 12, 21, 9, 52, tzinfo=IST), 100.0, 97.5, 98.0),
                     _bar_1m(k, datetime(2026, 12, 21, 9, 53, tzinfo=IST), 105.0, 99.0, 104.5),
                 ]
             if sig.id == "s-tgt":
                 return [
-                    _bar_1m(k, datetime(2026, 12, 21, 9, 51, tzinfo=IST), 100.5, 99.5, 100.2),
+                    Candle(k, datetime(2026, 12, 21, 9, 51, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
                     _bar_1m(k, datetime(2026, 12, 21, 9, 52, tzinfo=IST), 104.5, 100.0, 104.2),
                     _bar_1m(k, datetime(2026, 12, 21, 9, 53, tzinfo=IST), 104.0, 97.0, 97.5),
                 ]
             if sig.id == "s-both":
                 return [
-                    _bar_1m(k, datetime(2026, 12, 21, 10, 6, tzinfo=IST), 100.5, 99.5, 100.2),
+                    Candle(k, datetime(2026, 12, 21, 10, 6, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
                     _bar_1m(k, datetime(2026, 12, 21, 10, 7, tzinfo=IST), 105.0, 97.0, 101.0),
                 ]
             # s-exp: triggers at 10:06, drifts to 101.5 at 15:14, hits target only at 15:16 (ignored).
             return [
-                _bar_1m(k, datetime(2026, 12, 21, 10, 6, tzinfo=IST), 100.5, 99.5, 100.2),
+                Candle(k, datetime(2026, 12, 21, 10, 6, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
                 _bar_1m(k, datetime(2026, 12, 21, 15, 14, tzinfo=IST), 102.0, 100.5, 101.5),
                 _bar_1m(k, datetime(2026, 12, 21, 15, 16, tzinfo=IST), 106.0, 101.5, 105.5),
             ]
@@ -439,6 +451,7 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
             "graded": 6,
             "skipped": 0,
             "missing_data": 0,
+            "not_sent": 0,
             "target_hit": 1,
             "stop_loss_hit": 2,
             "expired": 1,

@@ -225,15 +225,15 @@ async def test_api_resilience_timeout_and_missing_ban_file() -> None:
         with pytest.raises(UpstoxAPIError, match="ReadTimeout"):
             await client.get_json("/v2/market/holidays")
 
-    # Missing ban-list link on NSE reports page must fail closed
-    def no_link_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text="<html><body>No ban link here</body></html>")
+    # HTML response from direct ban-list CSV URL must fail closed
+    def html_ban_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text="<html><body>Blocked</body></html>")
 
-    with pytest.raises(DataValidationError, match="Could not locate"):
+    with pytest.raises(DataValidationError, match="returned HTML"):
         await fetch_nse_fno_ban_list(
-            "https://www.nseindia.com/all-reports-derivatives",
+            "https://nsearchives.nseindia.com/content/fo/fo_secban.csv",
             trading_day=date(2026, 12, 21),
-            transport=httpx.MockTransport(no_link_handler),
+            transport=httpx.MockTransport(html_ban_handler),
         )
 
 
@@ -365,7 +365,9 @@ async def test_end_to_end_intraday_take_pnl_and_grading(tmp_path: Path) -> None:
         await risk_mgr.update_active_trade_prices({inst.instrument_key: sig.entry_price + 2.0})
         assert await risk_mgr.calculate_open_pnl() == pytest.approx(40.0)
 
-        # Grade intraday signal -> TARGET_HIT
+        # Grade intraday signal -> TARGET_HIT (mark delivered first so unsent guard allows grading)
+        await repo.record_signal_alert_sent(sig.id, sig.timestamp)
+
         async def fetch_1m(s, d):
             return [
                 Candle(

@@ -79,6 +79,9 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.vwap_buffer_pct == 0.0015
     assert settings.intraday_min_stop_pct == 0.5
     assert settings.intraday_max_chase_r == 0.3
+    assert settings.intraday_max_breakout_age_minutes == 5
+    assert settings.intraday_grading_retry_days == 5
+    assert settings.sector_fallback_to_benchmark is True
     assert settings.intraday_rvol_lookback_sessions == 10
     assert settings.intraday_stop_lookback_minutes == 15
     assert settings.intraday_start == time(9, 31)

@@ -144,6 +144,7 @@ async def test_build_target_universe_and_persist(tmp_path: Path) -> None:
         constituents,
         sector_map,
         as_of=date(2026, 12, 20),
+        sector_fallback_to_benchmark=False,
     )
 
     eq_keys = {inst.instrument_key for inst in universe["equity_instruments"]}
@@ -252,6 +253,7 @@ Extra Cash Co,Banking,EXTRACASH,EQ,INE999E01099
             sector_map,
             industry_constituents=n500,
             as_of=date(2026, 12, 20),
+            sector_fallback_to_benchmark=False,
         )
 
     eq_symbols = {inst.trading_symbol for inst in universe["equity_instruments"]}

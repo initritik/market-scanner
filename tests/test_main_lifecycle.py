@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -84,7 +86,7 @@ async def test_build_application_wires_all_components(tmp_path: Path) -> None:
         assert isinstance(ctx, ApplicationContext)
         assert settings.database_path.is_file()
         assert (settings.database_path.parent / "cache").is_dir()
-        assert len(ctx.scheduler.get_registered_job_ids()) == 11
+        assert len(ctx.scheduler.get_registered_job_ids()) == 13
         assert ctx.telegram_bot._stream_manager is ctx.stream_manager
         assert ctx.telegram_bot._status_provider is not None
         initial_status = ctx.telegram_bot._status_provider()
@@ -111,16 +113,22 @@ async def test_run_application_startup_shutdown_order_and_sigterm(tmp_path: Path
 
     async def trigger_sigterm() -> None:
         await asyncio.sleep(0.05)
-        handler = signal.getsignal(signal.SIGTERM)
-        if callable(handler):
-            handler(signal.SIGTERM, None)
+        if sys.platform != "win32":
+            os.kill(os.getpid(), signal.SIGTERM)
         else:
-            shutdown_event.set()
+            handler = signal.getsignal(signal.SIGTERM)
+            if callable(handler):
+                handler(signal.SIGTERM, None)
+            else:
+                shutdown_event.set()
 
     try:
         trigger_task = asyncio.create_task(trigger_sigterm())
-        await run_application(settings, shutdown_event=shutdown_event, context_builder=builder)
-        await trigger_task
+        await asyncio.wait_for(
+            run_application(settings, shutdown_event=shutdown_event, context_builder=builder),
+            timeout=10.0,
+        )
+        await asyncio.wait_for(trigger_task, timeout=5.0)
 
         assert order == [
             "build",

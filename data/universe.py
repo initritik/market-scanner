@@ -195,12 +195,31 @@ def load_json_settings(path: Path) -> dict[str, Any]:
     return data
 
 
+def _resolve_index_instrument(
+    target_name: str | None,
+    index_by_name: dict[str, Instrument],
+    index_aliases: dict[str, str],
+) -> Instrument | None:
+    """Resolve an index name against Upstox NSE_INDEX records with alias support."""
+    if not isinstance(target_name, str) or not target_name.strip():
+        return None
+    norm = target_name.strip().casefold()
+    matched = index_by_name.get(norm)
+    if matched is not None:
+        return matched
+    aliased = index_aliases.get(norm)
+    if aliased:
+        return index_by_name.get(aliased.strip().casefold())
+    return None
+
+
 def _resolve_sector(
     symbol: str,
     industry: str | None,
     industry_map: dict[str, str],
     symbol_overrides: dict[str, str],
     index_by_name: dict[str, Instrument],
+    index_aliases: dict[str, str],
 ) -> tuple[str, str | None, str | None]:
     """Return ``(sector_label, sector_index_name, sector_index_key)``."""
     upper_symbol = symbol.strip().upper()
@@ -211,7 +230,7 @@ def _resolve_sector(
     if not target_index_name:
         return "UNKNOWN", None, None
 
-    matched_index = index_by_name.get(target_index_name.strip().casefold())
+    matched_index = _resolve_index_instrument(target_index_name, index_by_name, index_aliases)
     sector_index_key = matched_index.instrument_key if matched_index is not None else None
     return target_index_name, target_index_name, sector_index_key
 
@@ -355,6 +374,7 @@ def build_target_universe(
     universe_config: dict[str, Any] | None = None,
     max_subscriptions: int | None = None,
     as_of: date | None = None,
+    sector_fallback_to_benchmark: bool = True,
 ) -> dict[str, Any]:
     """Build the deduplicated target universe bounded by max_subscriptions."""
     effective_date = as_of or current_trading_date()
@@ -413,12 +433,22 @@ def build_target_universe(
         if isinstance(v, str) and v.strip()
     }
 
-    # Resolve Nifty 50, India VIX, and sector index instruments from actual BOD records.
+    # Resolve Nifty 50, India VIX, and sector index instruments from actual BOD records (with aliases).
     indices_cfg = (universe_config or {}).get("indices", {}) if isinstance(universe_config, dict) else {}
-    benchmark_name = indices_cfg.get("benchmark", _DEFAULT_BENCHMARK)
+    benchmark_name = str(indices_cfg.get("benchmark", _DEFAULT_BENCHMARK))
     india_vix_name = indices_cfg.get("india_vix")
     core_sectors = list(indices_cfg.get("core_sector_indices", _DEFAULT_CORE_SECTOR_INDICES))
     additional_sectors = list(indices_cfg.get("additional_sector_indices", []))
+
+    index_aliases: dict[str, str] = {}
+    for alias_source in (
+        indices_cfg.get("index_aliases") if isinstance(indices_cfg, dict) else None,
+        sector_map.get("index_aliases"),
+    ):
+        if isinstance(alias_source, dict):
+            for k, v in alias_source.items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    index_aliases[k.strip().casefold()] = v.strip()
 
     desired_index_names = [
         benchmark_name,
@@ -427,12 +457,33 @@ def build_target_universe(
         *additional_sectors,
     ]
     index_instruments_by_key: dict[str, Instrument] = {}
+    unresolved_indices: list[str] = []
+    seen_unresolved: set[str] = set()
     for name in desired_index_names:
         if not isinstance(name, str) or not name.strip():
             continue
-        matched = index_by_name.get(name.strip().casefold())
+        matched = _resolve_index_instrument(name, index_by_name, index_aliases)
         if matched is not None:
             index_instruments_by_key.setdefault(matched.instrument_key, matched)
+        elif name.strip().casefold() not in seen_unresolved:
+            seen_unresolved.add(name.strip().casefold())
+            unresolved_indices.append(name.strip())
+            logger.warning("Configured index '%s' from universe.json did not resolve in Upstox master.", name)
+
+    for map_label, mapping_dict in (
+        ("industry_to_sector_index", industry_map),
+        ("fno_symbol_overrides", symbol_overrides),
+    ):
+        for ref_name in sorted(set(mapping_dict.values())):
+            matched = _resolve_index_instrument(ref_name, index_by_name, index_aliases)
+            if matched is not None:
+                index_instruments_by_key.setdefault(matched.instrument_key, matched)
+            elif ref_name.strip().casefold() not in seen_unresolved:
+                seen_unresolved.add(ref_name.strip().casefold())
+                unresolved_indices.append(ref_name.strip())
+                logger.warning("Sector map index '%s' (%s) did not resolve in Upstox master.", ref_name, map_label)
+
+    benchmark_inst = _resolve_index_instrument(benchmark_name, index_by_name, index_aliases)
 
     # Select nearest valid futures and filter eligible stock-F&O and index-F&O underlyings.
     all_nearest_futures = select_nearest_futures(active_instruments, effective_date)
@@ -483,9 +534,13 @@ def build_target_universe(
     for key, inst in fno_underlyings_by_key.items():
         equity_union_by_key.setdefault(key, inst)
 
-    # Apply sector mapping and enrich Instrument records; log every unmapped equity.
+    # Apply sector mapping (with optional benchmark fallback) and enrich Instrument records.
     sector_mapping: dict[str, dict[str, str | None]] = {}
     unmapped_sectors: list[dict[str, str | None]] = []
+    fallback_sectors: list[dict[str, str | None]] = []
+    mapped_count = 0
+    fallback_count = 0
+    unmapped_count = 0
     enriched_equities_by_key: dict[str, Instrument] = {}
     for key, eq in sorted(equity_union_by_key.items(), key=lambda pair: pair[1].trading_symbol.upper()):
         symbol_upper = eq.trading_symbol.strip().upper()
@@ -497,14 +552,35 @@ def build_target_universe(
             industry_map,
             symbol_overrides,
             index_by_name,
+            index_aliases,
         )
-        sector_mapping[symbol_upper] = {
-            "sector": sector_label,
-            "sector_index_name": sector_index_name,
-            "sector_index_key": sector_index_key,
-        }
-        if sector_label == "UNKNOWN" or sector_index_key is None:
-            is_fno = key in fno_underlyings_by_key
+        is_fno = key in fno_underlyings_by_key
+        if sector_label != "UNKNOWN" and sector_index_key is not None:
+            mapped_count += 1
+        elif sector_fallback_to_benchmark and benchmark_inst is not None:
+            sector_label = f"{benchmark_inst.name} (fallback)"
+            sector_index_name = benchmark_inst.name
+            sector_index_key = benchmark_inst.instrument_key
+            fallback_count += 1
+            fallback_sectors.append(
+                {
+                    "symbol": symbol_upper,
+                    "isin": isin_upper,
+                    "industry": industry,
+                    "sector": sector_label,
+                    "is_fno": "true" if is_fno else "false",
+                }
+            )
+            logger.info(
+                "Using benchmark fallback sector '%s' for %s (ISIN=%s, fno=%s, nse_industry=%r).",
+                sector_label,
+                symbol_upper,
+                isin_upper or "N/A",
+                is_fno,
+                industry,
+            )
+        else:
+            unmapped_count += 1
             unmapped_sectors.append(
                 {
                     "symbol": symbol_upper,
@@ -522,6 +598,11 @@ def build_target_universe(
                 industry,
                 sector_label,
             )
+        sector_mapping[symbol_upper] = {
+            "sector": sector_label,
+            "sector_index_name": sector_index_name,
+            "sector_index_key": sector_index_key,
+        }
         enriched_equities_by_key[key] = dataclasses.replace(
             eq,
             sector=sector_label,
@@ -585,7 +666,14 @@ def build_target_universe(
         "index_instruments": bounded_indices,
         "nearest_futures": bounded_futures,
         "sector_mapping": sector_mapping,
+        "sector_counts": {
+            "mapped": mapped_count,
+            "fallback": fallback_count,
+            "unmapped": unmapped_count,
+        },
+        "fallback_sectors": fallback_sectors,
         "unmapped_sectors": unmapped_sectors,
+        "unresolved_indices": unresolved_indices,
         "fno_underlyings": enriched_fno_underlyings,
         "option_chain_underlying_keys": option_chain_underlying_keys,
         "subscription_keys": stream_plan["subscription_keys"],

@@ -23,7 +23,12 @@ from config import PROJECT_ROOT, Settings, load_settings
 from data.aggregator import CandleAggregator, _align_15m_start
 from data.universe import _parse_constituents_csv, load_json_settings, select_stream_subscriptions
 from jobs.grading import SignalGrader
-from jobs.premarket import _DAILY_CALENDAR_LOOKBACK_DAYS, _check_token_status, run_premarket
+from jobs.premarket import (
+    _DAILY_CALENDAR_LOOKBACK_DAYS,
+    _check_token_status,
+    retry_fno_ban_list,
+    run_premarket,
+)
 from jobs.recovery import run_startup_recovery
 from jobs.scheduler import ScannerScheduler
 from risk.portfolio import PortfolioRiskManager
@@ -67,6 +72,15 @@ def _write_process_state(path: Path, payload: dict[str, Any]) -> None:
         logger.warning("Failed to persist process state marker: %s", redact_secrets(str(exc)))
 
 
+def _read_app_version() -> str:
+    version_path = PROJECT_ROOT / "VERSION"
+    if version_path.is_file():
+        text = version_path.read_text(encoding="utf-8").strip()
+        if text:
+            return text
+    return "unknown"
+
+
 def format_readiness_message(
     *,
     trading_day: date,
@@ -76,6 +90,7 @@ def format_readiness_message(
     ban_status: dict[str, Any],
     baseline_count: int,
     stream_connected: bool,
+    version: str = "unknown",
 ) -> str:
     """Format the 09:12 IST trading-day readiness summary (never includes tokens)."""
     issues: list[str] = []
@@ -102,6 +117,7 @@ def format_readiness_message(
 
     lines = [
         f"READINESS CHECK ({trading_day.isoformat()} 09:12 IST)",
+        f"Version: {version}",
         f"Token Days Left: {token_days_left}",
         f"Premarket Status: {premarket_status}",
         f"F&O Ban List: {ban_text}",
@@ -407,6 +423,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
     initial_auth_status = (
         "EXPIRED" if token_expired else ("EXPIRING_SOON" if token_warning else "CONFIGURED")
     )
+    app_version = _read_app_version()
     runtime_state: dict[str, Any] = {
         "premarket_status": "PENDING",
         "token_expiry_warning": token_warning,
@@ -414,6 +431,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         "fno_freshness": "PENDING",
         "fno_enabled": not token_expired,
         "banned_symbols": set(),
+        "version": app_version,
     }
     shutting_down = False
     pending_tasks: set[asyncio.Task[Any]] = set()
@@ -778,15 +796,22 @@ async def build_application(settings: Settings) -> ApplicationContext:
         futures_state_provider=_fno_futures_state,
         market_context_provider=_fno_market_context,
     )
+    async def _fetch_grading_1m_candles(sig: Signal, day: date) -> list[Candle]:
+        # Upstox serves the current trading day only from the V3 intraday endpoint.
+        if day == _today():
+            return await get_current_day_candles(upstox_client, sig.instrument_key, "minutes", 1)
+        return await get_intraday_candles(upstox_client, sig.instrument_key, "minutes", 1, day, day)
+
+    async def _fetch_grading_daily_candles(sig: Signal, start: date, end: date) -> list[Candle]:
+        if end >= _today():
+            return await _fetch_daily_candles_through_today(upstox_client, sig.instrument_key, end)
+        return await get_daily_candles(upstox_client, sig.instrument_key, start, end)
+
     grader = SignalGrader(
         settings,
         repository,
-        intraday_1m_fetcher=lambda sig, day: get_intraday_candles(
-            upstox_client, sig.instrument_key, "minutes", 1, day, day
-        ),
-        daily_candles_fetcher=lambda sig, start, end: get_daily_candles(
-            upstox_client, sig.instrument_key, start, end
-        ),
+        intraday_1m_fetcher=_fetch_grading_1m_candles,
+        daily_candles_fetcher=_fetch_grading_daily_candles,
     )
 
     # 9. Scheduler job callbacks.
@@ -1288,8 +1313,11 @@ async def build_application(settings: Settings) -> ApplicationContext:
             if key in inst_by_key and inst_by_key[key].segment in ("NSE_INDEX", "NSE_EQ")
         ]
 
+        or_start = datetime.combine(trading_day, settings.market_open, tzinfo=to_ist(now_dt).tzinfo)
+        or_end = or_start + timedelta(minutes=15)
         bars_seeded = 0
         or_rebuilt = 0
+        breakouts_recorded = 0
         failed = 0
         auth_expired = False
         for key in target_keys:
@@ -1306,6 +1334,42 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 bars_seeded += int(seeded["bars_seeded"])
                 if seeded["opening_range_built"]:
                     or_rebuilt += 1
+
+                # Rebuild full-day first breakout timestamps across ALL backfilled 1m bars
+                # (not just the 120-bar aggregator deque) so pre-restart breakouts cannot re-alert.
+                inst_obj = inst_by_key.get(key)
+                if inst_obj is not None and inst_obj.segment == "NSE_EQ":
+                    opening_range = aggregator.get_opening_range(key)
+                    stored_bl = await repository.get_daily_baseline(key, trading_day)
+                    if (
+                        opening_range is not None
+                        and opening_range.get("trading_day") == trading_day
+                        and stored_bl is not None
+                        and stored_bl.get("pdh") is not None
+                        and stored_bl.get("pdl") is not None
+                    ):
+                        orh = float(opening_range["high"])
+                        orl = float(opening_range["low"])
+                        pdh = float(stored_bl["pdh"])
+                        pdl = float(stored_bl["pdl"])
+                        bull_first: datetime | None = None
+                        bear_first: datetime | None = None
+                        for bar in sorted(candles, key=lambda c: c.timestamp):
+                            if bar.interval != "1m":
+                                continue
+                            bts = to_ist(bar.timestamp)
+                            if bts.date() != trading_day or bts < or_end or bts + timedelta(minutes=1) > to_ist(now_dt):
+                                continue
+                            if bull_first is None and bar.close > orh and bar.close > pdh:
+                                bull_first = bts
+                            if bear_first is None and bar.close < orl and bar.close < pdl:
+                                bear_first = bts
+                        if bull_first is not None:
+                            await repository.record_first_breakout(trading_day, key, "BULLISH", bull_first)
+                            breakouts_recorded += 1
+                        if bear_first is not None:
+                            await repository.record_first_breakout(trading_day, key, "BEARISH", bear_first)
+                            breakouts_recorded += 1
             except UpstoxAuthenticationError as exc:
                 auth_expired = True
                 runtime_state["upstox_auth_status"] = "EXPIRED"
@@ -1322,6 +1386,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             "total": len(target_keys),
             "bars_seeded": bars_seeded,
             "or_rebuilt": or_rebuilt,
+            "breakouts_recorded": breakouts_recorded,
             "failed": failed,
             "auth_expired": auth_expired,
         }
@@ -1343,6 +1408,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             ban_status=ban_status,
             baseline_count=baseline_count,
             stream_connected=stream_connected,
+            version=str(runtime_state.get("version") or "unknown"),
         )
         logger.info(message.replace("\n", " | "))
         await telegram_bot.send_notification(message)
@@ -1380,6 +1446,19 @@ async def build_application(settings: Settings) -> ApplicationContext:
             )
         return result
 
+    async def _ban_retry_job(target_day: date | None = None) -> dict[str, Any]:
+        eff_day = target_day or _today()
+        result = await retry_fno_ban_list(
+            repository,
+            telegram_bot.send_notification,
+            trading_date=eff_day,
+            cache_dir=cache_dir,
+        )
+        if result.get("fetched_ok"):
+            runtime_state["fno_enabled"] = True
+            runtime_state["banned_symbols"] = set(result.get("banned_symbols") or ())
+        return result
+
     async def _recover_on_startup() -> dict[str, Any]:
         state_path = _process_state_path(settings)
         prior_state = _load_process_state(state_path)
@@ -1409,6 +1488,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             backfill_fn=_backfill_intraday_for_day,
             clock=lambda: scheduler._clock(),
             holiday_checker=scheduler.is_holiday,
+            ban_retry_fn=_ban_retry_job,
             was_crash=was_crash,
             suppress_crash_alert=suppress_crash_alert,
             on_crash_alert_sent=_record_crash_alert,
@@ -1419,6 +1499,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         database,
         repository,
         premarket_job=_premarket_job,
+        ban_retry_job=_ban_retry_job,
         start_stream_job=_start_stream_job,
         stop_stream_job=_stop_stream_job,
         fno_poll_job=_fno_poll_job,

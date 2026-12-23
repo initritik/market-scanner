@@ -1441,3 +1441,79 @@ class ScannerRepository:
         )
         if cursor.rowcount == 0:
             raise DataValidationError(f"Job run not found for identifier: {job_id}.")
+
+    async def record_first_breakout(
+        self,
+        trading_day: date,
+        instrument_key: str,
+        direction: str | Direction,
+        breakout_at: datetime,
+    ) -> datetime:
+        """Persist the earliest breakout 1m bar timestamp for ``(day, key, direction)``."""
+        norm_dir = Direction(_normalize_enum_value(direction)).value
+        norm_key = instrument_key.strip()
+        if not norm_key:
+            raise DataValidationError("instrument_key must be a non-empty string.")
+        ts_iso = _format_aware_timestamp(breakout_at)
+        day_iso = trading_day.isoformat()
+        async with self._db.transaction() as conn:
+            async with conn.execute(
+                """
+                SELECT first_breakout_at FROM intraday_breakouts
+                WHERE trading_day = ? AND instrument_key = ? AND direction = ?
+                """,
+                (day_iso, norm_key, norm_dir),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                await conn.execute(
+                    """
+                    INSERT INTO intraday_breakouts (trading_day, instrument_key, direction, first_breakout_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (day_iso, norm_key, norm_dir, ts_iso),
+                )
+                return breakout_at
+            existing_dt = _parse_aware_timestamp(str(row["first_breakout_at"]))
+            if breakout_at < existing_dt:
+                await conn.execute(
+                    """
+                    UPDATE intraday_breakouts
+                    SET first_breakout_at = ?
+                    WHERE trading_day = ? AND instrument_key = ? AND direction = ?
+                    """,
+                    (ts_iso, day_iso, norm_key, norm_dir),
+                )
+                return breakout_at
+            return existing_dt
+
+    async def get_first_breakout(
+        self,
+        trading_day: date,
+        instrument_key: str,
+        direction: str | Direction,
+    ) -> datetime | None:
+        """Return the earliest recorded breakout timestamp for ``(day, key, direction)``."""
+        norm_dir = Direction(_normalize_enum_value(direction)).value
+        row = await self._db.fetch_one(
+            """
+            SELECT first_breakout_at FROM intraday_breakouts
+            WHERE trading_day = ? AND instrument_key = ? AND direction = ?
+            """,
+            (trading_day.isoformat(), instrument_key.strip(), norm_dir),
+        )
+        return _parse_aware_timestamp(str(row["first_breakout_at"])) if row is not None else None
+
+    async def get_breakouts_for_day(self, trading_day: date) -> dict[tuple[str, str], datetime]:
+        """Return all persisted first-breakout timestamps for ``trading_day``."""
+        rows = await self._db.fetch_all(
+            """
+            SELECT instrument_key, direction, first_breakout_at FROM intraday_breakouts
+            WHERE trading_day = ?
+            """,
+            (trading_day.isoformat(),),
+        )
+        return {
+            (str(row["instrument_key"]), str(row["direction"])): _parse_aware_timestamp(str(row["first_breakout_at"]))
+            for row in rows
+        }

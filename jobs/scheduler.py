@@ -55,6 +55,7 @@ class ScannerScheduler:
         repository: ScannerRepository,
         *,
         premarket_job: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        ban_retry_job: Callable[[], Awaitable[Any]] | None = None,
         start_stream_job: Callable[[], Awaitable[None]] | None = None,
         stop_stream_job: Callable[[], Awaitable[None]] | None = None,
         fno_poll_job: Callable[[], Awaitable[list[Signal]]] | None = None,
@@ -75,6 +76,7 @@ class ScannerScheduler:
         self._db = database
         self._repo = repository
         self._premarket_job = premarket_job
+        self._ban_retry_job = ban_retry_job
         self._start_stream_job = start_stream_job
         self._stop_stream_job = stop_stream_job
         self._fno_poll_job = fno_poll_job
@@ -120,12 +122,14 @@ class ScannerScheduler:
 
         jobs: tuple[tuple[str, int, int, Callable[[], Awaitable[Any]]], ...] = (
             ("PREMARKET_INGESTION", 8, 45, self._run_premarket),
+            ("FNO_BAN_RETRY_0900", 9, 0, self._run_ban_retry_0900),
             (
                 "START_WEBSOCKET_STREAM",
                 self._settings.stream_start_time.hour,
                 self._settings.stream_start_time.minute,
                 self._run_start_stream,
             ),
+            ("FNO_BAN_RETRY_0910", 9, 10, self._run_ban_retry_0910),
             ("READINESS_CHECK", 9, 12, self._run_readiness_check),
             ("START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
             ("SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
@@ -321,6 +325,21 @@ class ScannerScheduler:
             check_holiday=False,
             retry_statuses=("FAILED", "TOKEN_EXPIRED"),
         )
+
+    async def _run_ban_retry_0900(self) -> Any:
+        return await self._run_ban_retry("FNO_BAN_RETRY_0900")
+
+    async def _run_ban_retry_0910(self) -> Any:
+        return await self._run_ban_retry("FNO_BAN_RETRY_0910")
+
+    async def _run_ban_retry(self, job_name: str) -> Any:
+        if self._ban_retry_job is None:
+            return None
+        trading_day = to_ist(self._clock()).date()
+        status = await self._repo.get_fno_ban_status(trading_day)
+        if status["fetched_ok"]:
+            return None
+        return await self.run_job_with_guard(job_name, self._ban_retry_job)
 
     async def _run_start_stream(self, *, allow_restart: bool = False) -> Any:
         if self._start_stream_job is None:

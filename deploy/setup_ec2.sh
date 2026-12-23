@@ -73,9 +73,18 @@ if [[ "${REPO_ROOT}" != "${APP_DIR}" ]]; then
         --exclude 'storage/scanner.db' \
         --exclude 'storage/scanner.db-wal' \
         --exclude 'storage/scanner.db-shm' \
+        --exclude 'storage/backups/' \
+        --exclude 'storage/.runtime_state.json' \
+        --exclude 'storage/replay.db' \
+        --exclude 'storage/replay.db-wal' \
+        --exclude 'storage/replay.db-shm' \
         --exclude 'storage/cache/' \
         "${REPO_ROOT}/" "${APP_DIR}/"
 fi
+
+# Record deployed git commit in VERSION for readiness check and /status
+DEPLOY_VERSION="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+printf '%s\n' "${DEPLOY_VERSION}" > "${APP_DIR}/VERSION"
 
 chown -R "${APP_USER}:${APP_GROUP}" "${APP_DIR}"
 chown -R "${APP_USER}:${APP_GROUP}" "${LOG_DIR}"
@@ -120,14 +129,15 @@ chmod 0640 "${APP_DIR}/.env"
 install -m 0644 -o root -g root "${APP_DIR}/deploy/scanner.service" "${SERVICE_DEST}"
 install -m 0644 -o root -g root "${APP_DIR}/deploy/scanner.logrotate" "${LOGROTATE_DEST}"
 
-# 17-18. Reload systemd and enable scanner.service
+# 17-18. Reload systemd, enable, and restart scanner.service after .env checks
 systemctl daemon-reload
 systemctl enable scanner.service
+systemctl restart scanner.service
 
 # 19. Print safe inspection commands
 cat <<'EOF'
 
-Setup complete. market-scanner is installed and enabled on boot.
+Setup complete. market-scanner is installed, enabled on boot, and restarted.
 
 Safe inspection and control commands:
   sudo systemctl start scanner.service
