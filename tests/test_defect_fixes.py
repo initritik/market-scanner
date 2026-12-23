@@ -6,6 +6,7 @@ import gzip
 import json
 import logging
 from datetime import date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -395,7 +396,9 @@ async def _async_append(items: list[str], msg: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_forced_premarket_overwrites_tick_size_10_to_010_and_blocks_market_hours(tmp_path: Path) -> None:
+async def test_forced_premarket_overwrites_tick_size_10_to_010_and_blocks_market_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     settings = _settings(tmp_path)
     db = Database(settings.database_path)
     await db.initialize()
@@ -436,6 +439,12 @@ async def test_forced_premarket_overwrites_tick_size_10_to_010_and_blocks_market
         if request.url.path == "/v2/market/holidays":
             return httpx.Response(200, json={"status": "success", "data": []})
         return httpx.Response(200, json={"status": "success", "data": {"candles": []}})
+
+    # The tool builds its own client; keep it off the live Upstox API.
+    monkeypatch.setattr(
+        "tools.run_premarket.UpstoxRestClient",
+        partial(UpstoxRestClient, transport=httpx.MockTransport(rest_handler)),
+    )
 
     async def fake_bod(dest: Path, **kwargs: Any) -> Path:
         return bod_path

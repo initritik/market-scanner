@@ -339,6 +339,10 @@ class ScannerScheduler:
         status = await self._repo.get_fno_ban_status(trading_day)
         if status["fetched_ok"]:
             return None
+        # Premarket fetches the ban list near its end; do not race it while it is still running.
+        premarket_status = await self._repo.get_job_status(f"PREMARKET_INGESTION:{trading_day.isoformat()}")
+        if premarket_status == "RUNNING":
+            return None
         return await self.run_job_with_guard(job_name, self._ban_retry_job)
 
     async def _run_start_stream(self, *, allow_restart: bool = False) -> Any:

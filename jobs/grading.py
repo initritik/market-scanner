@@ -139,13 +139,30 @@ def _evaluate_triggered_bars(
             entry_hit = bar.high >= entry_price if direction == Direction.BULLISH else bar.low <= entry_price
             if not entry_hit:
                 continue
-            triggered = True
-            trigger_ts = bar_ts_iso
-            fill_price = (
+            opening_fill = (
                 max(float(entry_price), float(bar.open))
                 if direction == Direction.BULLISH
                 else min(float(entry_price), float(bar.open))
             )
+            gapped_past_target = (
+                opening_fill >= target if direction == Direction.BULLISH else opening_fill <= target
+            )
+            if gapped_past_target:
+                # The reward was gone before any entry was possible: no trade.
+                return {
+                    "outcome": GradedOutcome.NOT_TRIGGERED,
+                    "outcome_timestamp": bar_ts_iso,
+                    "fill_price": None,
+                    "exit_price": float(bar.close),
+                    "triggered": False,
+                    "trigger_timestamp": None,
+                    "same_candle_conflict": False,
+                    "resolution": "gapped_past_target",
+                    "bars_evaluated": idx,
+                }
+            triggered = True
+            trigger_ts = bar_ts_iso
+            fill_price = opening_fill
 
         if direction == Direction.BULLISH:
             sl_hit = bar.low <= stop_loss
