@@ -18,7 +18,7 @@ from common.logging_config import configure_logging, redact_secrets
 from common.models import Candle, Instrument, Section, Signal
 from common.rate_limiter import AsyncRateLimiter
 from config import PROJECT_ROOT, Settings, load_settings
-from data.aggregator import CandleAggregator
+from data.aggregator import CandleAggregator, _align_15m_start
 from data.universe import _parse_constituents_csv, load_json_settings, select_stream_subscriptions
 from jobs.grading import SignalGrader
 from jobs.premarket import _DAILY_CALENDAR_LOOKBACK_DAYS, _check_token_status, run_premarket
@@ -342,13 +342,13 @@ async def build_application(settings: Settings) -> ApplicationContext:
         status_provider=lambda: dict(runtime_state),
     )
 
-    # 6. Candle completion dispatcher -> IntradayScanner (completed 15m bars only).
+    # 6. Candle completion dispatcher -> IntradayScanner (completed 1m bars only).
     async def _on_candles_emitted(candles: list[Candle]) -> None:
         if shutting_down:
             return
         sched = scheduler_ref.get("scheduler")
         for bar in candles:
-            if bar.interval == "15m" and sched is not None:
+            if bar.interval == "1m" and sched is not None:
                 await sched.on_completed_candle(bar)
 
     # 7. Real-time WebSocket StreamManager.
@@ -762,6 +762,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         return signals
 
     interval_stats: dict[datetime, dict[str, Any]] = {}
+    tod_rvol_cache: dict[tuple[date, str], dict[str, Any] | None] = {}
     interval_context: dict[str, Any] = {
         "bucket_start": None,
         "nifty_key": None,
@@ -832,8 +833,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
             return None
         bucket_start = to_ist(candle.timestamp)
         trading_day = bucket_start.date()
-        _flush_intraday_summaries(before=bucket_start)
-        stats = _get_interval_stats(bucket_start)
+        summary_bucket = _align_15m_start(bucket_start, settings.market_open)
+        _flush_intraday_summaries(before=summary_bucket)
+        stats = _get_interval_stats(summary_bucket)
 
         inst = await repository.get_instrument(candle.instrument_key)
         if inst is None:
@@ -874,10 +876,23 @@ async def build_application(settings: Settings) -> ApplicationContext:
         if ban_status["fetched_ok"] and inst.trading_symbol.strip().upper() in ban_status["banned_symbols"]:
             baseline["is_banned"] = True
 
-        if baseline.get("rvol_baseline_volume") is None:
+        cache_key = (trading_day, inst.instrument_key)
+        if cache_key not in tod_rvol_cache:
+            tod_rvol_cache[cache_key] = await repository.get_intraday_volume_baseline(
+                inst.instrument_key, trading_day
+            )
+        tod_row = tod_rvol_cache[cache_key]
+        minute_key = bucket_start.strftime("%H:%M")
+        tod_baseline: float | None = None
+        if tod_row is not None and tod_row.get("is_complete"):
+            tod_baseline = tod_row["cumulative_volume_by_minute"].get(minute_key)
+        if tod_baseline is not None:
+            baseline["tod_rvol_baseline_volume"] = tod_baseline
+        else:
             _inc_counter(stats["degraded_inputs"], "missing_rvol_baseline")
+        baseline["cumulative_volume"] = aggregator.get_cumulative_volume(inst.instrument_key, bucket_start)
 
-        nifty_key, nearest_by_key, nearest_by_symbol = await _get_interval_lookup(bucket_start, trading_day)
+        nifty_key, nearest_by_key, nearest_by_symbol = await _get_interval_lookup(summary_bucket, trading_day)
         index_state, idx_issue = await _build_live_index_state(
             nifty_key, trading_day, bucket_start, aggregator, repository
         )
@@ -899,6 +914,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
         if fut_issue is not None:
             _inc_counter(stats["degraded_inputs"], f"futures_{fut_issue}")
 
+        recent_1m_bars = aggregator.get_recent_1m(
+            inst.instrument_key, limit=settings.intraday_stop_lookback_minutes
+        )
         skip_reasons: list[str] = []
         signal = await intraday_scanner.evaluate_completed_candle(
             instrument=inst,
@@ -907,6 +925,8 @@ async def build_application(settings: Settings) -> ApplicationContext:
             index_state=index_state,
             sector_state=sector_state,
             futures_state=futures_state,
+            recent_1m_bars=recent_1m_bars,
+            current_price=latest_price,
             on_skip=skip_reasons.append,
         )
         stats["evaluated"] += 1

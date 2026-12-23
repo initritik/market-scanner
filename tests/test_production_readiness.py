@@ -321,17 +321,26 @@ async def test_end_to_end_intraday_take_pnl_and_grading(tmp_path: Path) -> None:
         or_data = agg.get_opening_range(inst.instrument_key)
         assert or_data is not None
 
-        emitted_bo = agg.process_tick(Tick(inst.instrument_key, datetime(2026, 12, 21, 9, 44, tzinfo=IST), 106.5, vtt=6000, atp=105.0))
-        emitted_close = agg.process_tick(Tick(inst.instrument_key, datetime(2026, 12, 21, 9, 45, tzinfo=IST), 106.8, vtt=6200, atp=105.1))
-        bar_15m = next(b for b in (*emitted_bo, *emitted_close) if b.interval == "15m")
+        emitted_bo = agg.process_tick(Tick(inst.instrument_key, datetime(2026, 12, 21, 9, 34, tzinfo=IST), 104.3, vtt=6000, atp=103.5))
+        emitted_close = agg.process_tick(Tick(inst.instrument_key, datetime(2026, 12, 21, 9, 35, tzinfo=IST), 104.3, vtt=6200, atp=103.5))
+        bar_1m = next(b for b in emitted_close if b.interval == "1m")
 
         sig = await scanner.evaluate_completed_candle(
             inst,
-            bar_15m,
-            {"orh": or_data["high"], "orl": or_data["low"], "pdh": 104.0, "pdl": 99.0, "rvol_baseline_volume": 1500.0},
+            bar_1m,
+            {
+                "orh": or_data["high"],
+                "orl": or_data["low"],
+                "pdh": 104.0,
+                "pdl": 99.0,
+                "cumulative_volume": 6000.0,
+                "tod_rvol_baseline_volume": 3000.0,
+            },
             {"ltp": 24100.0, "previous_close": 24000.0},
             {"ltp": 52100.0, "previous_close": 52000.0},
             {"ltp": 107.0, "previous_close": 105.0, "oi": 105000, "previous_oi": 100000},
+            recent_1m_bars=agg.get_recent_1m(inst.instrument_key, limit=15),
+            current_price=104.3,
         )
         assert sig is not None
         assert "BULLISH SETUP: HDFCBANK" in format_intraday_alert(sig)

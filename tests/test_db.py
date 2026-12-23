@@ -53,6 +53,7 @@ async def test_initialize_creates_tables_indexes_and_user_version(tmp_path: Path
             "futures_oi_history",
             "daily_controls",
             "fno_ban_status",
+            "intraday_volume_baselines",
             "job_runs",
         }
 
@@ -302,7 +303,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 3
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 4
 
         col_rows = await db.fetch_all("PRAGMA table_info(daily_baselines);")
         columns = {str(r["name"]) for r in col_rows}
@@ -322,7 +323,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
         # Re-initializing is idempotent
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 3
+        assert version_row2 is not None and int(version_row2[0]) == 4
     finally:
         await db.close()
 
@@ -352,7 +353,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 3
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 4
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='fno_ban_status';"
@@ -367,7 +368,56 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
 
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 3
+        assert version_row2 is not None and int(version_row2[0]) == 4
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v3.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for stmt in _V1_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute("ALTER TABLE daily_baselines ADD COLUMN rvol_baseline_volume REAL;")
+        conn.execute(
+            """
+            CREATE TABLE fno_ban_status (
+                trading_day TEXT PRIMARY KEY,
+                fetched_ok INTEGER NOT NULL,
+                banned_symbols_json TEXT NOT NULL DEFAULT '[]',
+                error_message TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO fno_ban_status (trading_day, fetched_ok, banned_symbols_json, updated_at) VALUES (?, ?, ?, ?)",
+            ("2026-12-21", 1, '["IDEA"]', "2026-12-21T08:45:00+05:30"),
+        )
+        conn.execute("PRAGMA user_version = 3;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        version_row = await db.fetch_one("PRAGMA user_version;")
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 4
+
+        table_row = await db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_volume_baselines';"
+        )
+        assert table_row is not None
+
+        ban_row = await db.fetch_one("SELECT banned_symbols_json FROM fno_ban_status WHERE trading_day = ?", ("2026-12-21",))
+        assert ban_row is not None and ban_row["banned_symbols_json"] == '["IDEA"]'
+
+        await db.initialize()
+        version_row2 = await db.fetch_one("PRAGMA user_version;")
+        assert version_row2 is not None and int(version_row2[0]) == 4
     finally:
         await db.close()
 

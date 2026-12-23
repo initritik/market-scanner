@@ -37,8 +37,19 @@ class _BarAccumulator:
     vwap: float | None = None
     oi_open: int | None = None
     oi_close: int | None = None
+    vtt_close: int | None = None
+    cum_vol_fallback: int = 0
 
-    def update(self, price: float, volume_delta: int, atp: float | None, oi: int | None) -> None:
+    def update(
+        self,
+        price: float,
+        volume_delta: int,
+        atp: float | None,
+        oi: int | None,
+        *,
+        vtt: int | None = None,
+        cum_vol_fallback: int = 0,
+    ) -> None:
         if price > self.high:
             self.high = price
         if price < self.low:
@@ -51,6 +62,9 @@ class _BarAccumulator:
             if self.oi_open is None:
                 self.oi_open = oi
             self.oi_close = oi
+        if vtt is not None:
+            self.vtt_close = vtt
+        self.cum_vol_fallback = cum_vol_fallback
 
     def to_candle(self) -> Candle:
         oi_delta = (
@@ -85,6 +99,9 @@ class _InstrumentState:
     previous_close: float | None = None
     last_timestamp: datetime | None = None
     last_vtt: int | None = None
+    vtt_reset_seen: bool = False
+    day_volume_total: int = 0
+    cum_vol_1m: deque[tuple[datetime, int]] = field(default_factory=deque)
     last_trade_date: date | None = None
     current_1m: _BarAccumulator | None = None
     current_15m: _BarAccumulator | None = None
@@ -118,6 +135,7 @@ class CandleAggregator:
             state = _InstrumentState(
                 bars_1m=deque(maxlen=self._max_1m_bars),
                 bars_15m=deque(maxlen=self._max_15m_bars),
+                cum_vol_1m=deque(maxlen=self._max_1m_bars),
             )
             self._states[instrument_key] = state
         return state
@@ -131,6 +149,12 @@ class CandleAggregator:
             return
         candle = bar.to_candle()
         state.bars_1m.append(candle)
+        cum_vol = (
+            bar.vtt_close
+            if (bar.vtt_close is not None and not state.vtt_reset_seen)
+            else bar.cum_vol_fallback
+        )
+        state.cum_vol_1m.append((bar.bucket_start, cum_vol))
         state.last_emitted_1m = bar.bucket_start
         emitted.append(candle)
 
@@ -181,6 +205,9 @@ class CandleAggregator:
             self._finalize_1m(state, emitted)
             self._finalize_15m(state, emitted)
             state.last_vtt = None
+            state.vtt_reset_seen = False
+            state.day_volume_total = 0
+            state.cum_vol_1m.clear()
             state.opening_range = None
             state.latest_oi = None
             state.previous_close = None
@@ -212,11 +239,15 @@ class CandleAggregator:
                 elif tick.vtt < state.last_vtt:
                     # Cumulative counter reset: reset baseline without negative delta.
                     volume_delta = 0
+                    state.vtt_reset_seen = True
                 else:
                     volume_delta = tick.vtt - state.last_vtt
                 state.last_vtt = tick.vtt
             elif tick.volume_delta is not None:
                 volume_delta = tick.volume_delta
+
+        state.day_volume_total += volume_delta
+        vtt_for_bar = tick.vtt if (tick.vtt is not None and not state.vtt_reset_seen) else None
 
         state.latest_price = tick.ltp
         if tick.oi is not None:
@@ -245,9 +276,18 @@ class CandleAggregator:
                 vwap=tick.atp,
                 oi_open=tick.oi,
                 oi_close=tick.oi,
+                vtt_close=vtt_for_bar,
+                cum_vol_fallback=state.day_volume_total,
             )
         elif bucket_1m == state.current_1m.bucket_start:
-            state.current_1m.update(tick.ltp, volume_delta, tick.atp, tick.oi)
+            state.current_1m.update(
+                tick.ltp,
+                volume_delta,
+                tick.atp,
+                tick.oi,
+                vtt=vtt_for_bar,
+                cum_vol_fallback=state.day_volume_total,
+            )
 
         # Roll 15-minute bar if moved into a newer NSE-aligned bucket.
         if state.current_15m is not None and bucket_15m > state.current_15m.bucket_start:
@@ -302,6 +342,33 @@ class CandleAggregator:
         if state is None or not state.bars_15m:
             return None
         return state.bars_15m[-1]
+
+    def get_recent_1m(self, instrument_key: str, limit: int = 15) -> list[Candle]:
+        """Return up to ``limit`` most recent completed 1m candles (oldest to newest)."""
+        if limit <= 0:
+            return []
+        state = self._states.get(instrument_key)
+        if state is None or not state.bars_1m:
+            return []
+        bars = list(state.bars_1m)
+        return bars[-limit:]
+
+    def get_cumulative_volume(
+        self,
+        instrument_key: str,
+        at_timestamp: datetime | None = None,
+    ) -> int | None:
+        """Return cumulative session volume as of completed 1m bar ``at_timestamp`` (or latest)."""
+        state = self._states.get(instrument_key)
+        if state is None or not state.cum_vol_1m:
+            return None
+        if at_timestamp is None:
+            return state.cum_vol_1m[-1][1]
+        target = to_ist(at_timestamp)
+        for ts, vol in reversed(state.cum_vol_1m):
+            if ts == target:
+                return vol
+        return None
 
     def get_recent_15m(self, instrument_key: str, limit: int = 20) -> list[Candle]:
         """Return up to ``limit`` most recent completed 15m candles (oldest to newest)."""

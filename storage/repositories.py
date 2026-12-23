@@ -520,6 +520,93 @@ class ScannerRepository:
         result["is_complete"] = bool(result["is_complete"])
         return result
 
+    async def upsert_intraday_volume_baseline(
+        self,
+        instrument_key: str,
+        trade_date: date | str,
+        cumulative_volume_by_minute: Mapping[str, float | int],
+        *,
+        sessions_used: int,
+        is_complete: bool,
+    ) -> None:
+        """Upsert time-of-day cumulative 1m volume baseline for ``(instrument_key, trade_date)``."""
+        if not isinstance(instrument_key, str) or not instrument_key.strip():
+            raise DataValidationError("instrument_key must be a non-empty string.")
+        if isinstance(trade_date, date) and not isinstance(trade_date, datetime):
+            trade_date_iso = trade_date.isoformat()
+        elif isinstance(trade_date, str) and trade_date.strip():
+            trade_date_iso = date.fromisoformat(trade_date.strip()).isoformat()
+        else:
+            raise DataValidationError("trade_date must be a date or ISO date string.")
+        if isinstance(sessions_used, bool) or not isinstance(sessions_used, int) or sessions_used < 0:
+            raise DataValidationError("sessions_used must be a non-negative integer.")
+        if not isinstance(cumulative_volume_by_minute, Mapping):
+            raise DataValidationError("cumulative_volume_by_minute must be a mapping.")
+
+        normalized_map: dict[str, float] = {}
+        for minute_key, raw_val in cumulative_volume_by_minute.items():
+            val = _validate_finite_number(f"cumulative_volume_by_minute[{minute_key}]", raw_val)
+            if val < 0:
+                raise DataValidationError(f"cumulative_volume_by_minute[{minute_key}] cannot be negative.")
+            normalized_map[str(minute_key)] = val
+
+        payload_json = _serialize_json(normalized_map, field_name="cumulative_volume_by_minute")
+        updated_at_iso = _format_aware_timestamp(now_ist())
+        await self._db.execute(
+            """
+            INSERT INTO intraday_volume_baselines (
+                instrument_key, trade_date, cumulative_volume_json,
+                sessions_used, is_complete, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(instrument_key, trade_date) DO UPDATE SET
+                cumulative_volume_json = excluded.cumulative_volume_json,
+                sessions_used = excluded.sessions_used,
+                is_complete = excluded.is_complete,
+                updated_at = excluded.updated_at
+            """,
+            (
+                instrument_key.strip(),
+                trade_date_iso,
+                payload_json,
+                sessions_used,
+                1 if is_complete else 0,
+                updated_at_iso,
+            ),
+        )
+
+    async def get_intraday_volume_baseline(
+        self,
+        instrument_key: str,
+        trade_date: date | str,
+    ) -> dict[str, Any] | None:
+        """Fetch time-of-day cumulative volume baseline for ``(instrument_key, trade_date)``."""
+        if isinstance(trade_date, date) and not isinstance(trade_date, datetime):
+            trade_date_iso = trade_date.isoformat()
+        elif isinstance(trade_date, str) and trade_date.strip():
+            trade_date_iso = date.fromisoformat(trade_date.strip()).isoformat()
+        else:
+            raise DataValidationError("trade_date must be a date or ISO date string.")
+        row = await self._db.fetch_one(
+            """
+            SELECT instrument_key, trade_date, cumulative_volume_json,
+                   sessions_used, is_complete, updated_at
+            FROM intraday_volume_baselines
+            WHERE instrument_key = ? AND trade_date = ?
+            """,
+            (instrument_key, trade_date_iso),
+        )
+        if row is None:
+            return None
+        parsed = _deserialize_json_dict(row["cumulative_volume_json"])
+        return {
+            "instrument_key": row["instrument_key"],
+            "trade_date": row["trade_date"],
+            "cumulative_volume_by_minute": {str(k): float(v) for k, v in parsed.items()},
+            "sessions_used": int(row["sessions_used"]),
+            "is_complete": bool(row["is_complete"]),
+            "updated_at": row["updated_at"],
+        }
+
     async def insert_signal_if_new(self, signal: Signal) -> tuple[Signal | None, bool]:
         """Insert a signal if its unique alert_key does not already exist.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time as time_mod
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time, timedelta
 from html import unescape
@@ -23,10 +24,11 @@ from data.universe import (
     load_json_settings,
     persist_universe_instruments,
     refresh_nifty50_constituents,
+    refresh_nifty500_constituents,
 )
 from indicators.technicals import (
     DEFAULT_DAILY_HISTORY_SESSIONS,
-    calculate_intraday_rvol_baseline,
+    calculate_tod_cumulative_rvol_baseline,
     compute_daily_baseline,
 )
 from storage.repositories import ScannerRepository
@@ -39,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 _TOKEN_EXPIRY_WARNING_DAYS = 7
 _DAILY_CALENDAR_LOOKBACK_DAYS = int(DEFAULT_DAILY_HISTORY_SESSIONS * 1.55)  # ~387 calendar days
-_RVOL_CALENDAR_LOOKBACK_DAYS = 14
+_MAX_1M_HISTORY_RANGE_DAYS = 27  # 28 inclusive days stays within Upstox V3 1-month limit even in February
 _FUTURES_OI_LOOKBACK_DAYS = 15
 _SYMBOL_RE = re.compile(r"^[A-Z0-9&-]{1,20}$")
 _BAN_DATE_RE = re.compile(r"(\d{1,2}-[A-Z]{3}-\d{4})", re.IGNORECASE)
@@ -269,12 +271,14 @@ async def run_premarket(
     transport: httpx.AsyncBaseTransport | None = None,
     bod_downloader: Callable[..., Awaitable[Path]] | None = None,
     nifty_fetcher: Callable[..., Awaitable[list[dict[str, str]]]] | None = None,
+    nifty500_fetcher: Callable[..., Awaitable[list[dict[str, str]]]] | None = None,
     ban_list_fetcher: Callable[..., Awaitable[list[str]]] | None = None,
     daily_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
     intraday_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
     option_contracts_fetcher: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
 ) -> dict[str, Any]:
     """Execute the full pre-market ingestion pipeline for ``trading_date`` (IST)."""
+    started_mono = time_mod.monotonic()
     effective_date = trading_date or current_trading_date()
     effective_cache = cache_dir or (PROJECT_ROOT / "storage" / "cache")
     effective_cache.mkdir(parents=True, exist_ok=True)
@@ -283,6 +287,7 @@ async def run_premarket(
 
     fetch_bod = bod_downloader or download_nse_bod_file
     fetch_nifty = nifty_fetcher or refresh_nifty50_constituents
+    fetch_nifty500 = nifty500_fetcher or refresh_nifty500_constituents
     fetch_ban = ban_list_fetcher or fetch_nse_fno_ban_list
     fetch_daily = daily_candles_fetcher or get_daily_candles
     fetch_intraday = intraday_candles_fetcher or get_intraday_candles
@@ -294,10 +299,13 @@ async def run_premarket(
         "instrument_count": 0,
         "deactivated_count": 0,
         "baseline_count": 0,
+        "tod_rvol_complete_count": 0,
+        "unmapped_sector_count": 0,
         "banned_symbols": [],
         "token_expired": False,
         "token_expiry_warning": False,
         "fno_enabled": False,
+        "elapsed_seconds": 0.0,
     }
 
     job_id = await repository.start_job("premarket", f"premarket:{effective_date.isoformat()}")
@@ -362,19 +370,38 @@ async def run_premarket(
             cache_path=effective_cache / "ind_nifty50list.csv",
             transport=transport,
         )
+        industry_constituents: list[dict[str, str]] | None = None
+        sector_cfg = universe_config.get("equities", {}).get("sector_classification")
+        if isinstance(sector_cfg, dict) and sector_cfg.get("enabled") and sector_cfg.get("csv_url"):
+            cache_name = str(sector_cfg.get("cache_filename") or "ind_nifty500list.csv")
+            try:
+                industry_constituents = await fetch_nifty500(
+                    str(sector_cfg["csv_url"]),
+                    cache_path=effective_cache / cache_name,
+                    transport=transport,
+                )
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning(
+                    "Nifty 500 industry CSV unavailable (%s); falling back to Nifty 50 industries and symbol overrides.",
+                    exc,
+                )
         universe = build_target_universe(
             bod_instruments,
             nifty_constituents,
             sector_map,
+            industry_constituents=industry_constituents,
             universe_config=universe_config,
             as_of=effective_date,
         )
         instrument_count = await persist_universe_instruments(repository, universe)
+        unmapped_sector_count = len(universe.get("unmapped_sectors", ()))
 
-        # 5. Historical daily candles & 15m RVOL history -> daily_baselines.
+        # 5. Historical daily candles & 1m time-of-day cumulative RVOL baselines.
         history_end = effective_date - timedelta(days=1)
         daily_start = history_end - timedelta(days=_DAILY_CALENDAR_LOOKBACK_DAYS)
-        rvol_start = history_end - timedelta(days=_RVOL_CALENDAR_LOOKBACK_DAYS)
+        rvol_start = history_end - timedelta(days=_MAX_1M_HISTORY_RANGE_DAYS)
+        rvol_lookback_sessions = settings.intraday_rvol_lookback_sessions
+        tod_rvol_complete_count = 0
 
         benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50")).casefold()
         nifty_inst = next(
@@ -423,22 +450,34 @@ async def run_premarket(
                 logger.warning("Daily candle fetch failed for %s: %s", eq.trading_symbol, exc)
                 continue
 
-            rvol_baseline_volume: float | None = None
             try:
-                bars_15m = await fetch_intraday(
-                    rest_client, eq.instrument_key, "minutes", 15, rvol_start, history_end
+                bars_1m = await fetch_intraday(
+                    rest_client, eq.instrument_key, "minutes", 1, rvol_start, history_end
                 )
-                rvol_info = calculate_intraday_rvol_baseline(bars_15m, periods=20, current_candle_complete=True)
+                rvol_info = calculate_tod_cumulative_rvol_baseline(
+                    bars_1m,
+                    sessions=rvol_lookback_sessions,
+                    market_open=settings.market_open,
+                    market_close=settings.market_close,
+                )
+                await repository.upsert_intraday_volume_baseline(
+                    eq.instrument_key,
+                    effective_date,
+                    rvol_info["baseline_by_minute"],
+                    sessions_used=rvol_info["sessions_used"],
+                    is_complete=rvol_info["is_complete"],
+                )
                 if rvol_info["is_complete"]:
-                    rvol_baseline_volume = rvol_info["baseline_volume"]
+                    tod_rvol_complete_count += 1
                 else:
                     logger.info(
-                        "Insufficient 15m RVOL history for %s (%d bars).",
+                        "Insufficient 1m time-of-day RVOL history for %s (%d/%d sessions).",
                         eq.trading_symbol,
-                        rvol_info["bars_used"],
+                        rvol_info["sessions_used"],
+                        rvol_lookback_sessions,
                     )
             except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning("15m RVOL candle fetch failed for %s: %s", eq.trading_symbol, exc)
+                logger.warning("1m RVOL candle fetch failed for %s: %s", eq.trading_symbol, exc)
 
             sector_candles = (
                 sector_candles_cache.get(eq.sector_index_key)
@@ -450,7 +489,7 @@ async def run_premarket(
                 computed,
                 effective_date,
                 instrument_key=eq.instrument_key,
-                rvol_baseline_volume=rvol_baseline_volume,
+                rvol_baseline_volume=None,
             )
             baselines_by_eq_key[eq.instrument_key] = baseline_row
             await repository.upsert_daily_baseline(baseline_row)
@@ -564,20 +603,28 @@ async def run_premarket(
                 error_message=str(exc),
             )
 
+        elapsed_seconds = round(time_mod.monotonic() - started_mono, 2)
         result["instrument_count"] = instrument_count
         result["deactivated_count"] = deactivated_count
         result["baseline_count"] = baseline_count
+        result["tod_rvol_complete_count"] = tod_rvol_complete_count
+        result["unmapped_sector_count"] = unmapped_sector_count
         result["banned_symbols"] = banned_symbols
         result["fno_enabled"] = fno_enabled
+        result["elapsed_seconds"] = elapsed_seconds
 
         # 9. Completion notification.
         summary_msg = (
             f"Pre-market complete ({effective_date.isoformat()}): "
             f"instruments={instrument_count}, baselines={baseline_count}, "
-            f"banned={len(banned_symbols)}, fno_enabled={fno_enabled}."
+            f"tod_rvol_complete={tod_rvol_complete_count}/{baseline_count}, "
+            f"unmapped_sectors={unmapped_sector_count}, "
+            f"banned={len(banned_symbols)}, fno_enabled={fno_enabled}, "
+            f"elapsed={elapsed_seconds:.1f}s."
         )
         if ban_warning:
             summary_msg = f"{summary_msg} {ban_warning}"
+        logger.info(summary_msg)
         await notify(summary_msg)
 
         if job_id is not None:

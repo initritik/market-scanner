@@ -184,40 +184,41 @@ async def test_banned_stock_blocked_in_all_three_scanners_index_unaffected(
         await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _TRADING_DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "is_complete": True})
         await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _TRADING_DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "is_complete": True})
         for eq in (banned_eq, ok_eq):
-            await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _TRADING_DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "rvol_baseline_volume": 1000.0, "is_complete": True})
+            await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _TRADING_DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "is_complete": True})
+            await ctx.repository.upsert_intraday_volume_baseline(eq.instrument_key, _TRADING_DAY, {"09:34": 2000.0}, sessions_used=10, is_complete=True)
 
-        # 1. Intraday: BANNEDCO blocked, OKCO emitted (seed Nifty OR before sending its 09:44 tick).
+        # 1. Intraday: BANNEDCO blocked, OKCO emitted on closed 09:34 1m bar (alert 09:35).
         _seed_or(ctx, nifty.instrument_key, 24050.0, 23950.0)
         ctx.stream_manager._running = True
         ctx.stream_manager._connected = True
         t0915 = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
         t0925 = datetime(2026, 12, 21, 9, 25, tzinfo=IST)
         t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
-        t0944 = datetime(2026, 12, 21, 9, 44, tzinfo=IST)
-        t0945 = datetime(2026, 12, 21, 9, 45, tzinfo=IST)
-        ctx.stream_manager._clock = lambda: t0945
-        ctx.stream_manager._last_tick_ts = t0945
-        ctx.scheduler._clock = lambda: t0945
+        t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+        t0935 = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+        ctx.stream_manager._clock = lambda: t0935
+        ctx.stream_manager._last_tick_ts = t0935
+        ctx.scheduler._clock = lambda: t0935
         for tick in [
-            Tick(nifty.instrument_key, t0944, 24200.0),
-            Tick(bank.instrument_key, t0944, 52200.0),
-            Tick("NSE_FO|NIFTY_FUT", t0944, 24220.0, oi=110_000),
-            Tick("NSE_FO|BANNED_FUT", t0944, 107.0, oi=110_000),
-            Tick("NSE_FO|OK_FUT", t0944, 107.0, oi=110_000),
+            Tick(nifty.instrument_key, t0934, 24200.0),
+            Tick(bank.instrument_key, t0934, 52200.0),
+            Tick("NSE_FO|NIFTY_FUT", t0934, 24220.0, oi=110_000),
+            Tick("NSE_FO|BANNED_FUT", t0934, 107.0, oi=110_000),
+            Tick("NSE_FO|OK_FUT", t0934, 107.0, oi=110_000),
             Tick(banned_eq.instrument_key, t0915, 100.0, atp=100.0, vtt=1000),
             Tick(banned_eq.instrument_key, t0925, 104.0, atp=102.0, vtt=1500),
-            Tick(banned_eq.instrument_key, t0930, 104.0, atp=104.5, vtt=2000),
-            Tick(banned_eq.instrument_key, t0944, 106.5, atp=105.0, vtt=4500),
-            Tick(banned_eq.instrument_key, t0945, 106.8, atp=105.1, vtt=4600),
+            Tick(banned_eq.instrument_key, t0930, 104.0, atp=104.0, vtt=2000),
+            Tick(banned_eq.instrument_key, t0934, 105.2, atp=104.8, vtt=4500),
+            Tick(banned_eq.instrument_key, t0935, 105.2, atp=104.8, vtt=4600),
             Tick(ok_eq.instrument_key, t0915, 100.0, atp=100.0, vtt=1000),
             Tick(ok_eq.instrument_key, t0925, 104.0, atp=102.0, vtt=1500),
-            Tick(ok_eq.instrument_key, t0930, 104.0, atp=104.5, vtt=2000),
-            Tick(ok_eq.instrument_key, t0944, 106.5, atp=105.0, vtt=4500),
-            Tick(ok_eq.instrument_key, t0945, 106.8, atp=105.1, vtt=4600),
+            Tick(ok_eq.instrument_key, t0930, 104.0, atp=104.0, vtt=2000),
+            Tick(ok_eq.instrument_key, t0934, 105.2, atp=104.8, vtt=4500),
+            Tick(ok_eq.instrument_key, t0935, 105.2, atp=104.8, vtt=4600),
         ]:
             emitted = ctx.aggregator.process_tick(tick)
             for bar in emitted:
-                if bar.interval == "15m":
+                if bar.interval == "1m":
                     await ctx.scheduler.on_completed_candle(bar)
         intra_sigs = await ctx.repository.get_signals(_TRADING_DAY, section="INTRADAY")
         assert [s.symbol for s in intra_sigs] == ["OKCO"]
@@ -390,6 +391,9 @@ async def test_premarket_ban_persists_across_restart_and_empty_list_valid(
     async def fake_nifty(url: str, **kwargs: Any) -> list[dict[str, str]]:
         return [{"symbol": "IDEA", "industry": "Telecom", "isin": "INE669E01016"}]
 
+    async def fake_nifty500(url: str, **kwargs: Any) -> list[dict[str, str]]:
+        return [{"symbol": "IDEA", "industry": "Telecom", "isin": "INE669E01016"}]
+
     ban_payload: dict[str, list[str]] = {"symbols": ["IDEA"]}
 
     async def fake_ban(url: str, **kwargs: Any) -> list[str]:
@@ -400,6 +404,7 @@ async def test_premarket_ban_persists_across_restart_and_empty_list_valid(
 
     monkeypatch.setattr(premarket_mod, "download_nse_bod_file", fake_bod)
     monkeypatch.setattr(premarket_mod, "refresh_nifty50_constituents", fake_nifty)
+    monkeypatch.setattr(premarket_mod, "refresh_nifty500_constituents", fake_nifty500)
     monkeypatch.setattr(premarket_mod, "fetch_nse_fno_ban_list", fake_ban)
     monkeypatch.setattr(premarket_mod, "get_option_contracts", fake_contracts)
 

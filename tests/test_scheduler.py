@@ -156,12 +156,14 @@ async def test_squareoff_grading_intraday_event_and_fno_auto_stop(tmp_path: Path
     try:
         scheduler.start()
 
-        # Intraday event dispatch accepts 15m in 09:30-14:45 only
-        bar_1m = Candle("NSE_EQ|X", datetime(2026, 12, 21, 9, 45, tzinfo=IST), "1m", 10, 11, 9, 10, 100)
-        bar_early = Candle("NSE_EQ|X", datetime(2026, 12, 21, 9, 15, tzinfo=IST), "15m", 10, 11, 9, 10, 100)
-        bar_ok = Candle("NSE_EQ|X", datetime(2026, 12, 21, 9, 45, tzinfo=IST), "15m", 10, 11, 9, 10, 100)
-        await scheduler.on_completed_candle(bar_1m)
+        # Intraday event dispatch accepts 1m bars whose alert time (ts + 1m) is in 09:31-14:45
+        bar_15m = Candle("NSE_EQ|X", datetime(2026, 12, 21, 9, 45, tzinfo=IST), "15m", 10, 11, 9, 10, 100)
+        bar_early = Candle("NSE_EQ|X", datetime(2026, 12, 21, 9, 29, tzinfo=IST), "1m", 10, 11, 9, 10, 100)  # alert 09:30
+        bar_late = Candle("NSE_EQ|X", datetime(2026, 12, 21, 14, 45, tzinfo=IST), "1m", 10, 11, 9, 10, 100)  # alert 14:46
+        bar_ok = Candle("NSE_EQ|X", datetime(2026, 12, 21, 9, 34, tzinfo=IST), "1m", 10, 11, 9, 10, 100)     # alert 09:35
+        await scheduler.on_completed_candle(bar_15m)
         await scheduler.on_completed_candle(bar_early)
+        await scheduler.on_completed_candle(bar_late)
         await scheduler.on_completed_candle(bar_ok)
         assert intraday_seen == [bar_ok]
 

@@ -1,11 +1,11 @@
-"""Intraday 15-minute breakout scanner using the 5-factor Trading Sections Architecture."""
+"""Intraday 1-minute breakout scanner using the 5-factor Trading Sections Architecture."""
 
 from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable
-from datetime import time
+from collections.abc import Callable, Sequence
+from datetime import time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
 from uuid import uuid4
@@ -20,8 +20,6 @@ from storage.repositories import ScannerRepository
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TICK_SIZE = 0.05
-_INTRADAY_START = time(9, 30)
-_INTRADAY_END = time(14, 45)
 
 
 def ceil_to_tick(value: float, tick_size: float) -> float:
@@ -114,7 +112,7 @@ def _extract_futures_changes(futures_state: dict[str, Any] | None) -> tuple[floa
 
 
 class IntradayScanner:
-    """Evaluates completed 15-minute candles and persists valid intraday breakout signals."""
+    """Evaluates completed 1-minute candles and persists valid intraday breakout signals."""
 
     def __init__(
         self,
@@ -131,10 +129,10 @@ class IntradayScanner:
         self._feed_is_safe = feed_is_safe
         self._banned_symbols = frozenset(s.strip().upper() for s in (banned_symbols or ()))
 
-    def _is_within_trading_window(self, bar_time: time) -> bool:
-        if bar_time < _INTRADAY_START or bar_time > _INTRADAY_END:
+    def _is_within_trading_window(self, alert_time: time) -> bool:
+        if alert_time < self._settings.intraday_start or alert_time > self._settings.intraday_end:
             return False
-        if self._settings.midday_start <= bar_time < self._settings.midday_end:
+        if self._settings.midday_start <= alert_time < self._settings.midday_end:
             return False
         return True
 
@@ -147,11 +145,13 @@ class IntradayScanner:
         sector_state: dict[str, Any],
         futures_state: dict[str, Any],
         *,
+        recent_1m_bars: Sequence[Candle] | None = None,
+        current_price: float | None = None,
         on_skip: Callable[[str], None] | None = None,
     ) -> Signal | None:
-        """Evaluate a completed 15m candle; persist and return a Signal if triggered."""
+        """Evaluate a completed 1m candle; persist and return a Signal if triggered."""
         # Reject wrong intervals or explicitly incomplete candle/baseline data.
-        if candle.interval != "15m":
+        if candle.interval != "1m":
             return None
         if not isinstance(baseline, dict) or not baseline:
             return None
@@ -162,10 +162,13 @@ class IntradayScanner:
         if self._feed_is_safe is not None and not self._feed_is_safe():
             return None
 
-        ts_ist = to_ist(candle.timestamp)
-        trading_day = ts_ist.date()
-        bar_time = ts_ist.timetz().replace(tzinfo=None)
-        if not self._is_within_trading_window(bar_time):
+        breakout_ts = to_ist(candle.timestamp)
+        alert_ts = breakout_ts + timedelta(minutes=1)
+        if alert_ts.date() != breakout_ts.date():
+            return None
+        trading_day = breakout_ts.date()
+        alert_time = alert_ts.timetz().replace(tzinfo=None)
+        if not self._is_within_trading_window(alert_time):
             return None
 
         symbol_upper = instrument.trading_symbol.strip().upper()
@@ -232,11 +235,14 @@ class IntradayScanner:
         else:
             score_futures_oi = 0
 
-        # 4. Relative volume (+1 / -1 / 0) — NEVER awarded without a directional candidate.
-        rvol_avg_vol = _positive_float(
-            baseline.get("rvol_baseline_volume") or baseline.get("avg_volume_15m_20")
+        # 4. Time-of-day cumulative relative volume (+1 / -1 / 0) — NEVER awarded without a directional candidate.
+        cumulative_volume = _positive_float(baseline.get("cumulative_volume"))
+        tod_rvol_baseline = _positive_float(baseline.get("tod_rvol_baseline_volume"))
+        rvol: float | None = (
+            (cumulative_volume / tod_rvol_baseline)
+            if (cumulative_volume is not None and tod_rvol_baseline is not None)
+            else None
         )
-        rvol: float | None = (candle.volume / rvol_avg_vol) if rvol_avg_vol is not None else None
         directional_bias = score_index_sector + score_orb + score_vwap + score_futures_oi
         if rvol is not None and rvol >= self._settings.rvol_threshold and directional_bias != 0:
             score_rvol = 1 if directional_bias > 0 else -1
@@ -246,22 +252,61 @@ class IntradayScanner:
         total_score = score_index_sector + score_orb + score_vwap + score_rvol + score_futures_oi
         threshold = self._settings.intraday_score_threshold
         if total_score >= threshold:
+            if score_orb != 1:
+                logger.info(
+                    "Skipping intraday BULLISH candidate for %s (score=%d): no OR+PDH breakout close (close=%.2f, orh=%.2f, pdh=%.2f).",
+                    symbol_upper,
+                    total_score,
+                    candle.close,
+                    orh,
+                    pdh,
+                )
+                if on_skip is not None:
+                    on_skip("no_orb_breakout")
+                return None
             direction = Direction.BULLISH
         elif total_score <= -threshold:
+            if score_orb != -1:
+                logger.info(
+                    "Skipping intraday BEARISH candidate for %s (score=%d): no OR+PDL breakdown close (close=%.2f, orl=%.2f, pdl=%.2f).",
+                    symbol_upper,
+                    total_score,
+                    candle.close,
+                    orl,
+                    pdl,
+                )
+                if on_skip is not None:
+                    on_skip("no_orb_breakout")
+                return None
             direction = Direction.BEARISH
         else:
             return None
+
+        # Stop-loss references the low (high for bearish) of the last completed 15m of 1m bars.
+        window_start = breakout_ts - timedelta(minutes=self._settings.intraday_stop_lookback_minutes - 1)
+        stop_window_bars: list[Candle] = []
+        if recent_1m_bars:
+            for bar in recent_1m_bars:
+                if bar.interval != "1m":
+                    continue
+                bar_ts = to_ist(bar.timestamp)
+                if bar_ts.date() == trading_day and window_start <= bar_ts <= breakout_ts:
+                    stop_window_bars.append(bar)
+        if not any(to_ist(b.timestamp) == breakout_ts for b in stop_window_bars):
+            stop_window_bars.append(candle)
+        stop_ref_low = min(b.low for b in stop_window_bars)
+        stop_ref_high = max(b.high for b in stop_window_bars)
 
         tick_size = instrument.tick_size if instrument.tick_size and instrument.tick_size > 0 else _DEFAULT_TICK_SIZE
         tick_dec = Decimal(str(tick_size))
         if direction == Direction.BULLISH:
             entry_price = ceil_to_tick(float(Decimal(str(max(orh, pdh))) + tick_dec), tick_size)
-            stop_loss = floor_to_tick(float(Decimal(str(min(atp, candle.low))) - tick_dec), tick_size)
+            stop_loss = floor_to_tick(float(Decimal(str(min(atp, stop_ref_low))) - tick_dec), tick_size)
             if stop_loss <= 0 or stop_loss >= entry_price:
                 return None
         else:
             entry_price = floor_to_tick(float(Decimal(str(min(orl, pdl))) - tick_dec), tick_size)
-            stop_loss = ceil_to_tick(float(Decimal(str(max(atp, candle.high))) + tick_dec), tick_size)
+            stop_loss = ceil_to_tick(float(Decimal(str(max(atp, stop_ref_high))) + tick_dec), tick_size)
             if entry_price <= 0 or stop_loss <= entry_price:
                 return None
 
@@ -281,6 +326,27 @@ class IntradayScanner:
             )
             if on_skip is not None:
                 on_skip("stop_too_tight")
+            return None
+
+        live_price = _positive_float(current_price) or candle.close
+        risk_dec = abs(Decimal(str(entry_price)) - Decimal(str(stop_loss)))
+        if direction == Direction.BULLISH:
+            distance_from_entry_r = float((Decimal(str(live_price)) - Decimal(str(entry_price))) / risk_dec)
+        else:
+            distance_from_entry_r = float((Decimal(str(entry_price)) - Decimal(str(live_price))) / risk_dec)
+
+        if distance_from_entry_r > self._settings.intraday_max_chase_r:
+            logger.info(
+                "Skipping intraday %s signal for %s: price %.2f is %.2fR beyond entry %.2f (max %.2fR).",
+                direction.value,
+                symbol_upper,
+                live_price,
+                distance_from_entry_r,
+                entry_price,
+                self._settings.intraday_max_chase_r,
+            )
+            if on_skip is not None:
+                on_skip("chase_exceeded")
             return None
 
         target_1 = calculate_target(entry_price, stop_loss, 2.0, direction)
@@ -303,9 +369,14 @@ class IntradayScanner:
             else None
         )
 
-        alert_key = f"{trading_day.isoformat()}:{Section.INTRADAY.value}:{symbol_upper}:15m"
+        # One intraday alert per symbol per day.
+        alert_key = f"{trading_day.isoformat()}:{Section.INTRADAY.value}:{symbol_upper}"
         metadata: dict[str, Any] = {
             "alert_key": alert_key,
+            "alert_time": alert_ts.isoformat(),
+            "breakout_time": breakout_ts.isoformat(),
+            "current_price": live_price,
+            "distance_from_entry_r": round(distance_from_entry_r, 4),
             "orh": orh,
             "orl": orl,
             "pdh": pdh,
@@ -313,6 +384,10 @@ class IntradayScanner:
             "atp": atp,
             "vwap_deviation": vwap_deviation,
             "rvol": rvol,
+            "cumulative_volume": cumulative_volume,
+            "tod_rvol_baseline_volume": tod_rvol_baseline,
+            "stop_lookback_minutes": self._settings.intraday_stop_lookback_minutes,
+            "stop_window_ref": stop_ref_low if direction == Direction.BULLISH else stop_ref_high,
             "futures_oi": fut_oi,
             "futures_price_change": fut_price_change,
             "futures_oi_change": fut_oi_change,
@@ -330,13 +405,13 @@ class IntradayScanner:
 
         signal = Signal(
             id=f"sig-intra-{uuid4().hex}",
-            timestamp=ts_ist,
+            timestamp=alert_ts,
             trading_day=trading_day,
             section=Section.INTRADAY,
             symbol=symbol_upper,
             instrument_key=instrument.instrument_key,
             direction=direction,
-            timeframe="15m",
+            timeframe="1m",
             score=total_score,
             entry_price=entry_price,
             stop_loss=stop_loss,

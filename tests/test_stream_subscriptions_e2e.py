@@ -324,6 +324,7 @@ async def test_premarket_deactivates_expired_and_dropped_protects_open_trades_an
 
         monkeypatch.setattr(premarket_mod, "download_nse_bod_file", fake_bod)
         monkeypatch.setattr(premarket_mod, "refresh_nifty50_constituents", fake_nifty)
+        monkeypatch.setattr(premarket_mod, "refresh_nifty500_constituents", fake_nifty)
         monkeypatch.setattr(premarket_mod, "fetch_nse_fno_ban_list", fake_ban)
         monkeypatch.setattr(premarket_mod, "get_option_contracts", fake_contracts)
 

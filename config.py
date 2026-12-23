@@ -110,6 +110,11 @@ class Settings:
     rvol_threshold: float = 1.5
     vwap_buffer_pct: float = 0.0015
     intraday_min_stop_pct: float = 0.5
+    intraday_max_chase_r: float = 0.3
+    intraday_rvol_lookback_sessions: int = 10
+    intraday_stop_lookback_minutes: int = 15
+    intraday_start: time = time(9, 31)
+    intraday_end: time = time(14, 45)
     midday_start: time = time(11, 30)
     midday_end: time = time(13, 30)
 
@@ -192,6 +197,8 @@ class Settings:
         if self.max_api_retries < 0:
             raise ConfigurationError("max_api_retries cannot be negative.")
 
+        if self.intraday_start >= self.intraday_end:
+            raise ConfigurationError("intraday_start must be earlier than intraday_end.")
         if self.midday_start >= self.midday_end:
             raise ConfigurationError("midday_start must be earlier than midday_end.")
         if self.market_open >= self.market_close:
@@ -206,6 +213,12 @@ class Settings:
             raise ConfigurationError("vwap_buffer_pct must be a non-negative finite number.")
         if not math.isfinite(self.intraday_min_stop_pct) or not (0.0 <= self.intraday_min_stop_pct < 100.0):
             raise ConfigurationError("intraday_min_stop_pct must be within [0, 100).")
+        if not math.isfinite(self.intraday_max_chase_r) or self.intraday_max_chase_r < 0.0:
+            raise ConfigurationError("intraday_max_chase_r must be a non-negative finite number.")
+        if self.intraday_rvol_lookback_sessions < 1:
+            raise ConfigurationError("intraday_rvol_lookback_sessions must be greater than zero.")
+        if self.intraday_stop_lookback_minutes < 1:
+            raise ConfigurationError("intraday_stop_lookback_minutes must be greater than zero.")
 
         if self.swing_score_threshold <= 0:
             raise ConfigurationError("swing_score_threshold must be greater than zero.")
@@ -296,6 +309,11 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         rvol_threshold=_parse_float(env, "RVOL_THRESHOLD", 1.5),
         vwap_buffer_pct=_parse_float(env, "VWAP_BUFFER_PCT", 0.0015),
         intraday_min_stop_pct=_parse_float(env, "INTRADAY_MIN_STOP_PCT", 0.5),
+        intraday_max_chase_r=_parse_float(env, "INTRADAY_MAX_CHASE_R", 0.3),
+        intraday_rvol_lookback_sessions=_parse_int(env, "INTRADAY_RVOL_LOOKBACK_SESSIONS", 10),
+        intraday_stop_lookback_minutes=_parse_int(env, "INTRADAY_STOP_LOOKBACK_MINUTES", 15),
+        intraday_start=_parse_time(env, "INTRADAY_START", time(9, 31)),
+        intraday_end=_parse_time(env, "INTRADAY_END", time(14, 45)),
         midday_start=_parse_time(env, "MIDDAY_START", time(11, 30)),
         midday_end=_parse_time(env, "MIDDAY_END", time(13, 30)),
         # Swing

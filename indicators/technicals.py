@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from common.clock import IST, to_ist
 from common.errors import DataValidationError, InsufficientMarketDataError
 from common.models import Candle
 
@@ -22,6 +23,8 @@ DEFAULT_DAILY_HISTORY_SESSIONS = 250
 MIN_SWING_DAILY_CANDLES = 200
 INTRADAY_RVOL_INTERVAL = "15m"
 INTRADAY_RVOL_LOOKBACK_BARS = 20
+INTRADAY_RVOL_TOD_INTERVAL = "1m"
+INTRADAY_RVOL_TOD_SESSIONS = 10
 
 
 def _validate_period(period: int, name: str = "period") -> int:
@@ -369,6 +372,94 @@ def calculate_intraday_rvol_baseline(
         "baseline_volume": baseline_volume,
         "bars_used": n,
         "required_bars": n,
+        "is_complete": is_complete,
+        "insufficient_data": not is_complete,
+    }
+
+
+def calculate_tod_cumulative_rvol_baseline(
+    candles_1m: Sequence[Candle],
+    *,
+    sessions: int = INTRADAY_RVOL_TOD_SESSIONS,
+    market_open: time = time(9, 15),
+    market_close: time = time(15, 30),
+) -> dict[str, Any]:
+    """Compute average cumulative volume per minute-of-day (HH:MM IST) over the last ``sessions`` days.
+
+    Carries forward each session's running cumulative volume across minutes with
+    no trades so quiet minutes remain comparable. Returns ``is_complete=False``
+    when fewer than ``sessions`` distinct sessions are present.
+    """
+    n = _validate_period(sessions, "sessions")
+    if market_open >= market_close:
+        raise DataValidationError("market_open must be earlier than market_close.")
+
+    if not candles_1m:
+        return {
+            "interval": INTRADAY_RVOL_TOD_INTERVAL,
+            "baseline_by_minute": {},
+            "sessions_used": 0,
+            "required_sessions": n,
+            "is_complete": False,
+            "insufficient_data": True,
+        }
+
+    by_day: dict[date, dict[time, int]] = {}
+    for candle in candles_1m:
+        if candle.interval != INTRADAY_RVOL_TOD_INTERVAL:
+            raise DataValidationError(
+                f"Time-of-day RVOL baseline requires '{INTRADAY_RVOL_TOD_INTERVAL}' candles; got '{candle.interval}'."
+            )
+        ts_ist = to_ist(candle.timestamp)
+        bar_time = ts_ist.timetz().replace(tzinfo=None, second=0, microsecond=0)
+        if bar_time < market_open or bar_time >= market_close:
+            continue
+        by_day.setdefault(ts_ist.date(), {})[bar_time] = int(candle.volume)
+
+    ordered_days = sorted(by_day.keys())
+    if len(ordered_days) < n:
+        return {
+            "interval": INTRADAY_RVOL_TOD_INTERVAL,
+            "baseline_by_minute": {},
+            "sessions_used": len(ordered_days),
+            "required_sessions": n,
+            "is_complete": False,
+            "insufficient_data": True,
+        }
+
+    selected_days = ordered_days[-n:]
+    anchor_date = date(2000, 1, 1)
+    start_dt = datetime.combine(anchor_date, market_open, tzinfo=IST)
+    end_dt = datetime.combine(anchor_date, market_close, tzinfo=IST)
+    minute_slots: list[tuple[time, str]] = []
+    cur = start_dt
+    while cur < end_dt:
+        t_val = cur.timetz().replace(tzinfo=None)
+        minute_slots.append((t_val, t_val.strftime("%H:%M")))
+        cur += timedelta(minutes=1)
+
+    totals = [0.0] * len(minute_slots)
+    for trading_day in selected_days:
+        day_bars = by_day[trading_day]
+        running = 0
+        for idx, (t_val, _label) in enumerate(minute_slots):
+            vol = day_bars.get(t_val)
+            if vol is not None:
+                running += vol
+            totals[idx] += running
+
+    baseline_by_minute: dict[str, float] = {}
+    for idx, (_t_val, label) in enumerate(minute_slots):
+        avg = totals[idx] / n
+        if avg > 0.0:
+            baseline_by_minute[label] = round(avg, 2)
+
+    is_complete = bool(baseline_by_minute)
+    return {
+        "interval": INTRADAY_RVOL_TOD_INTERVAL,
+        "baseline_by_minute": baseline_by_minute,
+        "sessions_used": n,
+        "required_sessions": n,
         "is_complete": is_complete,
         "insufficient_data": not is_complete,
     }

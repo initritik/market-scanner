@@ -75,6 +75,11 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.rvol_threshold == 1.5
     assert settings.vwap_buffer_pct == 0.0015
     assert settings.intraday_min_stop_pct == 0.5
+    assert settings.intraday_max_chase_r == 0.3
+    assert settings.intraday_rvol_lookback_sessions == 10
+    assert settings.intraday_stop_lookback_minutes == 15
+    assert settings.intraday_start == time(9, 31)
+    assert settings.intraday_end == time(14, 45)
     assert settings.midday_start == time(11, 30)
     assert settings.midday_end == time(13, 30)
 
@@ -182,6 +187,10 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("INTRADAY_MIN_STOP_PCT", "-0.1"),
         ("INTRADAY_MIN_STOP_PCT", "100"),
         ("INTRADAY_MIN_STOP_PCT", "105"),
+        ("INTRADAY_MAX_CHASE_R", "-0.1"),
+        ("INTRADAY_RVOL_LOOKBACK_SESSIONS", "0"),
+        ("INTRADAY_STOP_LOOKBACK_MINUTES", "0"),
+        ("INTRADAY_START", "15:00"),
     ],
 )
 def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:
@@ -190,8 +199,9 @@ def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None
 
 
 def test_intraday_min_stop_pct_zero_allowed() -> None:
-    settings = load_settings(_valid_env(INTRADAY_MIN_STOP_PCT="0"))
+    settings = load_settings(_valid_env(INTRADAY_MIN_STOP_PCT="0", INTRADAY_MAX_CHASE_R="0"))
     assert settings.intraday_min_stop_pct == 0.0
+    assert settings.intraday_max_chase_r == 0.0
 
 
 @pytest.mark.parametrize("bad_interval", ["0", "-60", "abc"])

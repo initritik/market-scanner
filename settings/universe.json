@@ -8,6 +8,14 @@
       "csv_url": "https://nsearchives.nseindia.com/content/indices/ind_nifty50list.csv",
       "exchange": "NSE",
       "segment": "NSE_EQ"
+    },
+    "sector_classification": {
+      "enabled": true,
+      "source": "dynamic_csv",
+      "csv_url": "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv",
+      "cache_filename": "ind_nifty500list.csv",
+      "exchange": "NSE",
+      "segment": "NSE_EQ"
     }
   },
   "derivatives": {

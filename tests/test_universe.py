@@ -15,6 +15,7 @@ from data.universe import (
     build_target_universe,
     persist_universe_instruments,
     refresh_nifty50_constituents,
+    refresh_nifty500_constituents,
 )
 from storage.db import Database
 from storage.repositories import ScannerRepository
@@ -192,3 +193,70 @@ async def test_build_target_universe_and_persist(tmp_path: Path) -> None:
         assert hdfc.sector_index_key == "NSE_INDEX|Nifty Bank"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_nifty500_sector_mapping_does_not_expand_universe_and_logs_unmapped(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    csv_500 = """Company Name,Industry,Symbol,Series,ISIN Code
+HDFC Bank Ltd.,Banking,HDFCBANK,EQ,INE040A01034
+Tata Consultancy,Information Technology,TCS,EQ,INE467B01029
+Aarti Industries,Chemicals,AARTIIND,EQ,INE769A01020
+Extra Cash Co,Banking,EXTRACASH,EQ,INE999E01099
+"""
+    cache_path = tmp_path / "ind_nifty500list.csv"
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Type": "text/csv"}, text=csv_500)
+
+    n500 = await refresh_nifty500_constituents(
+        "https://example.com/ind_nifty500list.csv",
+        cache_path=cache_path,
+        transport=httpx.MockTransport(ok_handler),
+    )
+    assert len(n500) == 4
+    assert cache_path.is_file()
+
+    expiry = date(2026, 12, 31)
+    instruments = [
+        Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50"),
+        Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank"),
+        Instrument("NSE_INDEX|Nifty IT", "NSE_INDEX", "INDEX", "NSE", "Nifty IT", "Nifty IT"),
+        Instrument("NSE_EQ|HDFCBANK", "NSE_EQ", "EQ", "NSE", "HDFCBANK", "HDFC Bank", isin="INE040A01034"),
+        Instrument("NSE_EQ|TCS", "NSE_EQ", "EQ", "NSE", "TCS", "TCS", isin="INE467B01029"),
+        Instrument("NSE_EQ|AARTIIND", "NSE_EQ", "EQ", "NSE", "AARTIIND", "Aarti", isin="INE769A01020"),
+        Instrument("NSE_EQ|EXTRACASH", "NSE_EQ", "EQ", "NSE", "EXTRACASH", "Extra", isin="INE999E01099"),
+        Instrument(
+            "NSE_FO|TCS_FUT", "NSE_FO", "FUT", "NSE", "TCS26DECFUT", "TCS",
+            underlying_symbol="TCS", underlying_key="NSE_EQ|TCS", expiry_date=expiry, lot_size=175,
+        ),
+        Instrument(
+            "NSE_FO|AARTI_FUT", "NSE_FO", "FUT", "NSE", "AARTIIND26DECFUT", "AARTIIND",
+            underlying_symbol="AARTIIND", underlying_key="NSE_EQ|AARTIIND", expiry_date=expiry, lot_size=1000,
+        ),
+    ]
+    nifty50 = [{"symbol": "HDFCBANK", "industry": "Banking", "isin": "INE040A01034"}]
+    sector_map = {
+        "industry_to_sector_index": {"Banking": "Nifty Bank", "Information Technology": "Nifty IT"},
+        "fno_symbol_overrides": {},
+    }
+
+    with caplog.at_level(logging.WARNING):
+        universe = build_target_universe(
+            instruments,
+            nifty50,
+            sector_map,
+            industry_constituents=n500,
+            as_of=date(2026, 12, 20),
+        )
+
+    eq_symbols = {inst.trading_symbol for inst in universe["equity_instruments"]}
+    assert eq_symbols == {"HDFCBANK", "TCS", "AARTIIND"}  # EXTRACASH not added!
+    assert universe["sector_mapping"]["TCS"]["sector_index_key"] == "NSE_INDEX|Nifty IT"
+    assert universe["sector_mapping"]["AARTIIND"]["sector"] == "UNKNOWN"
+    assert any("AARTIIND" in rec.message and "Chemicals" in rec.message for rec in caplog.records)
+    assert [u["symbol"] for u in universe["unmapped_sectors"]] == ["AARTIIND"]

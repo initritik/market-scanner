@@ -49,7 +49,8 @@ def test_format_intraday_alert_escaping_and_null_handling() -> None:
 
     assert sig.metadata == before  # formatting never mutates data
     assert "🟢 <b>BULLISH SETUP: M&amp;M</b> (Score: +5/5)" in text
-    assert "Time: 09:45 IST | Sector: Nifty Auto" in text
+    assert "Alert Time: 09:45 IST | Breakout Time: N/A | Sector: Nifty Auto" in text
+    assert "Current Price: N/A (N/A from entry)" in text
     assert "Entry Trigger: <b>₹3,000.50</b>" in text
     assert "VWAP / ATP: ₹2,990.25" in text
     assert "Stop-Loss: ₹2,980.00" in text
@@ -91,12 +92,23 @@ def test_format_intraday_alert_futures_oi_and_position_value() -> None:
     assert "OI Change: 5,000" in text_only_change
     assert "Position Value: ₹98,824.00" in text_only_change
 
-    # Both OI and OI change present -> show both.
+    # Both OI and OI change present -> show both plus timing/chase fields.
     sig_both = Signal(
         **base_kwargs,
-        metadata={"atp": 4480.0, "rvol": 2.0, "futures_oi": 105000, "futures_oi_change": 5000},
+        metadata={
+            "alert_time": "2026-12-21T09:35:00+05:30",
+            "breakout_time": "2026-12-21T09:34:00+05:30",
+            "current_price": 4494.5,
+            "distance_from_entry_r": 0.1524,
+            "atp": 4480.0,
+            "rvol": 2.0,
+            "futures_oi": 105000,
+            "futures_oi_change": 5000,
+        },
     )
     text_both = format_intraday_alert(sig_both)
+    assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in text_both
+    assert "Current Price: ₹4,494.50 (+0.15R from entry)" in text_both
     assert "Futures OI: 1,05,000" in text_both
     assert "OI Change: 5,000" in text_both
     assert "Position Value: ₹98,824.00" in text_both

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -27,8 +27,6 @@ logger = logging.getLogger(__name__)
 
 IST_ZONE = ZoneInfo("Asia/Kolkata")
 _FNO_POLL_STOP_TIME = time(15, 0)
-_INTRADAY_START_TIME = time(9, 30)
-_INTRADAY_END_TIME = time(14, 45)
 
 
 def _default_holiday_checker(cache_dir: Path) -> Callable[[date], Awaitable[bool]]:
@@ -47,7 +45,7 @@ def _default_holiday_checker(cache_dir: Path) -> Callable[[date], Awaitable[bool
 
 
 class ScannerScheduler:
-    """Coordinates scheduled jobs and event-driven 15m intraday scanning in IST."""
+    """Coordinates scheduled jobs and event-driven 1m intraday scanning in IST."""
 
     def __init__(
         self,
@@ -199,12 +197,12 @@ class ScannerScheduler:
             return None
 
     # ------------------------------------------------------------------
-    # Event-driven Intraday Handler (completed 15m candles only)
+    # Event-driven Intraday Handler (completed 1m candles only)
     # ------------------------------------------------------------------
 
     async def on_completed_candle(self, candle: Candle) -> Signal | None:
-        """Dispatch completed 15m candles to IntradayScanner within 09:30-14:45 IST."""
-        if candle.interval != "15m" or self._intraday_candle_handler is None:
+        """Dispatch completed 1m candles to IntradayScanner when alert time is in window."""
+        if candle.interval != "1m" or self._intraday_candle_handler is None:
             return None
         ts_ist = to_ist(candle.timestamp)
         if not is_weekday(ts_ist.date()):
@@ -212,8 +210,11 @@ class ScannerScheduler:
         if await self._holiday_checker(ts_ist.date()):
             return None
 
-        bar_time = ts_ist.timetz().replace(tzinfo=None)
-        if bar_time < _INTRADAY_START_TIME or bar_time > _INTRADAY_END_TIME:
+        alert_ts = ts_ist + timedelta(minutes=1)
+        if alert_ts.date() != ts_ist.date():
+            return None
+        alert_time = alert_ts.timetz().replace(tzinfo=None)
+        if alert_time < self._settings.intraday_start or alert_time > self._settings.intraday_end:
             return None
 
         try:

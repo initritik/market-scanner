@@ -21,6 +21,7 @@ from indicators.technicals import (
     calculate_relative_strength,
     calculate_rsi,
     calculate_sma,
+    calculate_tod_cumulative_rvol_baseline,
     compute_daily_baseline,
 )
 
@@ -254,3 +255,48 @@ def test_intraday_rvol_baseline_uses_15m_and_excludes_incomplete_bar() -> None:
     daily_bar = _make_daily_candles("NSE_EQ|TEST", [100.0])
     with pytest.raises(DataValidationError, match="15m"):
         calculate_intraday_rvol_baseline(daily_bar)
+
+
+def test_tod_cumulative_rvol_baseline_averages_10_sessions_and_carries_forward() -> None:
+    bars_1m: list[Candle] = []
+    # 10 sessions; morning has low volume, afternoon has huge volume.
+    # Omit 09:16 on each session to verify zero-trade minute carry-forward.
+    for day_offset in range(10):
+        day_base = datetime(2026, 12, 1, 9, 15, tzinfo=IST) + timedelta(days=day_offset)
+        vol_scale = day_offset + 1  # mean(1..10) = 5.5
+        for minute_offset, base_vol in ((0, 100), (2, 200), (19, 300), (300, 5000)):
+            bars_1m.append(
+                Candle(
+                    instrument_key="NSE_EQ|TEST",
+                    timestamp=day_base + timedelta(minutes=minute_offset),
+                    interval="1m",
+                    open=100.0,
+                    high=101.0,
+                    low=99.0,
+                    close=100.5,
+                    volume=base_vol * vol_scale,
+                )
+            )
+
+    res = calculate_tod_cumulative_rvol_baseline(bars_1m, sessions=10)
+    assert res["is_complete"] is True
+    assert res["sessions_used"] == 10
+    bmap = res["baseline_by_minute"]
+    assert bmap["09:15"] == pytest.approx(100 * 5.5)
+    assert bmap["09:16"] == pytest.approx(100 * 5.5)  # carried forward across missing bar
+    assert bmap["09:17"] == pytest.approx(300 * 5.5)
+    assert bmap["09:34"] == pytest.approx(600 * 5.5)
+    assert bmap["14:15"] == pytest.approx(5600 * 5.5)
+
+    # Fewer than 10 sessions -> incomplete
+    short_res = calculate_tod_cumulative_rvol_baseline(bars_1m[:-4], sessions=10)
+    assert short_res["is_complete"] is False
+    assert short_res["insufficient_data"] is True
+    assert short_res["sessions_used"] == 9
+    assert short_res["baseline_by_minute"] == {}
+
+    # Rejects 15m candles
+    with pytest.raises(DataValidationError, match="1m"):
+        calculate_tod_cumulative_rvol_baseline(
+            [Candle("NSE_EQ|TEST", datetime(2026, 12, 1, 9, 15, tzinfo=IST), "15m", 100, 101, 99, 100, 500)]
+        )

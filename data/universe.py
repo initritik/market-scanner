@@ -94,18 +94,19 @@ def _load_recent_cache(
     return constituents
 
 
-async def refresh_nifty50_constituents(
+async def refresh_index_constituents_csv(
     url: str,
     *,
+    label: str = "NSE index CSV",
     cache_path: Path | None = None,
     max_cache_age_hours: float = 24.0,
     transport: httpx.AsyncBaseTransport | None = None,
     timeout_seconds: float = 20.0,
     now: datetime | None = None,
 ) -> list[dict[str, str]]:
-    """Fetch Nifty 50 constituents CSV with bounded-age verified cache fallback."""
+    """Fetch an NSE index constituents CSV with bounded-age verified cache fallback."""
     if not isinstance(url, str) or not url.strip():
-        raise DataValidationError("Nifty 50 CSV URL must be a non-empty string.")
+        raise DataValidationError(f"{label} URL must be a non-empty string.")
     if max_cache_age_hours < 0:
         raise DataValidationError("max_cache_age_hours cannot be negative.")
 
@@ -124,14 +125,14 @@ async def refresh_nifty50_constituents(
         ) as client:
             response = await client.get(url.strip())
         if not (200 <= response.status_code < 300):
-            raise UpstoxAPIError(f"Nifty 50 CSV download failed with HTTP {response.status_code}.")
+            raise UpstoxAPIError(f"{label} download failed with HTTP {response.status_code}.")
         if _looks_like_html(response.text, response.headers.get("Content-Type", "")):
-            raise DataValidationError("Nifty 50 CSV endpoint returned HTML instead of CSV.")
+            raise DataValidationError(f"{label} endpoint returned HTML instead of CSV.")
         constituents = _parse_constituents_csv(response.text, url)
     except (httpx.TimeoutException, httpx.TransportError, UpstoxAPIError, DataValidationError) as exc:
         if cache_path is None:
             raise
-        logger.warning("Nifty 50 CSV refresh failed (%s); attempting recent verified cache.", exc)
+        logger.warning("%s refresh failed (%s); attempting recent verified cache.", label, exc)
         return _load_recent_cache(Path(cache_path), max_cache_age_hours, now_utc)
 
     if cache_path is not None:
@@ -142,6 +143,48 @@ async def refresh_nifty50_constituents(
         tmp.replace(dest)
 
     return constituents
+
+
+async def refresh_nifty50_constituents(
+    url: str,
+    *,
+    cache_path: Path | None = None,
+    max_cache_age_hours: float = 24.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_seconds: float = 20.0,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Fetch Nifty 50 constituents CSV with bounded-age verified cache fallback."""
+    return await refresh_index_constituents_csv(
+        url,
+        label="Nifty 50 CSV",
+        cache_path=cache_path,
+        max_cache_age_hours=max_cache_age_hours,
+        transport=transport,
+        timeout_seconds=timeout_seconds,
+        now=now,
+    )
+
+
+async def refresh_nifty500_constituents(
+    url: str,
+    *,
+    cache_path: Path | None = None,
+    max_cache_age_hours: float = 24.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_seconds: float = 20.0,
+    now: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Fetch Nifty 500 constituents CSV for official NSE industry/sector classification."""
+    return await refresh_index_constituents_csv(
+        url,
+        label="Nifty 500 CSV",
+        cache_path=cache_path,
+        max_cache_age_hours=max_cache_age_hours,
+        transport=transport,
+        timeout_seconds=timeout_seconds,
+        now=now,
+    )
 
 
 def load_json_settings(path: Path) -> dict[str, Any]:
@@ -308,6 +351,7 @@ def build_target_universe(
     nifty50_constituents: list[dict[str, str]],
     sector_map: dict[str, Any],
     *,
+    industry_constituents: list[dict[str, str]] | None = None,
     universe_config: dict[str, Any] | None = None,
     max_subscriptions: int | None = None,
     as_of: date | None = None,
@@ -412,14 +456,22 @@ def build_target_universe(
         stock_futures_raw.append(fut)
         fno_underlyings_by_key.setdefault(underlying_eq.instrument_key, underlying_eq)
 
-    # Match Nifty 50 constituents strictly via ISIN.
-    nifty_industry_by_isin: dict[str, str] = {}
+    # Match Nifty 50 constituents strictly via ISIN (defines Nifty 50 membership & stream priority).
+    industry_by_isin: dict[str, str] = {}
+    industry_by_symbol: dict[str, str] = {}
+    for source_list in (industry_constituents or (), nifty50_constituents):
+        for item in source_list:
+            isin = str(item.get("isin", "")).strip().upper()
+            symbol = str(item.get("symbol", "")).strip().upper()
+            industry = str(item.get("industry", "")).strip()
+            if isin and industry:
+                industry_by_isin.setdefault(isin, industry)
+            if symbol and industry:
+                industry_by_symbol.setdefault(symbol, industry)
+
     nifty_equities_by_key: dict[str, Instrument] = {}
     for item in nifty50_constituents:
         isin = str(item.get("isin", "")).strip().upper()
-        industry = str(item.get("industry", "")).strip()
-        if isin:
-            nifty_industry_by_isin[isin] = industry
         matched_eq = eq_by_isin.get(isin)
         if matched_eq is not None:
             nifty_equities_by_key.setdefault(matched_eq.instrument_key, matched_eq)
@@ -431,11 +483,14 @@ def build_target_universe(
     for key, inst in fno_underlyings_by_key.items():
         equity_union_by_key.setdefault(key, inst)
 
-    # Apply sector mapping and enrich Instrument records.
+    # Apply sector mapping and enrich Instrument records; log every unmapped equity.
     sector_mapping: dict[str, dict[str, str | None]] = {}
+    unmapped_sectors: list[dict[str, str | None]] = []
     enriched_equities_by_key: dict[str, Instrument] = {}
-    for key, eq in equity_union_by_key.items():
-        industry = nifty_industry_by_isin.get(eq.isin.upper()) if eq.isin else None
+    for key, eq in sorted(equity_union_by_key.items(), key=lambda pair: pair[1].trading_symbol.upper()):
+        symbol_upper = eq.trading_symbol.strip().upper()
+        isin_upper = eq.isin.strip().upper() if eq.isin else None
+        industry = (industry_by_isin.get(isin_upper) if isin_upper else None) or industry_by_symbol.get(symbol_upper)
         sector_label, sector_index_name, sector_index_key = _resolve_sector(
             eq.trading_symbol,
             industry,
@@ -443,11 +498,30 @@ def build_target_universe(
             symbol_overrides,
             index_by_name,
         )
-        sector_mapping[eq.trading_symbol.upper()] = {
+        sector_mapping[symbol_upper] = {
             "sector": sector_label,
             "sector_index_name": sector_index_name,
             "sector_index_key": sector_index_key,
         }
+        if sector_label == "UNKNOWN" or sector_index_key is None:
+            is_fno = key in fno_underlyings_by_key
+            unmapped_sectors.append(
+                {
+                    "symbol": symbol_upper,
+                    "isin": isin_upper,
+                    "industry": industry,
+                    "sector": sector_label,
+                    "is_fno": "true" if is_fno else "false",
+                }
+            )
+            logger.warning(
+                "Unmapped sector for %s (ISIN=%s, fno=%s, nse_industry=%r, resolved_sector=%s).",
+                symbol_upper,
+                isin_upper or "N/A",
+                is_fno,
+                industry,
+                sector_label,
+            )
         enriched_equities_by_key[key] = dataclasses.replace(
             eq,
             sector=sector_label,
@@ -511,6 +585,7 @@ def build_target_universe(
         "index_instruments": bounded_indices,
         "nearest_futures": bounded_futures,
         "sector_mapping": sector_mapping,
+        "unmapped_sectors": unmapped_sectors,
         "fno_underlyings": enriched_fno_underlyings,
         "option_chain_underlying_keys": option_chain_underlying_keys,
         "subscription_keys": stream_plan["subscription_keys"],

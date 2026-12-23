@@ -136,3 +136,12 @@ def test_bounded_memory_and_recent_15m_limit() -> None:
     assert len(recent_3) == 3
     assert recent_3[0].timestamp < recent_3[1].timestamp < recent_3[2].timestamp
     assert agg.get_recent_15m("NSE_EQ|UNKNOWN") == []
+
+    recent_1m = agg.get_recent_1m(key, limit=5)
+    assert len(recent_1m) == 5
+    assert recent_1m[0].timestamp < recent_1m[-1].timestamp
+    assert agg.get_recent_1m("NSE_EQ|UNKNOWN") == []
+    # 149 completed 1m bars at vtt = m*10 -> last completed bar (m=148) has cum vol 1480
+    assert agg.get_cumulative_volume(key, recent_1m[-1].timestamp) == 1480
+    assert agg.get_cumulative_volume(key) == 1480
+    assert agg.get_cumulative_volume("NSE_EQ|UNKNOWN") is None

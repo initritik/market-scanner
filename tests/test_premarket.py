@@ -122,21 +122,24 @@ def _synthetic_daily_candles(key: str, count: int, *, with_oi: bool = False) -> 
     return candles
 
 
-def _synthetic_15m_candles(key: str, count: int = 25) -> list[Candle]:
-    start = datetime(2026, 12, 18, 9, 15, tzinfo=IST)
-    return [
-        Candle(
-            instrument_key=key,
-            timestamp=start + timedelta(minutes=15 * i),
-            interval="15m",
-            open=100.0,
-            high=101.0,
-            low=99.0,
-            close=100.5,
-            volume=1500,
-        )
-        for i in range(count)
-    ]
+def _synthetic_1m_candles(key: str, sessions: int = 10, vol_per_min: int = 100) -> list[Candle]:
+    bars: list[Candle] = []
+    for d in range(sessions):
+        start = datetime(2026, 12, 7 + d, 9, 15, tzinfo=IST)
+        for m in range(25):
+            bars.append(
+                Candle(
+                    instrument_key=key,
+                    timestamp=start + timedelta(minutes=m),
+                    interval="1m",
+                    open=100.0,
+                    high=101.0,
+                    low=99.0,
+                    close=100.5,
+                    volume=vol_per_min,
+                )
+            )
+    return bars
 
 
 @pytest.mark.asyncio
@@ -168,8 +171,14 @@ async def test_premarket_happy_path_and_token_warning(tmp_path: Path) -> None:
             return _synthetic_daily_candles(key, 5, with_oi=True)
         return _synthetic_daily_candles(key, 220)
 
+    intraday_calls: list[tuple[str, int, date, date]] = []
+
     async def fake_intraday(client, key: str, unit, interval, start, end) -> list[Candle]:
-        return _synthetic_15m_candles(key, 25)
+        intraday_calls.append((unit, interval, start, end))
+        return _synthetic_1m_candles(key, sessions=10, vol_per_min=100)
+
+    async def fake_nifty500(url: str, **kwargs: Any) -> list[dict[str, str]]:
+        return [{"symbol": "HDFCBANK", "industry": "Banking", "isin": "INE040A01034"}]
 
     async def fake_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
         return [
@@ -197,6 +206,7 @@ async def test_premarket_happy_path_and_token_warning(tmp_path: Path) -> None:
                 cache_dir=tmp_path / "cache",
                 bod_downloader=fake_bod,
                 nifty_fetcher=fake_nifty,
+                nifty500_fetcher=fake_nifty500,
                 ban_list_fetcher=fake_ban,
                 daily_candles_fetcher=fake_daily,
                 intraday_candles_fetcher=fake_intraday,
@@ -207,18 +217,33 @@ async def test_premarket_happy_path_and_token_warning(tmp_path: Path) -> None:
         assert result["market_open"] is True
         assert result["instrument_count"] == 5  # 2 indices + 1 eq + 1 fut + 1 discovered option
         assert result["baseline_count"] == 1
+        assert result["tod_rvol_complete_count"] == 1
+        assert result["unmapped_sector_count"] == 0
+        assert result["elapsed_seconds"] >= 0.0
         assert result["banned_symbols"] == ["BANDHANBNK", "IDEA"]
         assert result["token_expired"] is False
         assert result["token_expiry_warning"] is True
         assert result["fno_enabled"] is True
 
-        # Verify baseline saved under trading_day (session used) with previous_futures_oi and complete RVOL
+        # Verify 1m fetch respects Upstox V3 1-month limit (<= 27 calendar day span = 28 inclusive days)
+        assert intraday_calls == [("minutes", 1, date(2026, 11, 23), date(2026, 12, 20))]
+        assert (intraday_calls[0][3] - intraday_calls[0][2]).days == 27
+
+        # Verify baseline saved under trading_day with previous_futures_oi and time-of-day 1m RVOL baseline
         baseline = await repo.get_daily_baseline("NSE_EQ|HDFCBANK", trading_day)
         assert baseline is not None
         assert baseline["is_complete"] is True
         assert baseline["previous_futures_oi"] == 52_000
-        assert baseline["rvol_baseline_volume"] == pytest.approx(1500.0)
+        assert baseline["rvol_baseline_volume"] is None
         assert await repo.get_daily_baseline("NSE_EQ|HDFCBANK", date(2026, 8, 8)) is None
+
+        tod_bl = await repo.get_intraday_volume_baseline("NSE_EQ|HDFCBANK", trading_day)
+        assert tod_bl is not None
+        assert tod_bl["is_complete"] is True
+        assert tod_bl["sessions_used"] == 10
+        assert tod_bl["cumulative_volume_by_minute"]["09:15"] == pytest.approx(100.0)
+        assert tod_bl["cumulative_volume_by_minute"]["09:34"] == pytest.approx(2000.0)
+        assert any("elapsed=" in m for m in messages)
 
         # Verify index baselines persisted for Nifty 50 and sector index
         nifty_bl = await repo.get_daily_baseline("NSE_INDEX|Nifty 50", trading_day)
@@ -349,7 +374,10 @@ async def test_premarket_partial_history_and_corrupt_bod(tmp_path: Path) -> None
         return _synthetic_daily_candles(key, 50)
 
     async def fake_intraday(client, key: str, unit, interval, start, end) -> list[Candle]:
-        return _synthetic_15m_candles(key, 10)
+        return _synthetic_1m_candles(key, sessions=5, vol_per_min=100)
+
+    async def fake_nifty500_fail(url: str, **kwargs: Any) -> list[dict[str, str]]:
+        raise DataValidationError("nifty 500 unavailable")
 
     async def fake_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
         return []
@@ -368,18 +396,22 @@ async def test_premarket_partial_history_and_corrupt_bod(tmp_path: Path) -> None
                 cache_dir=tmp_path / "cache_partial",
                 bod_downloader=fake_bod,
                 nifty_fetcher=fake_nifty,
+                nifty500_fetcher=fake_nifty500_fail,
                 ban_list_fetcher=empty_ban,
                 daily_candles_fetcher=short_daily,
                 intraday_candles_fetcher=fake_intraday,
                 option_contracts_fetcher=fake_contracts,
             )
         assert result["baseline_count"] == 1
+        assert result["tod_rvol_complete_count"] == 0
         assert result["fno_enabled"] is True
         row = await repo.get_daily_baseline("NSE_EQ|HDFCBANK", trading_day)
         assert row is not None
         assert row["is_complete"] is False
         assert row["sma200"] is None
         assert row["rvol_baseline_volume"] is None
+        tod_bl = await repo.get_intraday_volume_baseline("NSE_EQ|HDFCBANK", trading_day)
+        assert tod_bl is not None and tod_bl["is_complete"] is False and tod_bl["sessions_used"] == 5
 
         # Corrupted BOD file aborts pipeline and notifies failure
         async def corrupt_bod(dest: Path, **kwargs: Any) -> Path:
@@ -436,7 +468,10 @@ async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: P
         return _synthetic_daily_candles(key, 210)
 
     async def fake_intraday(client, key: str, unit, interval, start, end) -> list[Candle]:
-        return _synthetic_15m_candles(key, 25)
+        return _synthetic_1m_candles(key, sessions=10, vol_per_min=100)
+
+    async def fake_nifty500(url: str, **kwargs: Any) -> list[dict[str, str]]:
+        return [{"symbol": "HDFCBANK", "industry": "Banking", "isin": "INE040A01034"}]
 
     async def fake_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
         return []
@@ -453,6 +488,7 @@ async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: P
                 transport=httpx.MockTransport(forbidden_handler),
                 bod_downloader=fake_bod,
                 nifty_fetcher=fake_nifty,
+                nifty500_fetcher=fake_nifty500,
                 daily_candles_fetcher=fake_daily,
                 intraday_candles_fetcher=fake_intraday,
                 option_contracts_fetcher=fake_contracts,
@@ -583,7 +619,10 @@ async def test_premarket_overwrites_stale_paise_tick_sizes_and_rerun_does_not_do
         return _synthetic_daily_candles(key, 220, with_oi=key.startswith("NSE_FO|"))
 
     async def fake_intraday(client, key: str, unit, interval, start, end) -> list[Candle]:
-        return _synthetic_15m_candles(key, 25)
+        return _synthetic_1m_candles(key, sessions=10, vol_per_min=100)
+
+    async def fake_nifty500(url: str, **kwargs: Any) -> list[dict[str, str]]:
+        return [{"symbol": "HDFCBANK", "industry": "Banking", "isin": "INE040A01034"}]
 
     async def fake_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
         return [
@@ -612,6 +651,7 @@ async def test_premarket_overwrites_stale_paise_tick_sizes_and_rerun_does_not_do
                     cache_dir=cache_dir,
                     bod_downloader=fake_bod,
                     nifty_fetcher=fake_nifty,
+                    nifty500_fetcher=fake_nifty500,
                     ban_list_fetcher=fake_ban,
                     daily_candles_fetcher=fake_daily,
                     intraday_candles_fetcher=fake_intraday,

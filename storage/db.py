@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -193,10 +193,28 @@ async def _migrate_v3(conn: aiosqlite.Connection) -> None:
     )
 
 
+async def _migrate_v4(conn: aiosqlite.Connection) -> None:
+    """Add intraday_volume_baselines table for time-of-day cumulative RVOL."""
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS intraday_volume_baselines (
+            instrument_key TEXT NOT NULL,
+            trade_date TEXT NOT NULL,
+            cumulative_volume_json TEXT NOT NULL,
+            sessions_used INTEGER NOT NULL,
+            is_complete INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (instrument_key, trade_date)
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
+    (4, _migrate_v4),
 )
 
 

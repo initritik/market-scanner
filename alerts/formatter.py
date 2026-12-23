@@ -134,14 +134,27 @@ def _clamp_for_single_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_
     return text[: max_length - len(suffix)] + suffix
 
 
+def _fmt_hhmm_ist(value: Any) -> str:
+    if value is None:
+        return _UNAVAILABLE
+    if isinstance(value, str) and value.strip():
+        try:
+            dt_ist = to_ist(parse_exchange_timestamp(value.strip()))
+            return dt_ist.strftime("%H:%M IST")
+        except Exception:
+            return _UNAVAILABLE
+    return _UNAVAILABLE
+
+
 def format_intraday_alert(signal: Signal) -> str:
     """Format an Intraday signal into a Telegram HTML alert."""
     meta = signal.metadata
     is_bullish = signal.direction == Direction.BULLISH
     icon = "🟢" if is_bullish else "🔴"
     label = "BULLISH SETUP" if is_bullish else "BEARISH SETUP"
-    ts_ist = to_ist(signal.timestamp)
-    time_str = ts_ist.strftime("%H:%M IST")
+    alert_time_raw = meta.get("alert_time")
+    alert_time_str = _fmt_hhmm_ist(alert_time_raw) if alert_time_raw else to_ist(signal.timestamp).strftime("%H:%M IST")
+    breakout_time_str = _fmt_hhmm_ist(meta.get("breakout_time"))
 
     sector_conc = meta.get("sector_concentration")
     sector_name = (
@@ -167,10 +180,14 @@ def format_intraday_alert(signal: Signal) -> str:
     # Omit "Futures OI: N/A" when OI change is known (e.g., older signals or callers supplying only oi_change).
     show_futures_oi_line = _is_finite(futures_oi) or not _is_finite(futures_oi_change)
 
+    dist_r_val = meta.get("distance_from_entry_r")
+    dist_r_str = _fmt_signed_num(dist_r_val, 2, "R")
+
     lines = [
         f"{icon} <b>{label}: {_esc(signal.symbol)}</b> (Score: {_fmt_score(signal.score)})",
-        f"Time: {_esc(time_str)} | Sector: {_esc(sector_name)}",
+        f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)} | Sector: {_esc(sector_name)}",
         "",
+        f"Current Price: {_fmt_inr(meta.get('current_price'))} ({dist_r_str} from entry)",
         f"Entry Trigger: <b>{_fmt_inr(signal.entry_price)}</b>",
         f"VWAP / ATP: {_fmt_inr(meta.get('atp'))}",
         f"Stop-Loss: {_fmt_inr(signal.stop_loss)}",
