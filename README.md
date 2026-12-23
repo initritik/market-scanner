@@ -21,9 +21,9 @@ Automated Indian stock-market scanner built on Python `>=3.11`, Upstox market da
 ## Scanner Modules
 
 1. **Intraday Scanner (`scanners/intraday.py`)**
-   - Evaluates completed `15m` candles within `09:30–14:45 IST` (midday break `11:30–13:30 IST` muted).
-   - 5-factor score (`-5` to `+5`, triggers at `>= +4` / `<= -4`): index & sector alignment, `09:15–09:30` ORH/ORL + PDH/PDL breakout, VWAP/ATP proxy deviation (`>= 0.15%`), `15m` RVOL (`>= 1.5x` vs. previous 20 completed bars), and futures OI buildup.
-   - `Decimal` tick-rounded entry/stop-loss, `target_1 = 2R`, `target_2 = None`, floored sizing via `INTRADAY_RISK_INR`.
+   - Fixed `09:15–09:30 IST` opening range; evaluates closed `1m` candles within `09:31–14:45 IST` (midday pause `11:30–13:30 IST` muted; one alert per symbol per day).
+   - 5-factor score (`-5` to `+5`, triggers at `>= +4` / `<= -4`): index & sector alignment (Nifty 500 CSV + overrides), mandatory `09:15–09:30` ORH/ORL + PDH/PDL breakout close, VWAP/ATP proxy deviation (`>= 0.15%`), time-of-day cumulative RVOL (`>= 1.5x` vs. last `10` sessions), and futures OI buildup.
+   - `Decimal` tick-rounded entry/stop-loss (rolling 15m of `1m` bars), minimum stop distance (`INTRADAY_MIN_STOP_PCT`), chase guard (`INTRADAY_MAX_CHASE_R`), `target_1 = 2R`, `target_2 = None`, sized via `INTRADAY_RISK_INR` capped by `INTRADAY_MAX_POSITION_VALUE_INR`.
    - Suppressed on stale WebSocket feed, F&O ban, daily drawdown lockout, `mute_all`, or symbol mute.
 
 2. **Swing Scanner (`scanners/swing.py`)**
@@ -42,19 +42,22 @@ Automated Indian stock-market scanner built on Python `>=3.11`, Upstox market da
 | Time (IST) | Job / Event | Responsibility |
 | :--- | :--- | :--- |
 | `08:30` | EventBridge EC2 Start | Starts EC2 instance (optional CloudFormation schedule) |
-| `08:45` | `PREMARKET_INGESTION` | Checks token expiry, NSE holidays, BOD `NSE.json.gz`, Nifty 50 CSV, daily/15m baselines, futures OI, option contracts, and NSE F&O ban list |
-| `09:15` | `START_WEBSOCKET_STREAM` | Starts `MarketDataStreamerV3` (`full` mode) and heartbeat monitor |
+| `08:45` | `PREMARKET_INGESTION` | Checks token expiry, NSE holidays, BOD `NSE.json.gz`, Nifty 50 / Nifty 500 CSVs, daily & 1m time-of-day RVOL baselines, futures OI, option contracts, and NSE F&O ban list |
+| `09:10` | `START_WEBSOCKET_STREAM` | Starts `MarketDataStreamerV3` (`full` mode) and heartbeat monitor (pre-open ticks excluded from bars/OR) |
+| `09:12` | `READINESS_CHECK` | Sends one Telegram readiness message (token days left, premarket status, ban list, baseline count, stream status, issues) |
 | `09:20` | `START_FNO_POLLING` | Launches non-overlapping F&O polling loop (auto-stops at `15:00`) |
 | `09:25` | `SWING_GAP_INVALIDATION` | Checks pending swing triggers against opening prices |
-| `09:30–14:45` | `INTRADAY_SCANNER` | Event-driven on completed `15m` candles from `CandleAggregator` (`11:30–13:30` muted) |
+| `09:31–14:45` | `INTRADAY_SCANNER` | Event-driven on clock-closed `1m` candles via decoupled ingestion/eval/alert queues (`11:30–13:30` muted) |
 | `15:05` | `MIS_SQUAREOFF_REMINDER` | Sends Telegram reminder for open Intraday MIS and F&O positions |
-| `15:30` | `STOP_MARKET_STREAM` | Stops F&O polling and disconnects WebSocket stream |
+| `15:15` | Grading Cutoff | Intraday grading exits untriggered (`NOT_TRIGGERED`) or open (`EXPIRED`) signals at `15:15` net of slippage/charges |
+| `15:30` | `STOP_MARKET_STREAM` | Stops F&O polling, disconnects WebSocket stream, and drains queues |
 | `15:45` | `SWING_EOD_SCAN` | Evaluates daily candles for 2–15 session swing watchlist |
-| `15:50` | `DAILY_SIGNAL_GRADING_AND_REPORT` | Grades Intraday/Swing/F&O outcomes and sends daily summary |
+| `15:50` | `DAILY_SIGNAL_GRADING_AND_REPORT` | Grades Intraday/Swing/F&O outcomes and sends daily + 30-day score/15m split summary |
+| `15:55` | `DAILY_DATABASE_BACKUP` | Creates a verified hot SQLite backup (`sqlite3.Connection.backup`), keeps `7` copies, warns if disk free space is low |
 | `16:25` | `FINAL_DATABASE_CHECKPOINT` | Checkpoints SQLite WAL before shutdown |
 | `16:30` | EventBridge EC2 Stop | Triggers OS `SIGTERM` for graceful shutdown |
 
-All market jobs skip weekends and NSE trading holidays fetched from `GET /v2/market/holidays` and use deterministic `job_runs` keys to prevent duplicate execution.
+All market jobs skip weekends and NSE trading holidays fetched from `GET /v2/market/holidays`, use deterministic `job_runs` keys to prevent duplicate completed runs, recover overdue jobs in dependency order on mid-day startup/restart (`jobs/recovery.py`), and send deduplicated Telegram failure/crash-restart alerts.
 
 ## Manual Zerodha Execution Boundary
 
@@ -186,6 +189,42 @@ On Linux/macOS, activate with `source .venv/bin/activate` and copy with `cp .env
 ### Key `.env` Variables
 
 See [`.env.example`](.env.example) for the complete template. In production on EC2, also set `LOG_PATH=/var/log/market-scanner/scanner.log` (locally it defaults to `logs/scanner.log`). `DATABASE_PATH` defaults to `storage/scanner.db` relative to the project root.
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `INTRADAY_MAX_POSITION_VALUE_INR` | `100000` | Caps intraday position notional value |
+| `INTRADAY_MIN_STOP_PCT` | `0.5` | Skips intraday signals with stops tighter than this % |
+| `INTRADAY_MAX_CHASE_R` | `0.3` | Skips intraday signals already more than this R past entry |
+| `INTRADAY_RVOL_LOOKBACK_SESSIONS` | `10` | Prior sessions averaged for time-of-day cumulative RVOL |
+| `INTRADAY_STOP_LOOKBACK_MINUTES` | `15` | Completed `1m` bars used for intraday stop-loss reference |
+| `INTRADAY_START` / `INTRADAY_END` | `09:31` / `14:45` | Active intraday alert window (IST) |
+| `MIDDAY_START` / `MIDDAY_END` | `11:30` / `13:30` | Midday pause window (IST) |
+| `INTRADAY_SQUAREOFF_TIME` | `15:15` | Grading exit cutoff for untriggered/open intraday signals |
+| `INTRADAY_SLIPPAGE_BPS_PER_SIDE` | `5.0` | Adverse slippage estimate per side (bps) for net R / INR |
+| `INTRADAY_CHARGES_BPS_ROUND_TRIP` | `10.0` | Estimated round-trip brokerage & statutory charges (bps) |
+| `STREAM_START_TIME` | `09:10` | WebSocket connect time (pre-open ticks excluded from bars/OR) |
+| `CANDLE_CLOSE_GRACE_SECONDS` | `2.0` | Clock-close grace after each minute/15m boundary |
+| `INTRADAY_MAX_ALERT_AGE_SECONDS` | `60` | Drops intraday entry alerts older than this before sending |
+| `TELEGRAM_SEND_RETRIES` / `TELEGRAM_RETRY_BASE_SECONDS` | `3` / `0.5` | Outbound Telegram retry attempts & exponential backoff base |
+| `STREAM_QUEUE_SIZE` / `EVAL_QUEUE_SIZE` / `ALERT_QUEUE_SIZE` | `10000` / `10000` / `2000` | Bounded queue sizes separating ingestion, eval, and Telegram |
+| `CRASH_ALERT_COOLDOWN_SECONDS` | `900` | Suppresses repeated crash-restart alerts during crash loops |
+| `BACKUP_DIR` | `<db_dir>/backups` | Directory for daily hot SQLite backups |
+| `BACKUP_RETENTION_COUNT` | `7` | Number of daily SQLite backup copies to keep |
+| `MIN_FREE_DISK_MB` | `500` | Free disk threshold below which backup warns on Telegram |
+
+### Utility Tools
+
+- `tools/replay.py` — Zero-lookahead replay of past trading days from Upstox `1m` history through the live `IntradayScanner` and `SignalGrader` into a separate DB (sends nothing, prints limitations).
+- `tools/invalidate_wrong_price_signals.py` — Dry-run by default; `--apply` marks legacy wrong-tick-size signals `INVALIDATED` without altering `active_trades`.
+- `tools/check_memory.py` — Inspects Linux `/proc` RSS/swap usage.
+
+### Daily Checklist
+
+- **08:45–09:12 IST (Pre-open):** Check the `09:12` Telegram `READINESS CHECK` for token days left (`> 7`), `Premarket Status: COMPLETED`, `F&O Ban List: OK`, non-zero `Daily Baselines`, and `Stream Connected: True`. Fix any listed issue before `09:30`.
+- **09:31–14:45 IST (Market Hours):** Confirm any `TAKE` / `MUTE` actions promptly; verify all levels, quantities, and margins manually on Kite before placing orders.
+- **15:05–15:15 IST (Square-off):** Close open Intraday MIS positions manually on Kite after the `15:05` reminder.
+- **15:50–16:00 IST (Post-close):** Review the `15:50` daily + 30-day Telegram summary (triggered, win rate, avg R, total net R by score/time), confirm `15:55` backup had no low-disk warning, and check any job-failure or crash-restart alerts in logs.
+- **Weekly:** Verify backups exist in `BACKUP_DIR` (`PRAGMA integrity_check`), check free disk space, and renew the Upstox token manually whenever `<= 7` days remain.
 
 ## Manual Kite Trading Instructions
 

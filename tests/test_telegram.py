@@ -247,6 +247,7 @@ async def test_take_equity_and_fno_conversations_and_mute(tmp_path: Path) -> Non
         stream_manager=stream,  # type: ignore[arg-type]
         application=app,  # type: ignore[arg-type]
         trading_day_provider=lambda: trading_day,
+        clock=lambda: datetime(2026, 12, 21, 10, 0, tzinfo=IST),
     )
     try:
         eq_sig = _equity_signal()
@@ -327,6 +328,7 @@ async def test_commands_and_close_trade_drawdown_lock(tmp_path: Path) -> None:
         status_provider=lambda: {"upstox_auth_status": "OK", "premarket_status": "DONE"},
         application=app,  # type: ignore[arg-type]
         trading_day_provider=lambda: trading_day,
+        clock=lambda: datetime(2026, 12, 21, 10, 0, tzinfo=IST),
     )
     try:
         sig = _equity_signal("sig-cmd-1", "INFY", "IT")

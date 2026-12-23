@@ -84,7 +84,7 @@ async def test_build_application_wires_all_components(tmp_path: Path) -> None:
         assert isinstance(ctx, ApplicationContext)
         assert settings.database_path.is_file()
         assert (settings.database_path.parent / "cache").is_dir()
-        assert len(ctx.scheduler.get_registered_job_ids()) == 9
+        assert len(ctx.scheduler.get_registered_job_ids()) == 11
         assert ctx.telegram_bot._stream_manager is ctx.stream_manager
         assert ctx.telegram_bot._status_provider is not None
         initial_status = ctx.telegram_bot._status_provider()

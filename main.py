@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -28,6 +30,7 @@ from risk.portfolio import PortfolioRiskManager
 from scanners.fno import FNOScanner
 from scanners.intraday import IntradayScanner
 from scanners.swing import SwingScanner
+from storage.backup import backup_database
 from storage.db import Database
 from storage.repositories import ScannerRepository
 from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
@@ -38,6 +41,80 @@ from upstox.stream_manager import StreamManager
 
 logger = logging.getLogger(__name__)
 _MAX_FUTURES_OI_AGE_DAYS = 7
+
+
+def _process_state_path(settings: Settings) -> Path:
+    return settings.database_path.parent / ".runtime_state.json"
+
+
+def _load_process_state(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_process_state(path: Path, payload: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("Failed to persist process state marker: %s", redact_secrets(str(exc)))
+
+
+def format_readiness_message(
+    *,
+    trading_day: date,
+    token_days_left: int,
+    token_expired: bool,
+    premarket_status: str,
+    ban_status: dict[str, Any],
+    baseline_count: int,
+    stream_connected: bool,
+) -> str:
+    """Format the 09:12 IST trading-day readiness summary (never includes tokens)."""
+    issues: list[str] = []
+    if token_expired:
+        issues.append(f"Upstox token expired ({token_days_left} days left); renew manually.")
+    elif token_days_left <= 7:
+        issues.append(f"Upstox token expires soon ({token_days_left} day(s) left).")
+
+    if premarket_status != "COMPLETED":
+        issues.append(f"Premarket status is {premarket_status} (expected COMPLETED).")
+
+    ban_label = str(ban_status.get("status") or "MISSING")
+    if not ban_status.get("fetched_ok"):
+        issues.append(f"F&O ban list unavailable ({ban_label}); stock F&O signals disabled.")
+        ban_text = f"{ban_label} (unverified)"
+    else:
+        ban_text = f"OK ({int(ban_status.get('count', 0))} banned)"
+
+    if baseline_count <= 0:
+        issues.append("No daily baselines stored for today.")
+
+    if not stream_connected:
+        issues.append("WebSocket stream is NOT connected.")
+
+    lines = [
+        f"READINESS CHECK ({trading_day.isoformat()} 09:12 IST)",
+        f"Token Days Left: {token_days_left}",
+        f"Premarket Status: {premarket_status}",
+        f"F&O Ban List: {ban_text}",
+        f"Daily Baselines: {baseline_count}",
+        f"Stream Connected: {stream_connected}",
+    ]
+    if issues:
+        lines.append("ISSUES:")
+        for issue in issues:
+            lines.append(f"- {issue}")
+    else:
+        lines.append("Status: OK — all checks passed.")
+    return "\n".join(lines)
 
 
 @dataclass
@@ -1249,7 +1326,80 @@ async def build_application(settings: Settings) -> ApplicationContext:
             "auth_expired": auth_expired,
         }
 
+    async def _readiness_check_job() -> dict[str, Any]:
+        trading_day = _today()
+        token_expired, _token_warning, days_left = _check_token_status(settings, trading_day)
+        pm_sched = await repository.get_job_status(f"PREMARKET_INGESTION:{trading_day.isoformat()}")
+        pm_inner = await repository.get_job_status(f"premarket:{trading_day.isoformat()}")
+        premarket_status = pm_sched or pm_inner or str(runtime_state.get("premarket_status") or "MISSING")
+        ban_status = await repository.get_fno_ban_status(trading_day)
+        baseline_count = await repository.count_daily_baselines(trading_day)
+        stream_connected = stream_manager.is_connected()
+        message = format_readiness_message(
+            trading_day=trading_day,
+            token_days_left=days_left,
+            token_expired=token_expired,
+            premarket_status=premarket_status,
+            ban_status=ban_status,
+            baseline_count=baseline_count,
+            stream_connected=stream_connected,
+        )
+        logger.info(message.replace("\n", " | "))
+        await telegram_bot.send_notification(message)
+        return {
+            "trading_day": trading_day.isoformat(),
+            "token_days_left": days_left,
+            "premarket_status": premarket_status,
+            "ban_list_status": ban_status["status"],
+            "baseline_count": baseline_count,
+            "stream_connected": stream_connected,
+            "message": message,
+        }
+
+    async def _daily_backup_job() -> dict[str, Any]:
+        trading_day = _today()
+        result = await backup_database(
+            database,
+            backup_dir=settings.backup_dir,  # type: ignore[arg-type]
+            trading_day=trading_day,
+            keep=settings.backup_retention_count,
+            min_free_disk_mb=settings.min_free_disk_mb,
+        )
+        logger.info(
+            "SQLite backup complete (%s): size=%.1fKB, integrity=%s, retained=%d, free_disk=%.1fMB.",
+            result["backup_name"],
+            result["size_kb"],
+            result["integrity"],
+            result["retained_count"],
+            result["free_disk_mb"],
+        )
+        if result["low_disk_warning"]:
+            await telegram_bot.send_notification(
+                f"WARNING: Low free disk space after backup ({result['backup_name']}): "
+                f"{result['free_disk_mb']:.1f} MB free (threshold {result['min_free_disk_mb']:.1f} MB)."
+            )
+        return result
+
     async def _recover_on_startup() -> dict[str, Any]:
+        state_path = _process_state_path(settings)
+        prior_state = _load_process_state(state_path)
+        was_crash = bool(prior_state.get("running"))
+        now_dt = to_ist(scheduler._clock())
+        suppress_crash_alert = False
+        last_alert_raw = prior_state.get("last_crash_alert_at")
+        if was_crash and isinstance(last_alert_raw, str) and last_alert_raw.strip():
+            try:
+                last_alert_dt = to_ist(datetime.fromisoformat(last_alert_raw))
+                if (now_dt - last_alert_dt).total_seconds() < settings.crash_alert_cooldown_seconds:
+                    suppress_crash_alert = True
+            except (ValueError, DataValidationError):
+                pass
+
+        def _record_crash_alert(alert_ts: datetime) -> None:
+            latest = _load_process_state(state_path)
+            latest["last_crash_alert_at"] = to_ist(alert_ts).isoformat()
+            _write_process_state(state_path, latest)
+
         return await run_startup_recovery(
             settings=settings,
             repository=repository,
@@ -1259,6 +1409,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
             backfill_fn=_backfill_intraday_for_day,
             clock=lambda: scheduler._clock(),
             holiday_checker=scheduler.is_holiday,
+            was_crash=was_crash,
+            suppress_crash_alert=suppress_crash_alert,
+            on_crash_alert_sent=_record_crash_alert,
         )
 
     scheduler = ScannerScheduler(
@@ -1271,6 +1424,8 @@ async def build_application(settings: Settings) -> ApplicationContext:
         fno_poll_job=_fno_poll_job,
         swing_gap_job=_swing_gap_job,
         swing_scan_job=_swing_scan_job,
+        readiness_check_job=_readiness_check_job,
+        backup_job=_daily_backup_job,
         intraday_candle_handler=_intraday_candle_handler,
         grader=grader,
         telegram_bot=telegram_bot,
@@ -1302,7 +1457,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
     )
 
 
-async def _shutdown_application(ctx: ApplicationContext, *, send_notice: bool = True) -> None:
+async def _shutdown_application(
+    ctx: ApplicationContext,
+    *,
+    send_notice: bool = True,
+    clean_exit: bool = True,
+) -> None:
     """Execute the deterministic shutdown sequence without leaving open resources."""
     # 1-3. Stop APScheduler and wait for any running jobs.
     try:
@@ -1357,7 +1517,18 @@ async def _shutdown_application(ctx: ApplicationContext, *, send_notice: bool = 
     except Exception as exc:
         logger.error("Error closing SQLite database: %s", redact_secrets(str(exc)))
 
-    # 12. Flush logging handlers.
+    # 12. Flush logging handlers & mark clean shutdown only on normal exit.
+    if clean_exit:
+        state_path = _process_state_path(ctx.settings)
+        _write_process_state(
+            state_path,
+            {
+                "running": False,
+                "pid": os.getpid(),
+                "last_crash_alert_at": None,
+                "clean_shutdown_at": now_ist().isoformat(),
+            },
+        )
     _flush_log_handlers()
 
 
@@ -1377,24 +1548,30 @@ async def run_application(
 
     builder = context_builder or build_application
     ctx: ApplicationContext | None = None
+    fatal_error = False
     try:
         ctx = await builder(resolved_settings)
         await ctx.telegram_bot.start()
         ctx.scheduler.start()
         if ctx.recover_on_startup is not None:
             await ctx.recover_on_startup()
+            state_path = _process_state_path(resolved_settings)
+            marker = _load_process_state(state_path)
+            marker.update({"running": True, "pid": os.getpid(), "started_at": now_ist().isoformat()})
+            _write_process_state(state_path, marker)
         else:
             await ctx.telegram_bot.send_notification(
                 "market-scanner online and ready (manual Kite execution only)."
             )
         await event.wait()
     except Exception as exc:
+        fatal_error = True
         logger.exception("Fatal runtime error in market-scanner: %s", redact_secrets(str(exc)))
         raise
     finally:
         _restore_signal_handlers(prev_handlers)
         if ctx is not None:
-            await _shutdown_application(ctx, send_notice=True)
+            await _shutdown_application(ctx, send_notice=True, clean_exit=not fatal_error)
         else:
             _flush_log_handlers()
 

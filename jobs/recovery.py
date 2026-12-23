@@ -23,6 +23,7 @@ _SWING_GAP_TIME = time(9, 25)
 _SQUAREOFF_TIME = time(15, 5)
 _SWING_EOD_TIME = time(15, 45)
 _GRADING_TIME = time(15, 50)
+_BACKUP_TIME = time(15, 55)
 _CHECKPOINT_TIME = time(16, 25)
 
 _TERMINAL_CLOSED_STATUSES = frozenset({"SKIPPED_HOLIDAY", "SKIPPED_WEEKEND"})
@@ -37,6 +38,8 @@ def format_recovery_message(report: dict[str, Any]) -> str:
         return f"Startup recovery ({day_str} {time_str} IST): {reason} — no jobs run."
 
     lines = [f"Startup recovery ({day_str} {time_str} IST):"]
+    if report.get("crash_restart_detected"):
+        lines.append("WARNING: Unclean prior exit / crash restart detected.")
 
     interrupted = report.get("interrupted_jobs") or []
     if interrupted:
@@ -86,6 +89,9 @@ async def run_startup_recovery(
     backfill_fn: Callable[[date, datetime], Awaitable[dict[str, Any]]],
     clock: Callable[[], datetime] = now_ist,
     holiday_checker: Callable[[date], Awaitable[bool]] | None = None,
+    was_crash: bool = False,
+    suppress_crash_alert: bool = False,
+    on_crash_alert_sent: Callable[[datetime], None] | None = None,
 ) -> dict[str, Any]:
     """Run overdue trading-day jobs in dependency order and send one Telegram summary.
 
@@ -103,6 +109,8 @@ async def run_startup_recovery(
         "trading_day": day_iso,
         "started_at_time": current_time.strftime("%H:%M"),
         "market_closed_reason": None,
+        "crash_restart_detected": bool(was_crash),
+        "crash_alert_suppressed": False,
         "interrupted_jobs": [],
         "recovered": [],
         "already_completed": [],
@@ -116,8 +124,14 @@ async def run_startup_recovery(
         message = format_recovery_message(report)
         report["message"] = message
         logger.info(message.replace("\n", " | "))
+        if report["crash_restart_detected"] and suppress_crash_alert:
+            report["crash_alert_suppressed"] = True
+            logger.warning("Suppressing repeated crash-restart Telegram alert inside cooldown window.")
+            return report
         try:
             await telegram_bot.send_notification(message)
+            if report["crash_restart_detected"] and on_crash_alert_sent is not None:
+                on_crash_alert_sent(now_dt)
         except Exception as exc:
             logger.error("Failed to send recovery Telegram message: %s", redact_secrets(str(exc)))
         return report
@@ -144,6 +158,7 @@ async def run_startup_recovery(
     interrupted = await repository.mark_running_jobs_interrupted(trading_day)
     report["interrupted_jobs"] = interrupted
     if interrupted:
+        report["crash_restart_detected"] = True
         logger.warning("Marked %d interrupted RUNNING job(s) as FAILED for retry: %s", len(interrupted), interrupted)
         # Refresh premarket statuses after crash cleanup.
         pm_sched_status = await repository.get_job_status(pm_sched_key)
@@ -301,6 +316,19 @@ async def run_startup_recovery(
                 )
         else:
             report["not_recovered"].append("DAILY_SIGNAL_GRADING_AND_REPORT (token_expired)")
+
+    # 12b. Daily SQLite backup (15:55 IST+).
+    if current_time >= _BACKUP_TIME:
+        bk_status = await repository.get_job_status(f"DAILY_DATABASE_BACKUP:{day_iso}")
+        if bk_status == "COMPLETED":
+            report["already_completed"].append("DAILY_DATABASE_BACKUP")
+        else:
+            await scheduler._run_daily_backup()
+            new_bk_status = await repository.get_job_status(f"DAILY_DATABASE_BACKUP:{day_iso}")
+            if new_bk_status == "COMPLETED":
+                report["recovered"].append("DAILY_DATABASE_BACKUP")
+            else:
+                report["not_recovered"].append(f"DAILY_DATABASE_BACKUP ({new_bk_status or 'FAILED'})")
 
     # 13. Final DB checkpoint (16:25 IST+).
     if current_time >= _CHECKPOINT_TIME:

@@ -16,6 +16,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from alerts.telegram_bot import ScannerTelegramBot
 from common.clock import is_weekday, now_ist, to_ist
+from common.errors import UpstoxAuthenticationError
 from common.logging_config import redact_secrets
 from common.models import Candle, Section, Signal
 from config import PROJECT_ROOT, Settings
@@ -59,6 +60,8 @@ class ScannerScheduler:
         fno_poll_job: Callable[[], Awaitable[list[Signal]]] | None = None,
         swing_gap_job: Callable[[], Awaitable[None]] | None = None,
         swing_scan_job: Callable[[], Awaitable[list[Signal]]] | None = None,
+        readiness_check_job: Callable[[], Awaitable[Any]] | None = None,
+        backup_job: Callable[[], Awaitable[Any]] | None = None,
         intraday_candle_handler: Callable[[Candle], Awaitable[Signal | None]] | None = None,
         grader: SignalGrader | None = None,
         telegram_bot: ScannerTelegramBot | None = None,
@@ -77,7 +80,10 @@ class ScannerScheduler:
         self._fno_poll_job = fno_poll_job
         self._swing_gap_job = swing_gap_job
         self._swing_scan_job = swing_scan_job
+        self._readiness_check_job = readiness_check_job
+        self._backup_job = backup_job
         self._intraday_candle_handler = intraday_candle_handler
+        self._alerted_job_failures: set[tuple[str, str]] = set()
         self._grader = grader
         self._telegram_bot = telegram_bot
         self._clock = clock
@@ -120,12 +126,14 @@ class ScannerScheduler:
                 self._settings.stream_start_time.minute,
                 self._run_start_stream,
             ),
+            ("READINESS_CHECK", 9, 12, self._run_readiness_check),
             ("START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
             ("SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
             ("MIS_SQUAREOFF_REMINDER", 15, 5, self._run_squareoff_reminder),
             ("STOP_MARKET_STREAM", 15, 30, self._run_stop_stream),
             ("SWING_EOD_SCAN", 15, 45, self._run_swing_eod_scan),
             ("DAILY_SIGNAL_GRADING_AND_REPORT", 15, 50, self._run_daily_grading_and_report),
+            ("DAILY_DATABASE_BACKUP", 15, 55, self._run_daily_backup),
             ("FINAL_DATABASE_CHECKPOINT", 16, 25, self._run_final_checkpoint),
         )
 
@@ -212,9 +220,31 @@ class ScannerScheduler:
             await self._repo.finish_job(job_id, final_status, detail)
             return outcome
         except Exception as exc:
+            exc_type = type(exc).__name__
             safe_error = redact_secrets(str(exc))
             logger.exception("Scheduled job %s failed: %s", job_name, safe_error)
-            await self._repo.finish_job(job_id, "FAILED", {"error": type(exc).__name__})
+            await self._repo.finish_job(job_id, "FAILED", {"error": exc_type})
+            alert_key = (deterministic_key, exc_type)
+            if self._telegram_bot is not None and alert_key not in self._alerted_job_failures:
+                skip_dup = (
+                    job_name == "PREMARKET_INGESTION"
+                    and await self._repo.get_job_status(f"premarket:{trading_day.isoformat()}") == "FAILED"
+                ) or (
+                    job_name == "SWING_EOD_SCAN"
+                    and isinstance(exc, UpstoxAuthenticationError)
+                )
+                self._alerted_job_failures.add(alert_key)
+                if not skip_dup:
+                    try:
+                        await self._telegram_bot.send_notification(
+                            f"Scheduled job FAILED: {job_name} ({trading_day.isoformat()}): {exc_type}."
+                        )
+                    except Exception as notify_exc:
+                        logger.error(
+                            "Failed to send Telegram job-failure alert for %s: %s",
+                            job_name,
+                            redact_secrets(str(notify_exc)),
+                        )
             return None
 
     # ------------------------------------------------------------------
@@ -356,6 +386,18 @@ class ScannerScheduler:
             return summary
 
         return await self.run_job_with_guard("DAILY_SIGNAL_GRADING_AND_REPORT", _grade_and_report)
+
+    async def _run_readiness_check(self) -> Any:
+        if self._readiness_check_job is None:
+            return None
+        return await self.run_job_with_guard("READINESS_CHECK", self._readiness_check_job)
+
+    async def _run_daily_backup(self) -> Any:
+        if self._backup_job is None:
+            return None
+        return await self.run_job_with_guard(
+            "DAILY_DATABASE_BACKUP", self._backup_job, check_holiday=False
+        )
 
     async def _run_final_checkpoint(self) -> Any:
         async def _checkpoint() -> None:

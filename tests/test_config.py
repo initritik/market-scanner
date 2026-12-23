@@ -59,6 +59,9 @@ def test_valid_configuration_and_defaults() -> None:
 
     # Storage and log paths resolved from project root
     assert settings.database_path == (PROJECT_ROOT / "storage/scanner.db").resolve()
+    assert settings.backup_dir == (PROJECT_ROOT / "storage/backups").resolve()
+    assert settings.backup_retention_count == 7
+    assert settings.min_free_disk_mb == 500.0
     assert settings.log_path == (PROJECT_ROOT / "logs/scanner.log").resolve()
 
     # Risk

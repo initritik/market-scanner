@@ -427,9 +427,10 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
 
 @pytest.mark.asyncio
 async def test_operations_require_connection(tmp_path: Path) -> None:
-    db = Database(tmp_path / "closed.db")
+    db_path = tmp_path / "closed.db"
+    db = Database(db_path)
     with pytest.raises(RuntimeError, match="not connected"):
         await db.fetch_one("SELECT 1;")
     with pytest.raises(RuntimeError, match="not connected"):
         await db.execute("SELECT 1;")
-    assert not (Path("storage/scanner.db")).exists()
+    assert not db_path.exists()

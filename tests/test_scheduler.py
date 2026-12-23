@@ -44,12 +44,14 @@ async def test_scheduler_registers_all_ist_mon_fri_jobs(tmp_path: Path) -> None:
         expected = {
             "PREMARKET_INGESTION": (8, 45),
             "START_WEBSOCKET_STREAM": (9, 10),
+            "READINESS_CHECK": (9, 12),
             "START_FNO_POLLING": (9, 20),
             "SWING_GAP_INVALIDATION": (9, 25),
             "MIS_SQUAREOFF_REMINDER": (15, 5),
             "STOP_MARKET_STREAM": (15, 30),
             "SWING_EOD_SCAN": (15, 45),
             "DAILY_SIGNAL_GRADING_AND_REPORT": (15, 50),
+            "DAILY_DATABASE_BACKUP": (15, 55),
             "FINAL_DATABASE_CHECKPOINT": (16, 25),
         }
         assert set(jobs.keys()) == set(expected.keys())

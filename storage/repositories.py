@@ -522,6 +522,14 @@ class ScannerRepository:
         result["is_complete"] = bool(result["is_complete"])
         return result
 
+    async def count_daily_baselines(self, trade_date: date) -> int:
+        """Return total number of daily_baselines rows stored for ``trade_date``."""
+        row = await self._db.fetch_one(
+            "SELECT COUNT(*) FROM daily_baselines WHERE trade_date = ?",
+            (trade_date.isoformat(),),
+        )
+        return int(row[0]) if row is not None else 0
+
     async def upsert_intraday_volume_baseline(
         self,
         instrument_key: str,

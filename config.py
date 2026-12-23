@@ -95,6 +95,9 @@ class Settings:
 
     # Storage
     database_path: Path = field(default_factory=lambda: _resolve_project_path(DEFAULT_DATABASE_PATH))
+    backup_dir: Path | None = None
+    backup_retention_count: int = 7
+    min_free_disk_mb: float = 500.0
 
     # Risk
     intraday_risk_inr: float = 1000.0
@@ -150,6 +153,7 @@ class Settings:
     stream_queue_size: int = 10_000
     eval_queue_size: int = 10_000
     alert_queue_size: int = 2_000
+    crash_alert_cooldown_seconds: int = 900
     feed_stale_seconds: int = 5
     api_min_interval_seconds: float = 1.1
     api_timeout_seconds: int = 10
@@ -177,8 +181,21 @@ class Settings:
             )
 
         # Normalize paths consistently relative to project root
-        object.__setattr__(self, "database_path", _resolve_project_path(self.database_path))
+        resolved_db_path = _resolve_project_path(self.database_path)
+        object.__setattr__(self, "database_path", resolved_db_path)
+        resolved_backup_dir = (
+            _resolve_project_path(self.backup_dir)
+            if self.backup_dir is not None
+            else (resolved_db_path.parent / "backups")
+        )
+        object.__setattr__(self, "backup_dir", resolved_backup_dir)
         object.__setattr__(self, "log_path", _resolve_project_path(self.log_path))
+        if self.backup_retention_count < 1:
+            raise ConfigurationError("backup_retention_count must be greater than zero.")
+        if not math.isfinite(self.min_free_disk_mb) or self.min_free_disk_mb <= 0.0:
+            raise ConfigurationError("min_free_disk_mb must be a positive finite number.")
+        if self.crash_alert_cooldown_seconds < 0:
+            raise ConfigurationError("crash_alert_cooldown_seconds cannot be negative.")
 
         # Risk checks (must be strictly positive and finite)
         for field_name in (
@@ -322,6 +339,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     upstox_token_expires_at = _parse_token_expiration(upstox_token_expires_at_raw)
 
     raw_db_path = env.get("DATABASE_PATH", "").strip() or str(DEFAULT_DATABASE_PATH)
+    raw_backup_dir = env.get("BACKUP_DIR", "").strip()
     raw_log_path = env.get("LOG_PATH", "").strip() or str(DEFAULT_LOG_PATH)
     raw_timezone = env.get("TIMEZONE", IST_TIMEZONE_NAME).strip()
     raw_log_level = env.get("LOG_LEVEL", "INFO").strip()
@@ -334,6 +352,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         telegram_chat_id=telegram_chat_id,
         # Storage
         database_path=_resolve_project_path(raw_db_path),
+        backup_dir=_resolve_project_path(raw_backup_dir) if raw_backup_dir else None,
+        backup_retention_count=_parse_int(env, "BACKUP_RETENTION_COUNT", 7),
+        min_free_disk_mb=_parse_float(env, "MIN_FREE_DISK_MB", 500.0),
         # Risk
         intraday_risk_inr=_parse_float(env, "INTRADAY_RISK_INR", 1000.0),
         swing_risk_inr=_parse_float(env, "SWING_RISK_INR", 2500.0),
@@ -384,6 +405,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         stream_queue_size=_parse_int(env, "STREAM_QUEUE_SIZE", 10_000),
         eval_queue_size=_parse_int(env, "EVAL_QUEUE_SIZE", 10_000),
         alert_queue_size=_parse_int(env, "ALERT_QUEUE_SIZE", 2_000),
+        crash_alert_cooldown_seconds=_parse_int(env, "CRASH_ALERT_COOLDOWN_SECONDS", 900),
         feed_stale_seconds=_parse_int(env, "FEED_STALE_SECONDS", 5),
         api_min_interval_seconds=_parse_float(env, "UPSTOX_MIN_REQUEST_INTERVAL_SECONDS", 1.1),
         api_timeout_seconds=_parse_int(env, "API_TIMEOUT_SECONDS", 10),
