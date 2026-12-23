@@ -55,7 +55,12 @@ class ApplicationContext:
     swing_scanner: SwingScanner
     fno_scanner: FNOScanner
     grader: SignalGrader
+    eval_queue: asyncio.Queue[Candle] | None = None
+    alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] | None = None
+    drain_pipeline: Callable[[], Awaitable[None]] | None = None
+    get_pipeline_stats: Callable[[], dict[str, Any]] | None = None
     _flush_intraday_summaries: Callable[[], None] | None = None
+    _stop_workers: Callable[[], Awaitable[None]] | None = None
 
 
 def _flush_log_handlers() -> None:
@@ -342,14 +347,169 @@ async def build_application(settings: Settings) -> ApplicationContext:
         status_provider=lambda: dict(runtime_state),
     )
 
-    # 6. Candle completion dispatcher -> IntradayScanner (completed 1m bars only).
-    async def _on_candles_emitted(candles: list[Candle]) -> None:
+    # 6. Decoupled bounded queues for Stage 2 (eval) and Stage 3 (Telegram alerts).
+    eval_queue: asyncio.Queue[Candle] = asyncio.Queue(maxsize=settings.eval_queue_size)
+    alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] = asyncio.Queue(maxsize=settings.alert_queue_size)
+    pipeline_metrics: dict[str, int] = {
+        "eval_max_depth": 0,
+        "eval_dropped": 0,
+        "eval_total_dropped": 0,
+        "alert_max_depth": 0,
+        "alert_dropped_full": 0,
+        "alert_total_dropped_full": 0,
+        "alert_total_dropped_stale": 0,
+    }
+    worker_tasks: dict[str, asyncio.Task[None] | None] = {"eval": None, "alert": None}
+
+    async def _eval_worker() -> None:
+        while True:
+            candle = await eval_queue.get()
+            try:
+                sched = scheduler_ref.get("scheduler")
+                if sched is not None and not shutting_down:
+                    await sched.on_completed_candle(candle)
+            except Exception as exc:
+                logger.exception("Eval worker error: %s", redact_secrets(str(exc)))
+            finally:
+                eval_queue.task_done()
+
+    async def _alert_worker() -> None:
+        while True:
+            kind, payload, summary_bucket = await alert_queue.get()
+            try:
+                if kind == "trade_action":
+                    try:
+                        await telegram_bot.notify_trade_action(payload)
+                    except Exception as exc:
+                        logger.error("Trade action alert failed: %s", redact_secrets(str(exc)))
+                elif kind == "signal":
+                    sig: Signal = payload
+                    stats_bucket = _get_interval_stats(summary_bucket) if summary_bucket is not None else None
+                    if sig.section == Section.INTRADAY:
+                        age = (to_ist(telegram_bot._clock()) - to_ist(sig.timestamp)).total_seconds()
+                        if age > settings.intraday_max_alert_age_seconds:
+                            logger.warning(
+                                "Dropping stale intraday alert for %s (id=%s): age=%.1fs > max=%.1fs.",
+                                sig.symbol,
+                                sig.id,
+                                age,
+                                settings.intraday_max_alert_age_seconds,
+                            )
+                            pipeline_metrics["alert_total_dropped_stale"] += 1
+                            if stats_bucket is not None:
+                                stats_bucket["dropped_alert_stale"] += 1
+                            continue
+                    try:
+                        delivered = await telegram_bot.send_signal(sig)
+                    except Exception as exc:
+                        logger.error("Alert worker send failed for %s: %s", sig.symbol, redact_secrets(str(exc)))
+                        continue
+                    if delivered is False:
+                        if sig.section == Section.INTRADAY:
+                            age_after = (to_ist(telegram_bot._clock()) - to_ist(sig.timestamp)).total_seconds()
+                            if age_after > settings.intraday_max_alert_age_seconds:
+                                pipeline_metrics["alert_total_dropped_stale"] += 1
+                                if stats_bucket is not None:
+                                    stats_bucket["dropped_alert_stale"] += 1
+                    else:
+                        delay_s = max(0.0, (to_ist(telegram_bot._clock()) - to_ist(sig.timestamp)).total_seconds())
+                        if stats_bucket is not None:
+                            stats_bucket["alert_delays_seconds"].append(delay_s)
+            finally:
+                alert_queue.task_done()
+
+    def _ensure_workers_started() -> None:
         if shutting_down:
             return
-        sched = scheduler_ref.get("scheduler")
+        if worker_tasks["eval"] is None or worker_tasks["eval"].done():
+            worker_tasks["eval"] = asyncio.create_task(_eval_worker(), name="pipeline-eval-worker")
+        if worker_tasks["alert"] is None or worker_tasks["alert"].done():
+            worker_tasks["alert"] = asyncio.create_task(_alert_worker(), name="pipeline-alert-worker")
+
+    async def _stop_workers() -> None:
+        for key in ("eval", "alert"):
+            task = worker_tasks[key]
+            worker_tasks[key] = None
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    async def _drain_pipeline() -> None:
+        _ensure_workers_started()
+        await eval_queue.join()
+        await alert_queue.join()
+
+    def _enqueue_alert(kind: str, payload: Any, summary_bucket: datetime | None) -> None:
+        if shutting_down:
+            return
+        _ensure_workers_started()
+        try:
+            alert_queue.put_nowait((kind, payload, summary_bucket))
+            depth = alert_queue.qsize()
+            if depth > pipeline_metrics["alert_max_depth"]:
+                pipeline_metrics["alert_max_depth"] = depth
+            if summary_bucket is not None:
+                stats_bucket = _get_interval_stats(summary_bucket)
+                if depth > stats_bucket["max_alert_queue_depth"]:
+                    stats_bucket["max_alert_queue_depth"] = depth
+        except asyncio.QueueFull:
+            pipeline_metrics["alert_dropped_full"] += 1
+            pipeline_metrics["alert_total_dropped_full"] += 1
+            if summary_bucket is not None:
+                _get_interval_stats(summary_bucket)["dropped_alert_full"] += 1
+            total = pipeline_metrics["alert_total_dropped_full"]
+            if total == 1 or total % 100 == 0:
+                logger.warning(
+                    "Alert queue full (size=%d); dropped '%s' (total_dropped=%d).",
+                    settings.alert_queue_size,
+                    kind,
+                    total,
+                )
+
+    def _get_pipeline_stats() -> dict[str, Any]:
+        return {
+            "stream": stream_manager.get_queue_stats(),
+            "eval_queue_depth": eval_queue.qsize(),
+            "eval_max_depth": pipeline_metrics["eval_max_depth"],
+            "eval_total_dropped": pipeline_metrics["eval_total_dropped"],
+            "alert_queue_depth": alert_queue.qsize(),
+            "alert_max_depth": pipeline_metrics["alert_max_depth"],
+            "alert_total_dropped_full": pipeline_metrics["alert_total_dropped_full"],
+            "alert_total_dropped_stale": pipeline_metrics["alert_total_dropped_stale"],
+        }
+
+    # Strictly non-blocking Stage 1 -> Stage 2 handoff (ingestion never waits for eval/Telegram).
+    def _on_candles_emitted(candles: list[Candle]) -> None:
+        if shutting_down:
+            return
+        _ensure_workers_started()
         for bar in candles:
-            if bar.interval == "1m" and sched is not None:
-                await sched.on_completed_candle(bar)
+            if bar.interval != "1m":
+                continue
+            bar_bucket = _align_15m_start(to_ist(bar.timestamp), settings.market_open)
+            try:
+                eval_queue.put_nowait(bar)
+                depth = eval_queue.qsize()
+                if depth > pipeline_metrics["eval_max_depth"]:
+                    pipeline_metrics["eval_max_depth"] = depth
+                stats_bucket = _get_interval_stats(bar_bucket)
+                if depth > stats_bucket["max_eval_queue_depth"]:
+                    stats_bucket["max_eval_queue_depth"] = depth
+            except asyncio.QueueFull:
+                pipeline_metrics["eval_dropped"] += 1
+                pipeline_metrics["eval_total_dropped"] += 1
+                _get_interval_stats(bar_bucket)["dropped_eval"] += 1
+                total = pipeline_metrics["eval_total_dropped"]
+                if total == 1 or total % 100 == 0:
+                    logger.warning(
+                        "Eval queue full (size=%d); dropped 1m candle for %s (total_dropped=%d).",
+                        settings.eval_queue_size,
+                        bar.instrument_key,
+                        total,
+                    )
 
     # 7. Real-time WebSocket StreamManager.
     stream_manager = StreamManager(
@@ -612,10 +772,13 @@ async def build_application(settings: Settings) -> ApplicationContext:
             )
 
         if plan["subscription_keys"]:
+            _ensure_workers_started()
             await stream_manager.start(plan["subscription_keys"])
 
     async def _stop_stream_job() -> None:
         await stream_manager.stop()
+        await _drain_pipeline()
+        await _stop_workers()
         _flush_intraday_summaries()
 
     async def _fno_poll_job():
@@ -778,6 +941,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 "signals": 0,
                 "skipped_by_reason": {},
                 "degraded_inputs": {},
+                "max_eval_queue_depth": 0,
+                "dropped_eval": 0,
+                "max_alert_queue_depth": 0,
+                "dropped_alert_full": 0,
+                "dropped_alert_stale": 0,
+                "alert_delays_seconds": [],
             }
             interval_stats[bucket_start] = stats
         return stats
@@ -789,20 +958,50 @@ async def build_application(settings: Settings) -> ApplicationContext:
         to_flush = sorted(
             ts for ts in interval_stats if before is None or ts < before
         )
-        for ts in to_flush:
+        if not to_flush:
+            return
+        stream_interval = stream_manager.consume_interval_queue_stats()
+        for idx, ts in enumerate(to_flush):
             stats = interval_stats.pop(ts)
             skipped_by_reason = dict(sorted(stats["skipped_by_reason"].items()))
             degraded_inputs = dict(sorted(stats["degraded_inputs"].items()))
             total_skipped = sum(skipped_by_reason.values())
+            is_latest = idx == len(to_flush) - 1
+            stream_max = stream_interval["max_depth"] if is_latest else 0
+            stream_dropped = stream_interval["dropped"] if is_latest else 0
+            delays = stats["alert_delays_seconds"]
+            delay_summary = (
+                {
+                    "avg": round(sum(delays) / len(delays), 3),
+                    "max": round(max(delays), 3),
+                }
+                if delays
+                else None
+            )
+            max_queue_depth = {
+                "stream": stream_max,
+                "eval": stats["max_eval_queue_depth"],
+                "alert": stats["max_alert_queue_depth"],
+            }
+            dropped = {
+                "stream": stream_dropped,
+                "eval": stats["dropped_eval"],
+                "alert_full": stats["dropped_alert_full"],
+                "alert_stale": stats["dropped_alert_stale"],
+            }
             logger.info(
                 "Intraday 15m summary (%s): evaluated=%d, skipped=%d, signals=%d, "
-                "skipped_by_reason=%s, degraded_inputs=%s.",
+                "skipped_by_reason=%s, degraded_inputs=%s, max_queue_depth=%s, "
+                "dropped=%s, alert_delay_s=%s.",
                 ts.isoformat(),
                 stats["evaluated"],
                 total_skipped,
                 stats["signals"],
                 skipped_by_reason,
                 degraded_inputs,
+                max_queue_depth,
+                dropped,
+                delay_summary,
             )
 
     async def _get_interval_lookup(bucket_start: datetime, trading_day: date) -> tuple[str | None, dict[str, Instrument], dict[str, Instrument]]:
@@ -846,7 +1045,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         if latest_price is not None:
             actions = await risk_manager.evaluate_trade_actions({inst.instrument_key: latest_price})
             for action in actions:
-                await telegram_bot.notify_trade_action(action)
+                _enqueue_alert("trade_action", action, summary_bucket)
 
         if inst.segment != "NSE_EQ":
             return None
@@ -934,7 +1133,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             _inc_counter(stats["skipped_by_reason"], reason)
         if signal is not None:
             stats["signals"] += 1
-            await telegram_bot.send_signal(signal)
+            _enqueue_alert("signal", signal, summary_bucket)
         return signal
 
     scheduler = ScannerScheduler(
@@ -968,7 +1167,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
         swing_scanner=swing_scanner,
         fno_scanner=fno_scanner,
         grader=grader,
+        eval_queue=eval_queue,
+        alert_queue=alert_queue,
+        drain_pipeline=_drain_pipeline,
+        get_pipeline_stats=_get_pipeline_stats,
         _flush_intraday_summaries=_flush_intraday_summaries,
+        _stop_workers=_stop_workers,
     )
 
 
@@ -980,11 +1184,17 @@ async def _shutdown_application(ctx: ApplicationContext, *, send_notice: bool = 
     except Exception as exc:
         logger.error("Error shutting down scheduler: %s", redact_secrets(str(exc)))
 
-    # 4. Disconnect MarketDataStreamerV3.
+    # 4. Disconnect MarketDataStreamerV3 and stop pipeline workers.
     try:
         await ctx.stream_manager.stop()
     except Exception as exc:
         logger.error("Error stopping stream manager: %s", redact_secrets(str(exc)))
+
+    if ctx._stop_workers is not None:
+        try:
+            await ctx._stop_workers()
+        except Exception as exc:
+            logger.error("Error stopping pipeline workers: %s", redact_secrets(str(exc)))
 
     if ctx._flush_intraday_summaries is not None:
         try:

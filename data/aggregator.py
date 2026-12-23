@@ -99,6 +99,7 @@ class _InstrumentState:
     previous_close: float | None = None
     last_timestamp: datetime | None = None
     last_vtt: int | None = None
+    preopen_vtt: int | None = None
     vtt_reset_seen: bool = False
     day_volume_total: int = 0
     cum_vol_1m: deque[tuple[datetime, int]] = field(default_factory=deque)
@@ -205,12 +206,23 @@ class CandleAggregator:
             self._finalize_1m(state, emitted)
             self._finalize_15m(state, emitted)
             state.last_vtt = None
+            state.preopen_vtt = None
             state.vtt_reset_seen = False
             state.day_volume_total = 0
             state.cum_vol_1m.clear()
             state.opening_range = None
             state.latest_oi = None
             state.previous_close = None
+
+        # Pre-open ticks (< market_open) must never enter bars or opening range.
+        # Record pre-open vtt separately so 09:15 volume delta stays accurate without false resets.
+        if ts_ist.timetz().replace(tzinfo=None) < self._market_open:
+            state.last_trade_date = tick_date
+            if tick.previous_close is not None:
+                state.previous_close = tick.previous_close
+            if tick.vtt is not None:
+                state.preopen_vtt = tick.vtt
+            return emitted
 
         # Determine volume_delta from cumulative vtt differences.
         volume_delta = 0
@@ -234,8 +246,16 @@ class CandleAggregator:
         else:
             if tick.vtt is not None:
                 if state.last_vtt is None:
-                    # Anchor tick (session start or post-reconnect): never add full day vtt.
-                    volume_delta = tick.volume_delta if tick.volume_delta is not None else 0
+                    if state.preopen_vtt is not None:
+                        if tick.vtt >= state.preopen_vtt:
+                            volume_delta = tick.vtt - state.preopen_vtt
+                        else:
+                            # Feed reset vtt at continuous open; anchor cleanly without setting vtt_reset_seen.
+                            volume_delta = 0
+                        state.preopen_vtt = None
+                    else:
+                        # Anchor tick (session start or post-reconnect): never add full day vtt.
+                        volume_delta = tick.volume_delta if tick.volume_delta is not None else 0
                 elif tick.vtt < state.last_vtt:
                     # Cumulative counter reset: reset baseline without negative delta.
                     volume_delta = 0
@@ -260,55 +280,75 @@ class CandleAggregator:
         bucket_1m = _align_1m_start(ts_ist)
         bucket_15m = _align_15m_start(ts_ist, self._market_open)
 
-        # Roll 1-minute bar if moved into a newer bucket (never synthesize gap bars).
-        if state.current_1m is not None and bucket_1m > state.current_1m.bucket_start:
-            self._finalize_1m(state, emitted)
-        if state.current_1m is None:
-            state.current_1m = _BarAccumulator(
-                instrument_key=tick.instrument_key,
-                bucket_start=bucket_1m,
-                interval="1m",
-                open=tick.ltp,
-                high=tick.ltp,
-                low=tick.ltp,
-                close=tick.ltp,
-                volume=volume_delta,
-                vwap=tick.atp,
-                oi_open=tick.oi,
-                oi_close=tick.oi,
-                vtt_close=vtt_for_bar,
-                cum_vol_fallback=state.day_volume_total,
-            )
-        elif bucket_1m == state.current_1m.bucket_start:
-            state.current_1m.update(
-                tick.ltp,
-                volume_delta,
-                tick.atp,
-                tick.oi,
-                vtt=vtt_for_bar,
-                cum_vol_fallback=state.day_volume_total,
-            )
+        # Roll 1-minute bar if moved into a newer bucket (never reopen already-closed bars).
+        is_1m_closed = state.last_emitted_1m is not None and bucket_1m <= state.last_emitted_1m
+        if not is_1m_closed:
+            if state.current_1m is not None and bucket_1m > state.current_1m.bucket_start:
+                self._finalize_1m(state, emitted)
+            if state.current_1m is None:
+                state.current_1m = _BarAccumulator(
+                    instrument_key=tick.instrument_key,
+                    bucket_start=bucket_1m,
+                    interval="1m",
+                    open=tick.ltp,
+                    high=tick.ltp,
+                    low=tick.ltp,
+                    close=tick.ltp,
+                    volume=volume_delta,
+                    vwap=tick.atp,
+                    oi_open=tick.oi,
+                    oi_close=tick.oi,
+                    vtt_close=vtt_for_bar,
+                    cum_vol_fallback=state.day_volume_total,
+                )
+            elif bucket_1m == state.current_1m.bucket_start:
+                state.current_1m.update(
+                    tick.ltp,
+                    volume_delta,
+                    tick.atp,
+                    tick.oi,
+                    vtt=vtt_for_bar,
+                    cum_vol_fallback=state.day_volume_total,
+                )
 
-        # Roll 15-minute bar if moved into a newer NSE-aligned bucket.
-        if state.current_15m is not None and bucket_15m > state.current_15m.bucket_start:
-            self._finalize_15m(state, emitted)
-        if state.current_15m is None:
-            state.current_15m = _BarAccumulator(
-                instrument_key=tick.instrument_key,
-                bucket_start=bucket_15m,
-                interval="15m",
-                open=tick.ltp,
-                high=tick.ltp,
-                low=tick.ltp,
-                close=tick.ltp,
-                volume=volume_delta,
-                vwap=tick.atp,
-                oi_open=tick.oi,
-                oi_close=tick.oi,
-            )
-        elif bucket_15m == state.current_15m.bucket_start:
-            state.current_15m.update(tick.ltp, volume_delta, tick.atp, tick.oi)
+        # Roll 15-minute bar if moved into a newer NSE-aligned bucket (never reopen already-closed bars).
+        is_15m_closed = state.last_emitted_15m is not None and bucket_15m <= state.last_emitted_15m
+        if not is_15m_closed:
+            if state.current_15m is not None and bucket_15m > state.current_15m.bucket_start:
+                self._finalize_15m(state, emitted)
+            if state.current_15m is None:
+                state.current_15m = _BarAccumulator(
+                    instrument_key=tick.instrument_key,
+                    bucket_start=bucket_15m,
+                    interval="15m",
+                    open=tick.ltp,
+                    high=tick.ltp,
+                    low=tick.ltp,
+                    close=tick.ltp,
+                    volume=volume_delta,
+                    vwap=tick.atp,
+                    oi_open=tick.oi,
+                    oi_close=tick.oi,
+                )
+            elif bucket_15m == state.current_15m.bucket_start:
+                state.current_15m.update(tick.ltp, volume_delta, tick.atp, tick.oi)
 
+        return emitted
+
+    def close_expired_bars(self, now: datetime, *, grace_seconds: float = 2.0) -> list[Candle]:
+        """Close any open 1m/15m bars whose boundary + ``grace_seconds`` has passed.
+
+        Prevents quiet instruments from waiting for their next tick to emit a
+        completed candle. Late ticks for already-emitted buckets will not reopen
+        or duplicate those bars.
+        """
+        cutoff = to_ist(now) - timedelta(seconds=max(0.0, grace_seconds))
+        emitted: list[Candle] = []
+        for state in self._states.values():
+            if state.current_1m is not None and cutoff >= state.current_1m.bucket_start + timedelta(minutes=1):
+                self._finalize_1m(state, emitted)
+            if state.current_15m is not None and cutoff >= state.current_15m.bucket_start + timedelta(minutes=15):
+                self._finalize_15m(state, emitted)
         return emitted
 
     def get_latest_price(self, instrument_key: str) -> float | None:

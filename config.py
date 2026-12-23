@@ -137,8 +137,16 @@ class Settings:
 
     # Runtime
     timezone: str = IST_TIMEZONE_NAME
+    stream_start_time: time = time(9, 10)
     market_open: time = time(9, 15)
     market_close: time = time(15, 30)
+    candle_close_grace_seconds: float = 2.0
+    intraday_max_alert_age_seconds: float = 60.0
+    telegram_send_retries: int = 3
+    telegram_retry_base_seconds: float = 0.5
+    stream_queue_size: int = 10_000
+    eval_queue_size: int = 10_000
+    alert_queue_size: int = 2_000
     feed_stale_seconds: int = 5
     api_min_interval_seconds: float = 1.1
     api_timeout_seconds: int = 10
@@ -201,8 +209,21 @@ class Settings:
             raise ConfigurationError("intraday_start must be earlier than intraday_end.")
         if self.midday_start >= self.midday_end:
             raise ConfigurationError("midday_start must be earlier than midday_end.")
+        if self.stream_start_time >= self.market_open:
+            raise ConfigurationError("stream_start_time must be earlier than market_open.")
         if self.market_open >= self.market_close:
             raise ConfigurationError("market_open must be earlier than market_close.")
+        if not math.isfinite(self.candle_close_grace_seconds) or self.candle_close_grace_seconds < 0.0:
+            raise ConfigurationError("candle_close_grace_seconds must be a non-negative finite number.")
+        if not math.isfinite(self.intraday_max_alert_age_seconds) or self.intraday_max_alert_age_seconds <= 0.0:
+            raise ConfigurationError("intraday_max_alert_age_seconds must be a positive finite number.")
+        if self.telegram_send_retries < 0:
+            raise ConfigurationError("telegram_send_retries cannot be negative.")
+        if not math.isfinite(self.telegram_retry_base_seconds) or self.telegram_retry_base_seconds <= 0.0:
+            raise ConfigurationError("telegram_retry_base_seconds must be a positive finite number.")
+        for q_field in ("stream_queue_size", "eval_queue_size", "alert_queue_size"):
+            if getattr(self, q_field) < 1:
+                raise ConfigurationError(f"{q_field} must be greater than zero.")
 
         # Scanner threshold sanity checks
         if self.intraday_score_threshold <= 0:
@@ -333,8 +354,16 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         fno_iv_rank_threshold=_parse_float(env, "FNO_IV_RANK_THRESHOLD", 70.0),
         # Runtime
         timezone=raw_timezone,
+        stream_start_time=_parse_time(env, "STREAM_START_TIME", time(9, 10)),
         market_open=_parse_time(env, "MARKET_OPEN", time(9, 15)),
         market_close=_parse_time(env, "MARKET_CLOSE", time(15, 30)),
+        candle_close_grace_seconds=_parse_float(env, "CANDLE_CLOSE_GRACE_SECONDS", 2.0),
+        intraday_max_alert_age_seconds=_parse_float(env, "INTRADAY_MAX_ALERT_AGE_SECONDS", 60.0),
+        telegram_send_retries=_parse_int(env, "TELEGRAM_SEND_RETRIES", 3),
+        telegram_retry_base_seconds=_parse_float(env, "TELEGRAM_RETRY_BASE_SECONDS", 0.5),
+        stream_queue_size=_parse_int(env, "STREAM_QUEUE_SIZE", 10_000),
+        eval_queue_size=_parse_int(env, "EVAL_QUEUE_SIZE", 10_000),
+        alert_queue_size=_parse_int(env, "ALERT_QUEUE_SIZE", 2_000),
         feed_stale_seconds=_parse_int(env, "FEED_STALE_SECONDS", 5),
         api_min_interval_seconds=_parse_float(env, "UPSTOX_MIN_REQUEST_INTERVAL_SECONDS", 1.1),
         api_timeout_seconds=_parse_int(env, "API_TIMEOUT_SECONDS", 10),

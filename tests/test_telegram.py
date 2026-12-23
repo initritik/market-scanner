@@ -184,11 +184,16 @@ async def test_lifecycle_outbound_and_network_error_handling(tmp_path: Path) -> 
     repo = ScannerRepository(db)
     app = _FakeApp()
     settings = _settings()
+    async def _instant_sleep(_seconds: float) -> None:
+        return None
+
     bot = ScannerTelegramBot(
         settings,
         repo,
         PortfolioRiskManager(repo, settings),
         application=app,  # type: ignore[arg-type]
+        clock=lambda: datetime(2026, 12, 21, 9, 45, 5, tzinfo=IST),
+        sleep=_instant_sleep,
     )
     assert _BOT_SECRET not in repr(bot)
     try:
@@ -358,5 +363,75 @@ async def test_commands_and_close_trade_drawdown_lock(tmp_path: Path) -> None:
         assert closed is not None and closed.status == TradeStatus.CLOSED
         assert closed.realized_pnl == pytest.approx(-3500.0)
         assert (await repo.get_daily_control(trading_day))["daily_loss_locked"] is True
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_intraday_alert_retries_backoff_dedup_and_60s_staleness_drop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = Database(tmp_path / "tg_retry.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    app = _FakeApp()
+    settings = _settings(
+        TELEGRAM_SEND_RETRIES="3",
+        TELEGRAM_RETRY_BASE_SECONDS="0.5",
+        INTRADAY_MAX_ALERT_AGE_SECONDS="60",
+    )
+    now_ref = [datetime(2026, 12, 21, 9, 45, 5, tzinfo=IST)]
+    sleeps: list[float] = []
+
+    async def _record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    bot = ScannerTelegramBot(
+        settings,
+        repo,
+        PortfolioRiskManager(repo, settings),
+        application=app,  # type: ignore[arg-type]
+        clock=lambda: now_ref[0],
+        sleep=_record_sleep,
+    )
+    try:
+        # Fail twice, succeed on third attempt with exponential backoff [0.5, 1.0].
+        app.bot.send_message.side_effect = [
+            TelegramError("temp-1"),
+            OSError("temp-2"),
+            None,
+        ]
+        sig = _equity_signal("sig-retry-1", "HDFCBANK")
+        assert await bot.send_signal(sig) is True
+        assert sleeps == [0.5, 1.0]
+        assert app.bot.send_message.await_count == 3
+
+        # Duplicate call with same signal id is suppressed without calling Telegram again.
+        assert await bot.send_signal(sig) is False
+        assert app.bot.send_message.await_count == 3
+
+        # Intraday alert older than 60s is dropped before sending and logged.
+        now_ref[0] = datetime(2026, 12, 21, 9, 46, 1, tzinfo=IST)
+        stale_sig = _equity_signal("sig-stale-1", "INFY")
+        with caplog.at_level("WARNING", logger="alerts.telegram_bot"):
+            assert await bot.send_signal(stale_sig) is False
+        assert app.bot.send_message.await_count == 3
+        assert any("Dropping stale intraday alert" in rec.message and "INFY" in rec.message for rec in caplog.records)
+
+        # Retry aborts immediately if alert becomes stale during backoff.
+        now_ref[0] = datetime(2026, 12, 21, 9, 45, 59, tzinfo=IST)
+        sleeps.clear()
+        expiring_sig = _equity_signal("sig-expire-1", "TCS")
+
+        async def _advance_past_expiry(delay: float) -> None:
+            sleeps.append(delay)
+            now_ref[0] = datetime(2026, 12, 21, 9, 46, 2, tzinfo=IST)
+
+        bot._sleep = _advance_past_expiry
+        app.bot.send_message.side_effect = [TelegramError("transient")]
+        with caplog.at_level("WARNING", logger="alerts.telegram_bot"):
+            assert await bot.send_signal(expiring_sig) is False
+        assert sleeps == [0.5]
+        assert app.bot.send_message.await_count == 4
     finally:
         await db.close()

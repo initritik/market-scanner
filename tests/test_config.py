@@ -101,8 +101,16 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.fno_iv_rank_threshold == 70.0
 
     # Runtime defaults
+    assert settings.stream_start_time == time(9, 10)
     assert settings.market_open == time(9, 15)
     assert settings.market_close == time(15, 30)
+    assert settings.candle_close_grace_seconds == 2.0
+    assert settings.intraday_max_alert_age_seconds == 60.0
+    assert settings.telegram_send_retries == 3
+    assert settings.telegram_retry_base_seconds == 0.5
+    assert settings.stream_queue_size == 10_000
+    assert settings.eval_queue_size == 10_000
+    assert settings.alert_queue_size == 2_000
     assert settings.feed_stale_seconds == 5
     assert settings.api_min_interval_seconds == 1.1
     assert settings.api_timeout_seconds == 10
@@ -191,6 +199,14 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("INTRADAY_RVOL_LOOKBACK_SESSIONS", "0"),
         ("INTRADAY_STOP_LOOKBACK_MINUTES", "0"),
         ("INTRADAY_START", "15:00"),
+        ("STREAM_START_TIME", "09:15"),
+        ("CANDLE_CLOSE_GRACE_SECONDS", "-1"),
+        ("INTRADAY_MAX_ALERT_AGE_SECONDS", "0"),
+        ("TELEGRAM_SEND_RETRIES", "-1"),
+        ("TELEGRAM_RETRY_BASE_SECONDS", "0"),
+        ("STREAM_QUEUE_SIZE", "0"),
+        ("EVAL_QUEUE_SIZE", "0"),
+        ("ALERT_QUEUE_SIZE", "0"),
     ],
 )
 def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:

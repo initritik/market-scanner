@@ -110,6 +110,7 @@ def _intraday_1m_rows(
 async def _emit_ticks(ctx: ApplicationContext, ticks: list[Tick]) -> None:
     for tick in ticks:
         ctx.stream_manager._clock = lambda t=tick.timestamp: t
+        ctx.telegram_bot._clock = lambda t=tick.timestamp: t
         ctx.stream_manager._last_tick_ts = tick.timestamp
         emitted = ctx.aggregator.process_tick(tick)
         for bar in emitted:
@@ -324,6 +325,9 @@ async def test_intraday_e2e_premarket_ticks_bullish_and_bearish_plus_rerun(
 
         summary_logs = [rec.message for rec in caplog.records if "Intraday 15m summary" in rec.message]
         assert len(summary_logs) == 2
+        assert "max_queue_depth=" in summary_logs[0]
+        assert "dropped=" in summary_logs[0]
+        assert "alert_delay_s=" in summary_logs[0]
     finally:
         await _shutdown_ctx(ctx)
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from typing import Any
 from uuid import uuid4
@@ -33,7 +34,7 @@ from alerts.formatter import (
     format_swing_alert,
     split_telegram_message,
 )
-from common.clock import current_trading_date, now_ist
+from common.clock import current_trading_date, now_ist, to_ist
 from common.errors import DataValidationError
 from common.logging_config import redact_secrets
 from common.models import (
@@ -199,6 +200,7 @@ class ScannerTelegramBot:
         application: Application | None = None,
         trading_day_provider: Callable[[], date] = current_trading_date,
         clock: Callable[[], datetime] = now_ist,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         conversation_timeout_seconds: int = 300,
     ) -> None:
         self._settings = settings
@@ -209,8 +211,10 @@ class ScannerTelegramBot:
         self._status_provider = status_provider
         self._trading_day_provider = trading_day_provider
         self._clock = clock
+        self._sleep = sleep
         self._conversation_timeout_seconds = conversation_timeout_seconds
         self._sent_action_keys: set[tuple[str, str, str]] = set()
+        self._sent_signal_ids: set[str] = set()
 
         self._app: Application = application or (
             Application.builder().token(settings.telegram_bot_token).build()
@@ -259,20 +263,46 @@ class ScannerTelegramBot:
         text: str,
         *,
         reply_markup: InlineKeyboardMarkup | None = None,
-    ) -> None:
+        is_fresh: Callable[[], bool] | None = None,
+    ) -> bool:
         chunks = split_telegram_message(text)
+        max_retries = self._settings.telegram_send_retries
+        base_delay = self._settings.telegram_retry_base_seconds
         for idx, chunk in enumerate(chunks):
             markup = reply_markup if idx == len(chunks) - 1 else None
-            try:
-                await self._app.bot.send_message(
-                    chat_id=self._chat_id,
-                    text=chunk,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=markup,
-                )
-            except (TelegramError, OSError) as exc:
-                logger.error("Telegram send failed: %s", redact_secrets(str(exc)))
-                return
+            sent_chunk = False
+            for attempt in range(max_retries + 1):
+                if is_fresh is not None and not is_fresh():
+                    return False
+                try:
+                    await self._app.bot.send_message(
+                        chat_id=self._chat_id,
+                        text=chunk,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                    sent_chunk = True
+                    break
+                except (TelegramError, OSError) as exc:
+                    if attempt >= max_retries:
+                        logger.error(
+                            "Telegram send failed after %d attempt(s): %s",
+                            attempt + 1,
+                            redact_secrets(str(exc)),
+                        )
+                        return False
+                    delay = base_delay * (2**attempt)
+                    logger.warning(
+                        "Telegram send failed (attempt %d/%d); retrying in %.2fs: %s",
+                        attempt + 1,
+                        max_retries + 1,
+                        delay,
+                        redact_secrets(str(exc)),
+                    )
+                    await self._sleep(delay)
+            if not sent_chunk:
+                return False
+        return True
 
     async def _safe_reply(self, update: Update, text: str) -> None:
         msg = update.effective_message
@@ -305,15 +335,45 @@ class ScannerTelegramBot:
     # Outbound API
     # ------------------------------------------------------------------
 
-    async def send_signal(self, signal: Signal) -> None:
-        """Format and send a signal alert with inline TAKE / MUTE buttons."""
+    async def send_signal(self, signal: Signal) -> bool:
+        """Format and send a signal alert with retries, deduplication, and intraday staleness guard."""
+        if signal.id in self._sent_signal_ids:
+            return False
+
+        is_fresh: Callable[[], bool] | None = None
         if signal.section == Section.INTRADAY:
+            max_age = self._settings.intraday_max_alert_age_seconds
+
+            def _check_fresh() -> bool:
+                age = (to_ist(self._clock()) - to_ist(signal.timestamp)).total_seconds()
+                if age > max_age:
+                    logger.warning(
+                        "Dropping stale intraday alert for %s (id=%s): age=%.1fs > max=%.1fs.",
+                        signal.symbol,
+                        signal.id,
+                        age,
+                        max_age,
+                    )
+                    return False
+                return True
+
+            if not _check_fresh():
+                return False
+            is_fresh = _check_fresh
             text = format_intraday_alert(signal)
         elif signal.section == Section.SWING:
             text = format_swing_alert(signal)
         else:
             text = format_fno_alert(signal)
-        await self._send_html(text, reply_markup=_signal_keyboard(signal.id))
+
+        delivered = await self._send_html(
+            text,
+            reply_markup=_signal_keyboard(signal.id),
+            is_fresh=is_fresh,
+        )
+        if delivered:
+            self._sent_signal_ids.add(signal.id)
+        return delivered
 
     async def send_notification(self, message: str) -> None:
         """Send a plain escaped notification message."""

@@ -305,3 +305,68 @@ async def test_heartbeat_single_warning_resume_and_off_hours() -> None:
     assert manager.is_feed_stale() is False
     assert len(warnings) == 1
     await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_nonblocking_ingestion_control_priority_and_clock_close() -> None:
+    created: list[_FakeStreamer] = []
+    agg = CandleAggregator()
+    now_ref = [datetime(2026, 12, 21, 9, 34, 0, tzinfo=IST)]
+    received_candles: list[Any] = []
+
+    def sync_on_candles(candles: list[Any]) -> None:
+        received_candles.extend(candles)
+
+    async def fast_sleep(delay: float) -> None:
+        await asyncio.sleep(0.005)
+
+    def factory(api_client: Any, keys: list[str]) -> _FakeStreamer:
+        s = _FakeStreamer(api_client, keys)
+        created.append(s)
+        return s
+
+    manager = StreamManager(
+        _settings(),
+        agg,
+        on_candles=sync_on_candles,
+        streamer_factory=factory,
+        clock=lambda: now_ref[0],
+        sleep=fast_sleep,
+        heartbeat_interval_seconds=10.0,
+        close_grace_seconds=2.0,
+        close_check_interval_seconds=0.01,
+        max_queue_size=2,
+    )
+    await manager.start(["NSE_EQ|QUIET", "NSE_EQ|A"])
+
+    # Fill data queue (maxsize=2); control events (open/close/error) MUST NEVER be dropped!
+    manager._put_nowait(("message", {}))
+    manager._put_nowait(("message", {}))
+    manager._put_nowait(("message", {}))  # dropped (data full)
+    manager._put_nowait(("open", None))
+    stats = manager.get_queue_stats()
+    assert stats["dropped_stream_messages"] == 1
+    assert stats["control_queue_depth"] == 1
+    assert stats["max_stream_queue_depth"] == 2
+    await asyncio.sleep(0.03)
+    assert manager.is_connected() is True
+    assert manager.consume_interval_queue_stats() == {"max_depth": 2, "dropped": 1}
+
+    # Feed a tick for QUIET at 09:34:00, then advance clock past 09:35:02 with NO new tick.
+    ts_ms = int(now_ref[0].timestamp() * 1000)
+    created[0].emit(
+        "message",
+        {
+            "currentTs": str(ts_ms),
+            "feeds": {"NSE_EQ|QUIET": {"fullFeed": {"marketFF": {"ltpc": {"ltp": 100.0, "ltt": str(ts_ms)}, "vtt": "500"}}}},
+        },
+    )
+    await asyncio.sleep(0.02)
+    assert len(received_candles) == 0
+
+    now_ref[0] = datetime(2026, 12, 21, 9, 35, 3, tzinfo=IST)
+    await asyncio.sleep(0.05)
+    assert len(received_candles) == 1
+    assert received_candles[0].instrument_key == "NSE_EQ|QUIET"
+    assert received_candles[0].timestamp == datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+    await manager.stop()

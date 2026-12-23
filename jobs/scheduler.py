@@ -114,7 +114,12 @@ class ScannerScheduler:
 
         jobs: tuple[tuple[str, int, int, Callable[[], Awaitable[Any]]], ...] = (
             ("PREMARKET_INGESTION", 8, 45, self._run_premarket),
-            ("START_WEBSOCKET_STREAM", 9, 15, self._run_start_stream),
+            (
+                "START_WEBSOCKET_STREAM",
+                self._settings.stream_start_time.hour,
+                self._settings.stream_start_time.minute,
+                self._run_start_stream,
+            ),
             ("START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
             ("SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
             ("MIS_SQUAREOFF_REMINDER", 15, 5, self._run_squareoff_reminder),

@@ -153,12 +153,14 @@ class StreamManager:
         aggregator: CandleAggregator,
         *,
         notify: Callable[[str], Awaitable[None]] | None = None,
-        on_candles: Callable[[list[Candle]], Awaitable[None] | None] | None = None,
+        on_candles: Callable[[list[Candle]], None] | None = None,
         streamer_factory: Callable[[Any, list[str]], Any] | None = None,
         clock: Callable[[], datetime] = now_ist,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         heartbeat_interval_seconds: float = 1.0,
-        max_queue_size: int = 10_000,
+        close_grace_seconds: float | None = None,
+        close_check_interval_seconds: float = 0.25,
+        max_queue_size: int | None = None,
     ) -> None:
         self._settings = settings
         self._aggregator = aggregator
@@ -168,13 +170,24 @@ class StreamManager:
         self._clock = clock
         self._sleep = sleep
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
-        self._max_queue_size = max_queue_size
+        self._close_grace_seconds = (
+            settings.candle_close_grace_seconds if close_grace_seconds is None else max(0.0, close_grace_seconds)
+        )
+        self._close_check_interval_seconds = max(0.01, close_check_interval_seconds)
+        self._max_queue_size = settings.stream_queue_size if max_queue_size is None else max(1, max_queue_size)
 
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._control_queue: asyncio.Queue[tuple[str, Any]] | None = None
         self._queue: asyncio.Queue[tuple[str, Any]] | None = None
+        self._event_ready: asyncio.Event | None = None
         self._consumer_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._close_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+
+        self._max_queue_depth = 0
+        self._dropped_messages = 0
+        self._interval_dropped_messages = 0
 
         self._streamer: Any = None
         self._running = False
@@ -224,12 +237,64 @@ class StreamManager:
         loop.call_soon_threadsafe(self._put_nowait, (event_name, payload))
 
     def _put_nowait(self, item: tuple[str, Any]) -> None:
+        event_name = item[0]
+        if event_name != "message":
+            if self._control_queue is None:
+                return
+            self._control_queue.put_nowait(item)
+            if self._event_ready is not None:
+                self._event_ready.set()
+            return
+
         if self._queue is None:
             return
         try:
             self._queue.put_nowait(item)
+            depth = self._queue.qsize()
+            if depth > self._max_queue_depth:
+                self._max_queue_depth = depth
+            if self._event_ready is not None:
+                self._event_ready.set()
         except asyncio.QueueFull:
-            logger.warning("StreamManager event queue full; dropping event '%s'.", item[0])
+            self._dropped_messages += 1
+            self._interval_dropped_messages += 1
+            if self._dropped_messages == 1 or self._dropped_messages % 100 == 0:
+                logger.warning(
+                    "StreamManager data queue full (size=%d); dropped message (total_dropped=%d).",
+                    self._max_queue_size,
+                    self._dropped_messages,
+                )
+
+    def _dispatch_candles_nonblocking(self, candles: list[Candle]) -> None:
+        if not candles or self._on_candles is None:
+            return
+        result = self._on_candles(candles)
+        # Never await downstream evaluation or Telegram inside tick ingestion.
+        if asyncio.iscoroutine(result):
+            logger.warning(
+                "StreamManager on_candles returned a coroutine; scheduling detached task instead of blocking ingestion."
+            )
+            asyncio.create_task(result, name="stream-on-candles-detached")
+
+    def get_queue_stats(self) -> dict[str, int]:
+        """Return current and cumulative stream queue metrics."""
+        return {
+            "stream_queue_depth": self._queue.qsize() if self._queue is not None else 0,
+            "control_queue_depth": self._control_queue.qsize() if self._control_queue is not None else 0,
+            "max_stream_queue_depth": self._max_queue_depth,
+            "dropped_stream_messages": self._dropped_messages,
+        }
+
+    def consume_interval_queue_stats(self) -> dict[str, int]:
+        """Return max queue depth and dropped count since last call, then reset interval counters."""
+        current_depth = self._queue.qsize() if self._queue is not None else 0
+        snapshot = {
+            "max_depth": self._max_queue_depth,
+            "dropped": self._interval_dropped_messages,
+        }
+        self._max_queue_depth = current_depth
+        self._interval_dropped_messages = 0
+        return snapshot
 
     def _attach_callbacks(self, streamer: Any) -> None:
         # Disable SDK auto-reconnect so only this manager controls reconnection.
@@ -258,7 +323,12 @@ class StreamManager:
         self._required_keys = set(self._base_keys | self._active_trade_keys)
 
         self._loop = asyncio.get_running_loop()
+        self._control_queue = asyncio.Queue()
         self._queue = asyncio.Queue(maxsize=self._max_queue_size)
+        self._event_ready = asyncio.Event()
+        self._max_queue_depth = 0
+        self._dropped_messages = 0
+        self._interval_dropped_messages = 0
         self._running = True
         self._auth_failed = False
         self._connected = False
@@ -270,6 +340,7 @@ class StreamManager:
 
         self._consumer_task = asyncio.create_task(self._consume_loop(), name="stream-consumer")
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="stream-heartbeat")
+        self._close_task = asyncio.create_task(self._candle_close_loop(), name="stream-candle-closer")
 
         try:
             await self._connect_once()
@@ -282,10 +353,10 @@ class StreamManager:
         self._running = False
         self._connected = False
 
-        for task in (self._reconnect_task, self._heartbeat_task, self._consumer_task):
+        for task in (self._reconnect_task, self._heartbeat_task, self._close_task, self._consumer_task):
             if task is not None and not task.done():
                 task.cancel()
-        for task in (self._reconnect_task, self._heartbeat_task, self._consumer_task):
+        for task in (self._reconnect_task, self._heartbeat_task, self._close_task, self._consumer_task):
             if task is not None:
                 try:
                     await task
@@ -294,6 +365,7 @@ class StreamManager:
 
         self._reconnect_task = None
         self._heartbeat_task = None
+        self._close_task = None
         self._consumer_task = None
 
         if self._streamer is not None:
@@ -411,9 +483,20 @@ class StreamManager:
                 logger.error("WebSocket reconnect attempt failed: %s", redact_secrets(str(exc)))
 
     async def _consume_loop(self) -> None:
-        assert self._queue is not None
+        assert self._queue is not None and self._control_queue is not None and self._event_ready is not None
         while self._running:
-            event_name, payload = await self._queue.get()
+            if self._control_queue.empty() and self._queue.empty():
+                self._event_ready.clear()
+                if self._control_queue.empty() and self._queue.empty():
+                    await self._event_ready.wait()
+                continue
+
+            # Always prioritize control events (open/close/error) ahead of market data messages.
+            if not self._control_queue.empty():
+                event_name, payload = self._control_queue.get_nowait()
+            else:
+                event_name, payload = self._queue.get_nowait()
+
             if event_name == "open":
                 self._connected = True
                 self._reconnect_attempt = 0
@@ -437,10 +520,7 @@ class StreamManager:
                 for tick in ticks:
                     emitted_candles.extend(self._aggregator.process_tick(tick))
 
-                if emitted_candles and self._on_candles is not None:
-                    callback_result = self._on_candles(emitted_candles)
-                    if asyncio.iscoroutine(callback_result):
-                        await callback_result
+                self._dispatch_candles_nonblocking(emitted_candles)
                 continue
 
             if event_name == "close":
@@ -459,6 +539,17 @@ class StreamManager:
                         await self._notify(
                             "CRITICAL: Upstox WebSocket authentication failed (401). Reconnect stopped."
                         )
+
+    async def _candle_close_loop(self) -> None:
+        while self._running:
+            await self._sleep(self._close_check_interval_seconds)
+            if not self._running:
+                return
+            closed = self._aggregator.close_expired_bars(
+                self._clock(), grace_seconds=self._close_grace_seconds
+            )
+            if closed:
+                self._dispatch_candles_nonblocking(closed)
 
     async def _heartbeat_loop(self) -> None:
         while self._running:

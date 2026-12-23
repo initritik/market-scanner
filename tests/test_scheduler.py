@@ -43,7 +43,7 @@ async def test_scheduler_registers_all_ist_mon_fri_jobs(tmp_path: Path) -> None:
         jobs = {job.id: job for job in scheduler._scheduler.get_jobs()}
         expected = {
             "PREMARKET_INGESTION": (8, 45),
-            "START_WEBSOCKET_STREAM": (9, 15),
+            "START_WEBSOCKET_STREAM": (9, 10),
             "START_FNO_POLLING": (9, 20),
             "SWING_GAP_INVALIDATION": (9, 25),
             "MIS_SQUAREOFF_REMINDER": (15, 5),

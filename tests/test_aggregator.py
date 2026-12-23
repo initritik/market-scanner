@@ -145,3 +145,50 @@ def test_bounded_memory_and_recent_15m_limit() -> None:
     assert agg.get_cumulative_volume(key, recent_1m[-1].timestamp) == 1480
     assert agg.get_cumulative_volume(key) == 1480
     assert agg.get_cumulative_volume("NSE_EQ|UNKNOWN") is None
+
+
+def test_preopen_excluded_volume_accurate_and_clock_close_rejects_late_ticks() -> None:
+    agg = CandleAggregator()
+
+    # 1. Pre-open tick at 09:12 with auction vtt=500 must NOT create any bar or OR.
+    key = "NSE_EQ|OPENCHECK"
+    assert agg.process_tick(_tick(key, datetime(2026, 12, 21, 9, 12, 0, tzinfo=IST), 100.0, vtt=500)) == []
+    assert agg.get_latest_price(key) is None
+    assert agg.get_latest_1m(key) is None
+    assert agg.get_opening_range(key) is None
+
+    # Continuous open at 09:15:01 with vtt=600 -> delta=100; 09:15:30 vtt=800 -> delta=200 (total 300).
+    assert agg.process_tick(_tick(key, datetime(2026, 12, 21, 9, 15, 1, tzinfo=IST), 101.0, vtt=600)) == []
+    assert agg.process_tick(_tick(key, datetime(2026, 12, 21, 9, 15, 30, tzinfo=IST), 102.0, vtt=800)) == []
+    emitted = agg.close_expired_bars(datetime(2026, 12, 21, 9, 16, 2, tzinfo=IST), grace_seconds=2.0)
+    assert len(emitted) == 1 and emitted[0].interval == "1m"
+    assert emitted[0].timestamp == datetime(2026, 12, 21, 9, 15, tzinfo=IST)
+    assert emitted[0].open == 101.0
+    assert emitted[0].volume == 300
+    assert agg.get_cumulative_volume(key, emitted[0].timestamp) == 800
+
+    # Late tick at 09:15:45 after clock close MUST NOT reopen or duplicate the 09:15 1m bar.
+    late = agg.process_tick(_tick(key, datetime(2026, 12, 21, 9, 15, 45, tzinfo=IST), 105.0, vtt=900))
+    assert late == []
+    assert agg._states[key].current_1m is None
+    assert agg.close_expired_bars(datetime(2026, 12, 21, 9, 16, 10, tzinfo=IST), grace_seconds=2.0) == []
+    assert len(agg.get_recent_1m(key, limit=10)) == 1
+    assert agg.get_latest_1m(key).close == 102.0  # type: ignore[union-attr]
+
+    # 2. Pre-open reset case: pre-open vtt=5000, continuous open resets to vtt=100 -> clean anchor (0 delta).
+    key_reset = "NSE_EQ|RESET"
+    assert agg.process_tick(_tick(key_reset, datetime(2026, 12, 21, 9, 11, 0, tzinfo=IST), 50.0, vtt=5000)) == []
+    assert agg.process_tick(_tick(key_reset, datetime(2026, 12, 21, 9, 15, 0, tzinfo=IST), 51.0, vtt=100)) == []
+    assert agg.process_tick(_tick(key_reset, datetime(2026, 12, 21, 9, 15, 30, tzinfo=IST), 52.0, vtt=300)) == []
+    closed_reset = agg.close_expired_bars(datetime(2026, 12, 21, 9, 16, 2, tzinfo=IST), grace_seconds=2.0)
+    assert len(closed_reset) == 1
+    assert closed_reset[0].volume == 200
+    assert agg._states[key_reset].vtt_reset_seen is False
+    assert agg.get_cumulative_volume(key_reset, closed_reset[0].timestamp) == 300
+
+    # 3. Not closed before grace deadline expires (fresh aggregator with no earlier 15m bars).
+    agg_wait = CandleAggregator()
+    key_wait = "NSE_EQ|WAIT"
+    agg_wait.process_tick(_tick(key_wait, datetime(2026, 12, 21, 9, 34, 10, tzinfo=IST), 100.0, vtt=100))
+    assert agg_wait.close_expired_bars(datetime(2026, 12, 21, 9, 35, 1, tzinfo=IST), grace_seconds=2.0) == []
+    assert len(agg_wait.close_expired_bars(datetime(2026, 12, 21, 9, 35, 2, tzinfo=IST), grace_seconds=2.0)) == 1
