@@ -93,7 +93,9 @@ async def test_bullish_and_bearish_signals_and_duplicate_prevention(tmp_path: Pa
         assert sig.entry_price == pytest.approx(105.05)
         assert sig.stop_loss == pytest.approx(104.45)
         assert sig.target_1 == pytest.approx(105.05 + 2.0 * (105.05 - 104.45))
-        assert sig.suggested_qty == int(1000.0 // abs(105.05 - 104.45))
+        # Risk qty = floor(1000 / 0.60) = 1666; capped by INTRADAY_MAX_POSITION_VALUE_INR=100000 -> floor(100000 / 105.05) = 951
+        assert sig.suggested_qty == 951
+        assert sig.suggested_qty * sig.entry_price <= 100_000.0
         assert sig.metadata["scores"] == {
             "index_sector_alignment": 1,
             "opening_range_breakout": 1,
@@ -104,6 +106,8 @@ async def test_bullish_and_bearish_signals_and_duplicate_prevention(tmp_path: Pa
         assert sig.metadata["orh"] == 104.0
         assert sig.metadata["pdl"] == 98.0
         assert sig.metadata["rvol"] == pytest.approx(2.0)
+        assert sig.metadata["futures_oi"] == 105000
+        assert sig.metadata["futures_oi_change"] == 5000
 
         # Duplicate prevention for same symbol, section, timeframe, and day
         dup_candle = Candle(
@@ -250,5 +254,150 @@ async def test_midday_muting_window_and_guardrail_filters(tmp_path: Path) -> Non
         # Daily loss lock blocks other symbols too
         await repo.set_daily_control(trading_day, daily_loss_locked=True)
         assert await scanner.evaluate_completed_candle(_instrument("AXISBANK"), candle, baseline, idx, sec, fut) is None
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_intraday_position_value_cap_and_min_stop_pct(tmp_path: Path) -> None:
+    db = Database(tmp_path / "intra_caps.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    trading_day = date(2026, 12, 21)
+    try:
+        # 1. Position value cap: entry ~4492.0, stop ~4465.0 (0.60% >= 0.5% default).
+        #    Risk qty = floor(1000 / 27) = 37 (Rs 1,66,204); capped at floor(100000 / 4492) = 22.
+        settings = _settings(INTRADAY_RISK_INR="1000", INTRADAY_MAX_POSITION_VALUE_INR="100000")
+        risk_mgr = PortfolioRiskManager(repo, settings, trading_day_provider=lambda: trading_day)
+        scanner = IntradayScanner(settings, repo, risk_mgr)
+        inst = Instrument(
+            instrument_key="NSE_EQ|ACUTAAS",
+            segment="NSE_EQ",
+            instrument_type="EQ",
+            exchange="NSE",
+            trading_symbol="ACUTAAS",
+            name="ACUTAAS",
+            lot_size=1,
+            tick_size=0.10,
+            sector="IT",
+            sector_index_key="NSE_INDEX|Nifty IT",
+            active=True,
+        )
+        baseline = {"orh": 4490.0, "orl": 4450.0, "pdh": 4491.9, "pdl": 4440.0, "rvol_baseline_volume": 1000.0}
+        idx = {"ltp": 24100.0, "previous_close": 24000.0}
+        sec = {"ltp": 39100.0, "previous_close": 39000.0}
+        fut = {"ltp": 4510.0, "previous_close": 4490.0, "oi": 55000, "previous_oi": 50000}
+
+        wide_candle = Candle(
+            instrument_key=inst.instrument_key,
+            timestamp=datetime(2026, 12, 21, 9, 45, tzinfo=IST),
+            interval="15m",
+            open=4490.0,
+            high=4508.0,
+            low=4465.1,
+            close=4505.0,
+            volume=2000,
+            vwap=4480.0,
+        )
+        sig = await scanner.evaluate_completed_candle(inst, wide_candle, baseline, idx, sec, fut)
+        assert sig is not None
+        assert sig.entry_price == pytest.approx(4492.0)
+        assert sig.stop_loss == pytest.approx(4465.0)
+        assert sig.suggested_qty == 22
+        assert sig.suggested_qty * sig.entry_price <= 100_000.0
+
+        # 2. Entry price above max_notional -> qty floors to 0 -> skipped.
+        tiny_cap_settings = _settings(INTRADAY_MAX_POSITION_VALUE_INR="4000")
+        tiny_scanner = IntradayScanner(
+            tiny_cap_settings,
+            repo,
+            PortfolioRiskManager(repo, tiny_cap_settings, trading_day_provider=lambda: trading_day),
+        )
+        assert (
+            await tiny_scanner.evaluate_completed_candle(
+                _instrument("COSTLY"),
+                wide_candle,
+                baseline,
+                idx,
+                sec,
+                fut,
+            )
+            is None
+        )
+
+        # 3. Tight stop (0.365% < 0.5% default) -> skipped with reason 'stop_too_tight'.
+        tight_candle = Candle(
+            instrument_key="NSE_EQ|TIGHTCO",
+            timestamp=datetime(2026, 12, 21, 9, 45, tzinfo=IST),
+            interval="15m",
+            open=4490.0,
+            high=4505.0,
+            low=4475.7,
+            close=4502.0,
+            volume=2000,
+            vwap=4480.0,
+        )
+        tight_inst = Instrument(
+            instrument_key="NSE_EQ|TIGHTCO",
+            segment="NSE_EQ",
+            instrument_type="EQ",
+            exchange="NSE",
+            trading_symbol="TIGHTCO",
+            name="TIGHTCO",
+            lot_size=1,
+            tick_size=0.10,
+            sector="IT",
+            sector_index_key="NSE_INDEX|Nifty IT",
+            active=True,
+        )
+        skip_reasons: list[str] = []
+        assert (
+            await scanner.evaluate_completed_candle(
+                tight_inst, tight_candle, baseline, idx, sec, fut, on_skip=skip_reasons.append
+            )
+            is None
+        )
+        assert skip_reasons == ["stop_too_tight"]
+
+        # 4. Exact boundary (stop distance == 0.50%) passes.
+        boundary_inst = Instrument(
+            instrument_key="NSE_EQ|BOUNDCO",
+            segment="NSE_EQ",
+            instrument_type="EQ",
+            exchange="NSE",
+            trading_symbol="BOUNDCO",
+            name="BOUNDCO",
+            lot_size=1,
+            tick_size=0.05,
+            sector="IT",
+            sector_index_key="NSE_INDEX|Nifty IT",
+            active=True,
+        )
+        boundary_baseline = {"orh": 199.0, "orl": 195.0, "pdh": 199.95, "pdl": 194.0, "rvol_baseline_volume": 1000.0}
+        boundary_candle = Candle(
+            instrument_key=boundary_inst.instrument_key,
+            timestamp=datetime(2026, 12, 21, 9, 45, tzinfo=IST),
+            interval="15m",
+            open=200.0,
+            high=201.5,
+            low=199.05,  # stop = floor(199.05 - 0.05) = 199.00; entry = 200.00 -> exactly 0.50%
+            close=201.0,
+            volume=2000,
+            vwap=199.5,
+        )
+        boundary_skips: list[str] = []
+        boundary_sig = await scanner.evaluate_completed_candle(
+            boundary_inst,
+            boundary_candle,
+            boundary_baseline,
+            idx,
+            sec,
+            fut,
+            on_skip=boundary_skips.append,
+        )
+        assert boundary_sig is not None
+        assert boundary_sig.entry_price == pytest.approx(200.0)
+        assert boundary_sig.stop_loss == pytest.approx(199.0)
+        assert boundary_skips == []
     finally:
         await db.close()

@@ -67,12 +67,14 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.fno_max_lot_risk_inr == 2000.0
     assert settings.daily_max_loss_inr == 3000.0
     assert settings.max_positions_per_sector == 2
+    assert settings.intraday_max_position_value_inr == 100000.0
     assert settings.swing_max_position_value_inr == 100000.0
 
     # Intraday defaults
     assert settings.intraday_score_threshold == 4
     assert settings.rvol_threshold == 1.5
     assert settings.vwap_buffer_pct == 0.0015
+    assert settings.intraday_min_stop_pct == 0.5
     assert settings.midday_start == time(11, 30)
     assert settings.midday_end == time(13, 30)
 
@@ -173,13 +175,23 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("DAILY_MAX_LOSS_INR", "0"),
         ("MAX_POSITIONS_PER_SECTOR", "0"),
         ("MAX_POSITIONS_PER_SECTOR", "-2"),
+        ("INTRADAY_MAX_POSITION_VALUE_INR", "-1000"),
+        ("INTRADAY_MAX_POSITION_VALUE_INR", "0"),
         ("SWING_MAX_POSITION_VALUE_INR", "-1000"),
         ("SWING_MAX_POSITION_VALUE_INR", "0"),
+        ("INTRADAY_MIN_STOP_PCT", "-0.1"),
+        ("INTRADAY_MIN_STOP_PCT", "100"),
+        ("INTRADAY_MIN_STOP_PCT", "105"),
     ],
 )
 def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:
     with pytest.raises(ConfigurationError):
         load_settings(_valid_env(**{env_key: bad_value}))
+
+
+def test_intraday_min_stop_pct_zero_allowed() -> None:
+    settings = load_settings(_valid_env(INTRADAY_MIN_STOP_PCT="0"))
+    assert settings.intraday_min_stop_pct == 0.0
 
 
 @pytest.mark.parametrize("bad_interval", ["0", "-60", "abc"])

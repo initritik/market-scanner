@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable
 from datetime import time
@@ -15,6 +16,8 @@ from config import Settings
 from risk.portfolio import PortfolioRiskManager
 from risk.sizing import calculate_equity_quantity, calculate_target
 from storage.repositories import ScannerRepository
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_TICK_SIZE = 0.05
 _INTRADAY_START = time(9, 30)
@@ -143,6 +146,8 @@ class IntradayScanner:
         index_state: dict[str, Any],
         sector_state: dict[str, Any],
         futures_state: dict[str, Any],
+        *,
+        on_skip: Callable[[str], None] | None = None,
     ) -> Signal | None:
         """Evaluate a completed 15m candle; persist and return a Signal if triggered."""
         # Reject wrong intervals or explicitly incomplete candle/baseline data.
@@ -212,6 +217,10 @@ class IntradayScanner:
             score_vwap = 0
 
         # 5. Futures OI buildup (+1 / -1 / 0)
+        raw_fut_oi = _finite_float(futures_state.get("oi")) if isinstance(futures_state, dict) else None
+        fut_oi: int | float | None = None
+        if raw_fut_oi is not None and raw_fut_oi >= 0:
+            fut_oi = int(raw_fut_oi) if raw_fut_oi.is_integer() else raw_fut_oi
         fut_price_change, fut_oi_change = _extract_futures_changes(futures_state)
         if fut_price_change is not None and fut_oi_change is not None and fut_oi_change > 0:
             if fut_price_change > 0:
@@ -256,6 +265,24 @@ class IntradayScanner:
             if entry_price <= 0 or stop_loss <= entry_price:
                 return None
 
+        stop_distance_pct = float(
+            (abs(Decimal(str(entry_price)) - Decimal(str(stop_loss))) / Decimal(str(entry_price)))
+            * Decimal("100")
+        )
+        if stop_distance_pct < self._settings.intraday_min_stop_pct:
+            logger.info(
+                "Skipping intraday %s signal for %s: stop distance %.3f%% < min %.3f%% (entry=%.2f, stop=%.2f).",
+                direction.value,
+                symbol_upper,
+                stop_distance_pct,
+                self._settings.intraday_min_stop_pct,
+                entry_price,
+                stop_loss,
+            )
+            if on_skip is not None:
+                on_skip("stop_too_tight")
+            return None
+
         target_1 = calculate_target(entry_price, stop_loss, 2.0, direction)
         target_2 = None
 
@@ -263,6 +290,7 @@ class IntradayScanner:
             entry_price,
             stop_loss,
             self._settings.intraday_risk_inr,
+            max_notional=self._settings.intraday_max_position_value_inr,
             direction=direction,
         )
         if suggested_qty <= 0:
@@ -285,6 +313,7 @@ class IntradayScanner:
             "atp": atp,
             "vwap_deviation": vwap_deviation,
             "rvol": rvol,
+            "futures_oi": fut_oi,
             "futures_price_change": fut_price_change,
             "futures_oi_change": fut_oi_change,
             "index_alignment": index_alignment,

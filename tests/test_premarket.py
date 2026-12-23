@@ -80,7 +80,7 @@ def _write_bod_gz(path: Path) -> Path:
             "name": "HDFC Bank Ltd",
             "isin": "INE040A01034",
             "lot_size": 1,
-            "tick_size": 0.05,
+            "tick_size": 5.0,
         },
         {
             "segment": "NSE_FO",
@@ -93,7 +93,7 @@ def _write_bod_gz(path: Path) -> Path:
             "underlying_key": "NSE_EQ|HDFCBANK",
             "expiry": _epoch_ms(2026, 12, 31),
             "lot_size": 550,
-            "tick_size": 0.05,
+            "tick_size": 10,
         },
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -225,6 +225,14 @@ async def test_premarket_happy_path_and_token_warning(tmp_path: Path) -> None:
         bank_bl = await repo.get_daily_baseline("NSE_INDEX|Nifty Bank", trading_day)
         assert nifty_bl is not None and nifty_bl["pdc"] == pytest.approx(100.0 + 219 * 0.5)
         assert bank_bl is not None and bank_bl["pdc"] == pytest.approx(100.0 + 219 * 0.5)
+
+        # Verify paise tick_size values converted once to rupees in instruments table
+        eq_inst = await repo.get_instrument("NSE_EQ|HDFCBANK")
+        fut_inst = await repo.get_instrument("NSE_FO|HDFCBANK_FUT")
+        opt_inst = await repo.get_instrument("NSE_FO|HDFCBANK_26DEC1700CE")
+        assert eq_inst is not None and eq_inst.tick_size == 0.05
+        assert fut_inst is not None and fut_inst.tick_size == 0.10
+        assert opt_inst is not None and opt_inst.tick_size is None
 
         # Token must never appear in notifications
         assert all(_SECRET_TOKEN not in m for m in messages)
@@ -497,3 +505,124 @@ async def test_fno_ban_list_http_403_malformed_stale_and_empty_valid(tmp_path: P
             trading_day=trading_day,
             transport=httpx.MockTransport(stale_handler),
         )
+
+
+@pytest.mark.asyncio
+async def test_premarket_overwrites_stale_paise_tick_sizes_and_rerun_does_not_double_divide(
+    tmp_path: Path,
+) -> None:
+    from common.models import Instrument
+
+    trading_day = date(2026, 12, 21)
+    settings = _make_settings("2027-01-15T03:30:00+05:30")
+    db = Database(tmp_path / "pm_overwrite_ticks.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+
+    # Seed wrong paise-scaled tick sizes (5.0 / 10.0) as if written by the old parser.
+    await repo.upsert_instruments(
+        [
+            Instrument(
+                instrument_key="NSE_EQ|HDFCBANK",
+                segment="NSE_EQ",
+                instrument_type="EQ",
+                exchange="NSE",
+                trading_symbol="HDFCBANK",
+                name="HDFC Bank Ltd",
+                isin="INE040A01034",
+                lot_size=1,
+                tick_size=5.0,
+            ),
+            Instrument(
+                instrument_key="NSE_FO|HDFCBANK_FUT",
+                segment="NSE_FO",
+                instrument_type="FUT",
+                exchange="NSE",
+                trading_symbol="HDFCBANK26DECFUT",
+                name="HDFCBANK",
+                underlying_symbol="HDFCBANK",
+                underlying_key="NSE_EQ|HDFCBANK",
+                expiry_date=date(2026, 12, 31),
+                lot_size=550,
+                tick_size=10.0,
+            ),
+            Instrument(
+                instrument_key="NSE_FO|HDFCBANK_26DEC1700CE",
+                segment="NSE_FO",
+                instrument_type="CE",
+                exchange="NSE",
+                trading_symbol="HDFCBANK26DEC1700CE",
+                name="HDFCBANK26DEC1700CE",
+                underlying_key="NSE_EQ|HDFCBANK",
+                expiry_date=date(2026, 12, 31),
+                lot_size=550,
+                tick_size=5.0,
+            ),
+        ]
+    )
+
+    async def notify(msg: str) -> None:
+        pass
+
+    def rest_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/market/holidays":
+            return httpx.Response(200, json={"status": "success", "data": []})
+        raise AssertionError(f"Unexpected REST call: {request.url.path}")
+
+    cache_dir = tmp_path / "cache"
+
+    async def fake_bod(dest: Path, **kwargs: Any) -> Path:
+        if not dest.exists():
+            _write_bod_gz(dest)
+        return dest
+
+    async def fake_nifty(url: str, **kwargs: Any) -> list[dict[str, str]]:
+        return [{"symbol": "HDFCBANK", "industry": "Banking", "isin": "INE040A01034"}]
+
+    async def fake_daily(client, key: str, start, end) -> list[Candle]:
+        return _synthetic_daily_candles(key, 220, with_oi=key.startswith("NSE_FO|"))
+
+    async def fake_intraday(client, key: str, unit, interval, start, end) -> list[Candle]:
+        return _synthetic_15m_candles(key, 25)
+
+    async def fake_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "instrument_key": "NSE_FO|HDFCBANK_26DEC1700CE",
+                "trading_symbol": "HDFCBANK26DEC1700CE",
+                "expiry": "2026-12-31",
+                "strike_price": 1700.0,
+                "instrument_type": "CE",
+                "lot_size": 550,
+            }
+        ]
+
+    async def fake_ban(url: str, **kwargs: Any) -> list[str]:
+        return []
+
+    try:
+        async with _instant_rest_client(settings, rest_handler) as client:
+            for run_day in (trading_day, date(2026, 12, 22)):
+                await run_premarket(
+                    settings,
+                    client,
+                    repo,
+                    notify,
+                    trading_date=run_day,
+                    cache_dir=cache_dir,
+                    bod_downloader=fake_bod,
+                    nifty_fetcher=fake_nifty,
+                    ban_list_fetcher=fake_ban,
+                    daily_candles_fetcher=fake_daily,
+                    intraday_candles_fetcher=fake_intraday,
+                    option_contracts_fetcher=fake_contracts,
+                )
+
+        eq_inst = await repo.get_instrument("NSE_EQ|HDFCBANK")
+        fut_inst = await repo.get_instrument("NSE_FO|HDFCBANK_FUT")
+        opt_inst = await repo.get_instrument("NSE_FO|HDFCBANK_26DEC1700CE")
+        assert eq_inst is not None and eq_inst.tick_size == 0.05
+        assert fut_inst is not None and fut_inst.tick_size == 0.10
+        assert opt_inst is not None and opt_inst.tick_size is None
+    finally:
+        await db.close()

@@ -150,6 +150,10 @@ def format_intraday_alert(signal: Signal) -> str:
         else meta.get("sector_alignment")
     )
 
+    position_value: float | None = None
+    if _is_finite(signal.entry_price) and _is_finite(signal.suggested_qty):
+        position_value = float(signal.entry_price) * int(signal.suggested_qty)
+
     risk_amount: float | None = None
     if (
         _is_finite(signal.entry_price)
@@ -157,6 +161,11 @@ def format_intraday_alert(signal: Signal) -> str:
         and _is_finite(signal.suggested_qty)
     ):
         risk_amount = abs(float(signal.entry_price) - float(signal.stop_loss)) * int(signal.suggested_qty)
+
+    futures_oi = meta.get("futures_oi")
+    futures_oi_change = meta.get("futures_oi_change")
+    # Omit "Futures OI: N/A" when OI change is known (e.g., older signals or callers supplying only oi_change).
+    show_futures_oi_line = _is_finite(futures_oi) or not _is_finite(futures_oi_change)
 
     lines = [
         f"{icon} <b>{label}: {_esc(signal.symbol)}</b> (Score: {_fmt_score(signal.score)})",
@@ -167,11 +176,17 @@ def format_intraday_alert(signal: Signal) -> str:
         f"Stop-Loss: {_fmt_inr(signal.stop_loss)}",
         f"Target (1:2): {_fmt_inr(signal.target_1)}",
         f"RVOL: {_fmt_num(meta.get('rvol'), 2, 'x')}",
-        f"Futures OI: {_fmt_int(meta.get('futures_oi'))}",
-        f"OI Change: {_fmt_int(meta.get('futures_oi_change'))}",
-        f"Kite MIS Quantity: {_fmt_int(signal.suggested_qty)}",
-        f"Risk Amount: {_fmt_inr(risk_amount)}",
     ]
+    if show_futures_oi_line:
+        lines.append(f"Futures OI: {_fmt_int(futures_oi)}")
+    lines.extend(
+        [
+            f"OI Change: {_fmt_int(futures_oi_change)}",
+            f"Kite MIS Quantity: {_fmt_int(signal.suggested_qty)}",
+            f"Position Value: {_fmt_inr(position_value)}",
+            f"Risk Amount: {_fmt_inr(risk_amount)}",
+        ]
+    )
 
     if isinstance(sector_conc, dict) and sector_conc.get("warning") and sector_conc.get("message"):
         lines.extend(["", f"⚠️ {_esc(sector_conc['message'])}"])

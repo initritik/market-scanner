@@ -40,7 +40,7 @@ def _sample_bod_records() -> list[dict]:
             "name": "HDFC BANK LTD",
             "isin": "INE001A01036",
             "lot_size": 1,
-            "tick_size": 0.05,
+            "tick_size": 5.0,
         },
         # Duplicate instrument_key should be deduplicated
         {
@@ -53,9 +53,21 @@ def _sample_bod_records() -> list[dict]:
             "name": "DUPLICATE",
             "isin": "INE001A01036",
             "lot_size": 1,
-            "tick_size": 0.05,
+            "tick_size": 5.0,
         },
-        # Valid INDEX
+        # Valid EQ with 10 paise tick_size (Rs 0.10)
+        {
+            "segment": "NSE_EQ",
+            "instrument_type": "EQ",
+            "exchange": "NSE",
+            "instrument_key": "NSE_EQ|INE000A01ACU",
+            "trading_symbol": "ACUTAAS",
+            "name": "ACUTAAS LTD",
+            "isin": "INE000A01ACU",
+            "lot_size": 1,
+            "tick_size": 10,
+        },
+        # Valid INDEX (no tick_size)
         {
             "segment": "NSE_INDEX",
             "instrument_type": "INDEX",
@@ -63,6 +75,16 @@ def _sample_bod_records() -> list[dict]:
             "instrument_key": "NSE_INDEX|Nifty 50",
             "trading_symbol": "Nifty 50",
             "name": "Nifty 50",
+        },
+        # Valid INDEX with tick_size in paise
+        {
+            "segment": "NSE_INDEX",
+            "instrument_type": "INDEX",
+            "exchange": "NSE",
+            "instrument_key": "NSE_INDEX|Nifty Bank",
+            "trading_symbol": "Nifty Bank",
+            "name": "Nifty Bank",
+            "tick_size": 5,
         },
         # Expired FUT (ignored)
         {
@@ -76,7 +98,7 @@ def _sample_bod_records() -> list[dict]:
             "underlying_key": "NSE_EQ|INE001A01036",
             "expiry": _epoch_ms(2026, 11, 26),
             "lot_size": 550,
-            "tick_size": 0.05,
+            "tick_size": 5.0,
             "freeze_quantity": 27500,
         },
         # Far month FUT
@@ -91,7 +113,7 @@ def _sample_bod_records() -> list[dict]:
             "underlying_key": "NSE_EQ|INE001A01036",
             "expiry": _epoch_ms(2027, 1, 28),
             "lot_size": 550,
-            "tick_size": 0.05,
+            "tick_size": 10,
             "freeze_quantity": 27500,
         },
         # Near month FUT
@@ -106,7 +128,7 @@ def _sample_bod_records() -> list[dict]:
             "underlying_key": "NSE_EQ|INE001A01036",
             "expiry": _epoch_ms(2026, 12, 31),
             "lot_size": 550,
-            "tick_size": 0.05,
+            "tick_size": 5.0,
             "freeze_quantity": 27500,
         },
         # Valid CE option
@@ -121,7 +143,7 @@ def _sample_bod_records() -> list[dict]:
             "underlying_key": "NSE_EQ|INE001A01036",
             "expiry": _epoch_ms(2026, 12, 31),
             "lot_size": 550,
-            "tick_size": 0.05,
+            "tick_size": 5.0,
         },
         # Valid PE option
         {
@@ -135,7 +157,7 @@ def _sample_bod_records() -> list[dict]:
             "underlying_key": "NSE_EQ|INE001A01036",
             "expiry": _epoch_ms(2026, 12, 31),
             "lot_size": 550,
-            "tick_size": 0.05,
+            "tick_size": 10,
         },
         # Malformed record (missing instrument_key) must be skipped safely
         {
@@ -205,11 +227,16 @@ def test_parse_nse_bod_file_and_select_nearest_futures(tmp_path: Path) -> None:
 
     assert "NSE_EQ|INE001A01036" in by_key
     assert by_key["NSE_EQ|INE001A01036"].trading_symbol == "HDFCBANK"  # kept first, ignored dup
+    assert by_key["NSE_EQ|INE001A01036"].tick_size == 0.05  # 5.0 paise -> Rs 0.05
+    assert by_key["NSE_EQ|INE000A01ACU"].tick_size == 0.10  # 10 paise -> Rs 0.10
     assert "NSE_INDEX|Nifty 50" in by_key
+    assert by_key["NSE_INDEX|Nifty 50"].tick_size is None
+    assert by_key["NSE_INDEX|Nifty Bank"].tick_size == 0.05  # 5 paise -> Rs 0.05
     assert "NSE_FO|EXP_FUT" not in by_key  # expired ignored
     assert "NSE_FO|NO_EXPIRY" not in by_key  # malformed skipped
-    assert "NSE_FO|DEC_CE" in by_key
-    assert "NSE_FO|DEC_PE" in by_key
+    assert by_key["NSE_FO|DEC_CE"].tick_size == 0.05
+    assert by_key["NSE_FO|DEC_PE"].tick_size == 0.10
+    assert by_key["NSE_FO|JAN_FUT"].tick_size == 0.10
     assert by_key["NSE_EQ|SUSPENDED"].active is False
 
     dec_fut = by_key["NSE_FO|DEC_FUT"]

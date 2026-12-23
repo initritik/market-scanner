@@ -58,9 +58,57 @@ def test_format_intraday_alert_escaping_and_null_handling() -> None:
     # Null values MUST show N/A, never 0
     assert "Futures OI: N/A" in text
     assert "OI Change: N/A" in text
+    assert "Position Value: ₹1,44,024.00" in text
     assert "&lt;limit&gt;" in text
     assert "No order has been placed." in text
     assert len(text) <= TELEGRAM_MAX_MESSAGE_LENGTH
+
+
+def test_format_intraday_alert_futures_oi_and_position_value() -> None:
+    base_kwargs = dict(
+        id="sig-intra-oi",
+        timestamp=datetime(2026, 12, 21, 9, 45, tzinfo=IST),
+        trading_day=date(2026, 12, 21),
+        section=Section.INTRADAY,
+        symbol="ACUTAAS",
+        instrument_key="NSE_EQ|ACUTAAS",
+        direction=Direction.BULLISH,
+        timeframe="15m",
+        score=5,
+        entry_price=4492.0,
+        stop_loss=4475.6,
+        target_1=4524.8,
+        target_2=None,
+        suggested_qty=22,
+    )
+    # OI missing while OI change is known -> omit "Futures OI: N/A" line.
+    sig_only_change = Signal(
+        **base_kwargs,
+        metadata={"atp": 4480.0, "rvol": 2.0, "futures_oi": None, "futures_oi_change": 5000},
+    )
+    text_only_change = format_intraday_alert(sig_only_change)
+    assert "Futures OI:" not in text_only_change
+    assert "OI Change: 5,000" in text_only_change
+    assert "Position Value: ₹98,824.00" in text_only_change
+
+    # Both OI and OI change present -> show both.
+    sig_both = Signal(
+        **base_kwargs,
+        metadata={"atp": 4480.0, "rvol": 2.0, "futures_oi": 105000, "futures_oi_change": 5000},
+    )
+    text_both = format_intraday_alert(sig_both)
+    assert "Futures OI: 1,05,000" in text_both
+    assert "OI Change: 5,000" in text_both
+    assert "Position Value: ₹98,824.00" in text_both
+
+    # OI present while OI change missing -> show OI value and N/A for change.
+    sig_only_oi = Signal(
+        **base_kwargs,
+        metadata={"atp": 4480.0, "rvol": 2.0, "futures_oi": 105000, "futures_oi_change": None},
+    )
+    text_only_oi = format_intraday_alert(sig_only_oi)
+    assert "Futures OI: 1,05,000" in text_only_oi
+    assert "OI Change: N/A" in text_only_oi
 
 
 def test_format_swing_alert_fields() -> None:

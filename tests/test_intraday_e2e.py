@@ -26,21 +26,21 @@ _SECRET_TOKEN = "super-secret-intraday-token-98765"
 _TRADING_DAY = date(2026, 12, 21)  # Monday
 
 
-def _test_settings(tmp_path: Path) -> Settings:
-    return load_settings(
-        {
-            "UPSTOX_ACCESS_TOKEN": _SECRET_TOKEN,
-            "UPSTOX_TOKEN_EXPIRES_AT": "2027-02-01T03:30:00+05:30",
-            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
-            "TELEGRAM_CHAT_ID": "999999",
-            "DATABASE_PATH": str(tmp_path / "storage" / "scanner.db"),
-            "LOG_PATH": str(tmp_path / "logs" / "scanner.log"),
-            "UPSTOX_MIN_REQUEST_INTERVAL_SECONDS": "0.01",
-            "MAX_API_RETRIES": "0",
-            "INTRADAY_RISK_INR": "1000",
-            "DAILY_MAX_LOSS_INR": "3000",
-        }
-    )
+def _test_settings(tmp_path: Path, **overrides: str) -> Settings:
+    env = {
+        "UPSTOX_ACCESS_TOKEN": _SECRET_TOKEN,
+        "UPSTOX_TOKEN_EXPIRES_AT": "2027-02-01T03:30:00+05:30",
+        "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+        "TELEGRAM_CHAT_ID": "999999",
+        "DATABASE_PATH": str(tmp_path / "storage" / "scanner.db"),
+        "LOG_PATH": str(tmp_path / "logs" / "scanner.log"),
+        "UPSTOX_MIN_REQUEST_INTERVAL_SECONDS": "0.01",
+        "MAX_API_RETRIES": "0",
+        "INTRADAY_RISK_INR": "1000",
+        "DAILY_MAX_LOSS_INR": "3000",
+    }
+    env.update(overrides)
+    return load_settings(env)
 
 
 async def _shutdown_ctx(ctx: ApplicationContext) -> None:
@@ -129,10 +129,10 @@ async def test_intraday_e2e_premarket_ticks_bullish_and_bearish_plus_rerun(
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty 50", "trading_symbol": "Nifty 50", "name": "Nifty 50"},
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty Bank", "trading_symbol": "Nifty Bank", "name": "Nifty Bank"},
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty IT", "trading_symbol": "Nifty IT", "name": "Nifty IT"},
-            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|BULLCO", "trading_symbol": "BULLCO", "name": "Bull Co", "isin": "INE001A01011", "lot_size": 1, "tick_size": 0.05},
-            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|BEARCO", "trading_symbol": "BEARCO", "name": "Bear Co", "isin": "INE002A01012", "lot_size": 1, "tick_size": 0.05},
-            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|BULLCO_FUT", "trading_symbol": "BULLCO26DECFUT", "name": "BULLCO", "underlying_symbol": "BULLCO", "underlying_key": "NSE_EQ|BULLCO", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 0.05},
-            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|BEARCO_FUT", "trading_symbol": "BEARCO26DECFUT", "name": "BEARCO", "underlying_symbol": "BEARCO", "underlying_key": "NSE_EQ|BEARCO", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 0.05},
+            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|BULLCO", "trading_symbol": "BULLCO", "name": "Bull Co", "isin": "INE001A01011", "lot_size": 1, "tick_size": 5.0},
+            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|BEARCO", "trading_symbol": "BEARCO", "name": "Bear Co", "isin": "INE002A01012", "lot_size": 1, "tick_size": 5.0},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|BULLCO_FUT", "trading_symbol": "BULLCO26DECFUT", "name": "BULLCO", "underlying_symbol": "BULLCO", "underlying_key": "NSE_EQ|BULLCO", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 5.0},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|BEARCO_FUT", "trading_symbol": "BEARCO26DECFUT", "name": "BEARCO", "underlying_symbol": "BEARCO", "underlying_key": "NSE_EQ|BEARCO", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 5.0},
         ]
 
         async def fake_bod(dest: Path, **kwargs: Any) -> Path:
@@ -248,7 +248,7 @@ async def test_intraday_e2e_premarket_ticks_bullish_and_bearish_plus_rerun(
                 [
                     Tick("NSE_EQ|BULLCO", t0915, 100.0, atp=100.0, vtt=1000),
                     Tick("NSE_EQ|BULLCO", t0925, 104.0, atp=102.0, vtt=1500),
-                    Tick("NSE_EQ|BULLCO", t0930, 105.0, atp=104.5, vtt=2000),
+                    Tick("NSE_EQ|BULLCO", t0930, 104.0, atp=104.5, vtt=2000),
                     Tick("NSE_EQ|BEARCO", t0915, 100.0, atp=100.0, vtt=1000),
                     Tick("NSE_EQ|BEARCO", t0925, 99.0, atp=99.5, vtt=1500),
                     Tick("NSE_EQ|BEARCO", t0930, 99.5, atp=99.5, vtt=2000),
@@ -328,11 +328,11 @@ async def test_intraday_missing_or_stale_inputs_score_zero(
         bod_records = [
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty 50", "trading_symbol": "Nifty 50", "name": "Nifty 50"},
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty Bank", "trading_symbol": "Nifty Bank", "name": "Nifty Bank"},
-            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|TESTCO", "trading_symbol": "TESTCO", "name": "Test Co", "isin": "INE003A01013", "lot_size": 1, "tick_size": 0.05},
+            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|TESTCO", "trading_symbol": "TESTCO", "name": "Test Co", "isin": "INE003A01013", "lot_size": 1, "tick_size": 5.0},
         ]
         if scenario != "missing_future":
             bod_records.append(
-                {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|TESTCO_FUT", "trading_symbol": "TESTCO26DECFUT", "name": "TESTCO", "underlying_symbol": "TESTCO", "underlying_key": "NSE_EQ|TESTCO", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 0.05}
+                {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|TESTCO_FUT", "trading_symbol": "TESTCO26DECFUT", "name": "TESTCO", "underlying_symbol": "TESTCO", "underlying_key": "NSE_EQ|TESTCO", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 5.0}
             )
 
         async def fake_bod(dest: Path, **kwargs: Any) -> Path:
@@ -397,7 +397,7 @@ async def test_intraday_missing_or_stale_inputs_score_zero(
         ticks: list[Tick] = [
             Tick("NSE_EQ|TESTCO", t0915, 100.0, atp=100.0, vtt=1000),
             Tick("NSE_EQ|TESTCO", t0925, 104.0, atp=102.0, vtt=1500),
-            Tick("NSE_EQ|TESTCO", t0930, 105.0, atp=104.5, vtt=2000),
+            Tick("NSE_EQ|TESTCO", t0930, 104.0, atp=104.5, vtt=2000),
             Tick("NSE_INDEX|Nifty Bank", t0944, 52200.0),
         ]
         if scenario != "missing_index":
@@ -426,5 +426,143 @@ async def test_intraday_missing_or_stale_inputs_score_zero(
         summary_logs = [rec.message for rec in caplog.records if "Intraday 15m summary" in rec.message]
         assert len(summary_logs) == 1
         assert expected_degraded in summary_logs[0]
+    finally:
+        await _shutdown_ctx(ctx)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enforce_default_min_stop", [False, True])
+async def test_intraday_e2e_acutaas_paise_tick_levels_and_min_stop_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    enforce_default_min_stop: bool,
+) -> None:
+    """Reproduce live ACUTAAS tick_size=10 (paise -> Rs 0.10) through build_application()."""
+    monkeypatch.setattr(main, "current_trading_date", lambda: _TRADING_DAY)
+    monkeypatch.setattr(premarket_mod, "current_trading_date", lambda: _TRADING_DAY)
+
+    overrides: dict[str, str] = {"INTRADAY_MAX_POSITION_VALUE_INR": "100000"}
+    if not enforce_default_min_stop:
+        overrides["INTRADAY_MIN_STOP_PCT"] = "0"
+    ctx = await build_application(_test_settings(tmp_path, **overrides))
+    try:
+        send_message = AsyncMock()
+        ctx.telegram_bot._app = SimpleNamespace(bot=SimpleNamespace(send_message=send_message))  # type: ignore[assignment]
+        ctx.scheduler._clock = lambda: datetime(2026, 12, 21, 9, 45, tzinfo=IST)
+
+        bod_records = [
+            {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty 50", "trading_symbol": "Nifty 50", "name": "Nifty 50"},
+            {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty IT", "trading_symbol": "Nifty IT", "name": "Nifty IT"},
+            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|ACUTAAS", "trading_symbol": "ACUTAAS", "name": "ACUTAAS", "isin": "INE009A01ACU", "lot_size": 1, "tick_size": 10},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|ACUTAAS_FUT", "trading_symbol": "ACUTAAS26DECFUT", "name": "ACUTAAS", "underlying_symbol": "ACUTAAS", "underlying_key": "NSE_EQ|ACUTAAS", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 10},
+        ]
+
+        async def fake_bod(dest: Path, **kwargs: Any) -> Path:
+            return _write_bod_gz(dest, bod_records)
+
+        async def fake_nifty(url: str, **kwargs: Any) -> list[dict[str, str]]:
+            return [{"symbol": "ACUTAAS", "industry": "Information Technology", "isin": "INE009A01ACU"}]
+
+        async def fake_ban(url: str, **kwargs: Any) -> list[str]:
+            return []
+
+        async def fake_contracts(client: Any, underlying_key: str) -> list[dict[str, Any]]:
+            return []
+
+        monkeypatch.setattr(premarket_mod, "download_nse_bod_file", fake_bod)
+        monkeypatch.setattr(premarket_mod, "refresh_nifty50_constituents", fake_nifty)
+        monkeypatch.setattr(premarket_mod, "fetch_nse_fno_ban_list", fake_ban)
+        monkeypatch.setattr(premarket_mod, "get_option_contracts", fake_contracts)
+
+        prev_day = _TRADING_DAY - timedelta(days=1)
+
+        def rest_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v2/market/holidays":
+                return httpx.Response(200, json={"status": "success", "data": []})
+            parts = [unquote(p) for p in request.url.raw_path.decode("ascii").strip("/").split("/")]
+            key, unit = parts[2], parts[3]
+            if unit == "days":
+                if key == "NSE_INDEX|Nifty 50":
+                    rows = _daily_rows(prev_day, 220, close=24000.0, high=24100.0, low=23900.0)
+                elif key == "NSE_INDEX|Nifty IT":
+                    rows = _daily_rows(prev_day, 220, close=39000.0, high=39200.0, low=38800.0)
+                elif key == "NSE_EQ|ACUTAAS":
+                    rows = _daily_rows(prev_day, 220, close=4485.0, high=4491.9, low=4460.0)
+                elif key == "NSE_FO|ACUTAAS_FUT":
+                    rows = _daily_rows(prev_day, 5, close=4490.0, high=4500.0, low=4470.0, oi=100_000)
+                else:
+                    raise AssertionError(f"Unexpected daily key: {key}")
+                return httpx.Response(200, json={"status": "success", "data": {"candles": rows}})
+            return httpx.Response(
+                200,
+                json={"status": "success", "data": {"candles": _intraday_15m_rows(prev_day, 25, volume=1000)}},
+            )
+
+        ctx.upstox_client._transport = httpx.MockTransport(rest_handler)
+        await ctx.scheduler._premarket_job()
+        send_message.reset_mock()
+
+        eq = await ctx.repository.get_instrument("NSE_EQ|ACUTAAS")
+        fut = await ctx.repository.get_instrument("NSE_FO|ACUTAAS_FUT")
+        assert eq is not None and eq.tick_size == 0.10
+        assert fut is not None and fut.tick_size == 0.10
+
+        t0915 = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
+        t0925 = datetime(2026, 12, 21, 9, 25, tzinfo=IST)
+        t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
+        t0944 = datetime(2026, 12, 21, 9, 44, tzinfo=IST)
+        t0945 = datetime(2026, 12, 21, 9, 45, tzinfo=IST)
+        _mark_stream_live(ctx, t0945)
+
+        # With tick_size=0.10: max(ORH=4490.0, PDH=4491.9) -> entry=4492.0
+        # min(ATP=4480.0, low=4475.7) -> stop=4475.6, target_1=4524.8 (~4492/4476/4525)
+        # (With old buggy tick_size=10.0 this produced 4510 / 4460 / 4610.)
+        # Stop distance is 16.4 / 4492.0 = 0.365% (< default 0.5% min stop).
+        with caplog.at_level(logging.INFO):
+            await _emit_ticks(
+                ctx,
+                [
+                    Tick("NSE_EQ|ACUTAAS", t0915, 4480.0, atp=4480.0, vtt=1000),
+                    Tick("NSE_EQ|ACUTAAS", t0925, 4490.0, atp=4482.0, vtt=1500),
+                    Tick("NSE_EQ|ACUTAAS", t0930, 4475.7, atp=4480.0, vtt=2000),
+                    Tick("NSE_INDEX|Nifty 50", t0944, 24100.0),
+                    Tick("NSE_INDEX|Nifty IT", t0944, 39100.0),
+                    Tick("NSE_FO|ACUTAAS_FUT", t0944, 4510.0, oi=105_000, vtt=5000),
+                    Tick("NSE_EQ|ACUTAAS", t0944, 4505.0, atp=4480.0, vtt=4500),
+                    Tick("NSE_EQ|ACUTAAS", t0945, 4506.0, atp=4481.0, vtt=4600),
+                ],
+            )
+            await ctx.scheduler._stop_stream_job()
+
+        signals = await ctx.repository.get_signals(_TRADING_DAY, section="INTRADAY")
+        summary_logs = [rec.message for rec in caplog.records if "Intraday 15m summary" in rec.message]
+        assert len(summary_logs) == 1
+
+        if enforce_default_min_stop:
+            assert signals == []
+            assert send_message.await_count == 0
+            assert "skipped=1" in summary_logs[0]
+            assert "'stop_too_tight': 1" in summary_logs[0]
+        else:
+            assert len(signals) == 1
+            sig = signals[0]
+            assert sig.symbol == "ACUTAAS"
+            assert sig.entry_price == pytest.approx(4492.0)
+            assert sig.stop_loss == pytest.approx(4475.6)
+            assert sig.target_1 == pytest.approx(4524.8)
+            assert sig.suggested_qty == 22  # capped by Rs 1,00,000 / 4492 (risk qty would be 60)
+            assert sig.metadata["futures_oi"] == 105_000
+            assert sig.metadata["futures_oi_change"] == 5_000
+
+            alert_text = send_message.await_args.kwargs["text"]
+            assert "Entry Trigger: <b>₹4,492.00</b>" in alert_text
+            assert "Stop-Loss: ₹4,475.60" in alert_text
+            assert "Target (1:2): ₹4,524.80" in alert_text
+            assert "Kite MIS Quantity: 22" in alert_text
+            assert "Position Value: ₹98,824.00" in alert_text
+            assert "Futures OI: 1,05,000" in alert_text
+            assert "OI Change: 5,000" in alert_text
+            assert "Futures OI: N/A" not in alert_text
     finally:
         await _shutdown_ctx(ctx)

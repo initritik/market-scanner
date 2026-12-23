@@ -899,6 +899,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         if fut_issue is not None:
             _inc_counter(stats["degraded_inputs"], f"futures_{fut_issue}")
 
+        skip_reasons: list[str] = []
         signal = await intraday_scanner.evaluate_completed_candle(
             instrument=inst,
             candle=candle,
@@ -906,8 +907,11 @@ async def build_application(settings: Settings) -> ApplicationContext:
             index_state=index_state,
             sector_state=sector_state,
             futures_state=futures_state,
+            on_skip=skip_reasons.append,
         )
         stats["evaluated"] += 1
+        for reason in skip_reasons:
+            _inc_counter(stats["skipped_by_reason"], reason)
         if signal is not None:
             stats["signals"] += 1
             await telegram_bot.send_signal(signal)

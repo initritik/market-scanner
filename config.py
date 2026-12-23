@@ -102,12 +102,14 @@ class Settings:
     fno_max_lot_risk_inr: float = 2000.0
     daily_max_loss_inr: float = 3000.0
     max_positions_per_sector: int = 2
+    intraday_max_position_value_inr: float = 100000.0
     swing_max_position_value_inr: float = 100000.0
 
     # Intraday
     intraday_score_threshold: int = 4
     rvol_threshold: float = 1.5
     vwap_buffer_pct: float = 0.0015
+    intraday_min_stop_pct: float = 0.5
     midday_start: time = time(11, 30)
     midday_end: time = time(13, 30)
 
@@ -168,6 +170,7 @@ class Settings:
             "swing_risk_inr",
             "fno_max_lot_risk_inr",
             "daily_max_loss_inr",
+            "intraday_max_position_value_inr",
             "swing_max_position_value_inr",
         ):
             value = getattr(self, field_name)
@@ -201,6 +204,8 @@ class Settings:
             raise ConfigurationError("rvol_threshold must be a positive finite number.")
         if not math.isfinite(self.vwap_buffer_pct) or self.vwap_buffer_pct < 0:
             raise ConfigurationError("vwap_buffer_pct must be a non-negative finite number.")
+        if not math.isfinite(self.intraday_min_stop_pct) or not (0.0 <= self.intraday_min_stop_pct < 100.0):
+            raise ConfigurationError("intraday_min_stop_pct must be within [0, 100).")
 
         if self.swing_score_threshold <= 0:
             raise ConfigurationError("swing_score_threshold must be greater than zero.")
@@ -284,11 +289,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         fno_max_lot_risk_inr=_parse_float(env, "FNO_MAX_LOT_RISK_INR", 2000.0),
         daily_max_loss_inr=_parse_float(env, "DAILY_MAX_LOSS_INR", 3000.0),
         max_positions_per_sector=_parse_int(env, "MAX_POSITIONS_PER_SECTOR", 2),
+        intraday_max_position_value_inr=_parse_float(env, "INTRADAY_MAX_POSITION_VALUE_INR", 100000.0),
         swing_max_position_value_inr=_parse_float(env, "SWING_MAX_POSITION_VALUE_INR", 100000.0),
         # Intraday
         intraday_score_threshold=_parse_int(env, "INTRADAY_SCORE_THRESHOLD", 4),
         rvol_threshold=_parse_float(env, "RVOL_THRESHOLD", 1.5),
         vwap_buffer_pct=_parse_float(env, "VWAP_BUFFER_PCT", 0.0015),
+        intraday_min_stop_pct=_parse_float(env, "INTRADAY_MIN_STOP_PCT", 0.5),
         midday_start=_parse_time(env, "MIDDAY_START", time(11, 30)),
         midday_end=_parse_time(env, "MIDDAY_END", time(13, 30)),
         # Swing

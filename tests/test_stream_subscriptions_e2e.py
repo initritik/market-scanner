@@ -284,10 +284,10 @@ async def test_premarket_deactivates_expired_and_dropped_protects_open_trades_an
         bod_records = [
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty 50", "trading_symbol": "Nifty 50", "name": "Nifty 50"},
             {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty Bank", "trading_symbol": "Nifty Bank", "name": "Nifty Bank"},
-            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|HDFCBANK", "trading_symbol": "HDFCBANK", "name": "HDFC Bank", "isin": "INE040A01034", "lot_size": 1, "tick_size": 0.05},
-            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|FAILOPT", "trading_symbol": "FAILOPT", "name": "Fail Opt Co", "isin": "INE005A01005", "lot_size": 1, "tick_size": 0.05},
-            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|HDFCBANK_FUT", "trading_symbol": "HDFCBANK26DECFUT", "name": "HDFCBANK", "underlying_symbol": "HDFCBANK", "underlying_key": "NSE_EQ|HDFCBANK", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 550, "tick_size": 0.05},
-            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|FAILOPT_FUT", "trading_symbol": "FAILOPT26DECFUT", "name": "FAILOPT", "underlying_symbol": "FAILOPT", "underlying_key": "NSE_EQ|FAILOPT", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 0.05},
+            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|HDFCBANK", "trading_symbol": "HDFCBANK", "name": "HDFC Bank", "isin": "INE040A01034", "lot_size": 1, "tick_size": 5.0},
+            {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|FAILOPT", "trading_symbol": "FAILOPT", "name": "Fail Opt Co", "isin": "INE005A01005", "lot_size": 1, "tick_size": 5.0},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|HDFCBANK_FUT", "trading_symbol": "HDFCBANK26DECFUT", "name": "HDFCBANK", "underlying_symbol": "HDFCBANK", "underlying_key": "NSE_EQ|HDFCBANK", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 550, "tick_size": 5.0},
+            {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|FAILOPT_FUT", "trading_symbol": "FAILOPT26DECFUT", "name": "FAILOPT", "underlying_symbol": "FAILOPT", "underlying_key": "NSE_EQ|FAILOPT", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 100, "tick_size": 5.0},
         ]
 
         async def fake_bod(dest: Path, **kwargs: Any) -> Path:

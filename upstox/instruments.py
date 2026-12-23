@@ -7,6 +7,7 @@ import json
 import logging
 import math
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,14 @@ def _parse_optional_positive_float(value: Any) -> float | None:
     return numeric
 
 
+def _parse_tick_size_rupees(value: Any) -> float | None:
+    """Parse Upstox BOD ``tick_size`` (paise) and convert once to rupees."""
+    tick_paise = _parse_optional_positive_float(value)
+    if tick_paise is None:
+        return None
+    return float(Decimal(str(tick_paise)) / Decimal("100"))
+
+
 def _parse_optional_non_negative_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -176,7 +185,7 @@ def _parse_record(record: Any, as_of: date) -> Instrument | None:
             raise DataValidationError(f"Invalid lot_size for {instrument_key}.")
         lot_size = parsed_lot
 
-    tick_size = _parse_optional_positive_float(record.get("tick_size"))
+    tick_size = _parse_tick_size_rupees(record.get("tick_size"))
     freeze_quantity = _parse_optional_non_negative_int(record.get("freeze_quantity"))
 
     active = True

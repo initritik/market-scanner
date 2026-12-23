@@ -206,12 +206,12 @@ async def test_banned_stock_blocked_in_all_three_scanners_index_unaffected(
             Tick("NSE_FO|OK_FUT", t0944, 107.0, oi=110_000),
             Tick(banned_eq.instrument_key, t0915, 100.0, atp=100.0, vtt=1000),
             Tick(banned_eq.instrument_key, t0925, 104.0, atp=102.0, vtt=1500),
-            Tick(banned_eq.instrument_key, t0930, 105.0, atp=104.5, vtt=2000),
+            Tick(banned_eq.instrument_key, t0930, 104.0, atp=104.5, vtt=2000),
             Tick(banned_eq.instrument_key, t0944, 106.5, atp=105.0, vtt=4500),
             Tick(banned_eq.instrument_key, t0945, 106.8, atp=105.1, vtt=4600),
             Tick(ok_eq.instrument_key, t0915, 100.0, atp=100.0, vtt=1000),
             Tick(ok_eq.instrument_key, t0925, 104.0, atp=102.0, vtt=1500),
-            Tick(ok_eq.instrument_key, t0930, 105.0, atp=104.5, vtt=2000),
+            Tick(ok_eq.instrument_key, t0930, 104.0, atp=104.5, vtt=2000),
             Tick(ok_eq.instrument_key, t0944, 106.5, atp=105.0, vtt=4500),
             Tick(ok_eq.instrument_key, t0945, 106.8, atp=105.1, vtt=4600),
         ]:
@@ -378,8 +378,8 @@ async def test_premarket_ban_persists_across_restart_and_empty_list_valid(
 
     bod_records = [
         {"segment": "NSE_INDEX", "instrument_type": "INDEX", "exchange": "NSE", "instrument_key": "NSE_INDEX|Nifty 50", "trading_symbol": "Nifty 50", "name": "Nifty 50"},
-        {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|IDEA", "trading_symbol": "IDEA", "name": "Vodafone Idea", "isin": "INE669E01016", "lot_size": 1, "tick_size": 0.05},
-        {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|IDEA_FUT", "trading_symbol": "IDEA26DECFUT", "name": "IDEA", "underlying_symbol": "IDEA", "underlying_key": "NSE_EQ|IDEA", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 1000, "tick_size": 0.05},
+        {"segment": "NSE_EQ", "instrument_type": "EQ", "exchange": "NSE", "instrument_key": "NSE_EQ|IDEA", "trading_symbol": "IDEA", "name": "Vodafone Idea", "isin": "INE669E01016", "lot_size": 1, "tick_size": 5.0},
+        {"segment": "NSE_FO", "instrument_type": "FUT", "exchange": "NSE", "instrument_key": "NSE_FO|IDEA_FUT", "trading_symbol": "IDEA26DECFUT", "name": "IDEA", "underlying_symbol": "IDEA", "underlying_key": "NSE_EQ|IDEA", "expiry": _epoch_ms(2026, 12, 31), "lot_size": 1000, "tick_size": 5.0},
     ]
 
     async def fake_bod(dest: Path, **kwargs: Any) -> Path:
