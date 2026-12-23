@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -167,6 +167,10 @@ class ScannerScheduler:
         """Return IDs of all registered scheduled jobs."""
         return [job.id for job in self._scheduler.get_jobs()]
 
+    async def is_holiday(self, trading_day: date) -> bool:
+        """Return True if ``trading_day`` is an NSE trading holiday."""
+        return await self._holiday_checker(trading_day)
+
     async def run_job_with_guard(
         self,
         job_name: str,
@@ -174,6 +178,7 @@ class ScannerScheduler:
         *,
         check_holiday: bool = True,
         run_key: str | None = None,
+        retry_statuses: Collection[str] = ("FAILED",),
     ) -> Any:
         """Run a scheduled job idempotently with holiday check and exception isolation."""
         current_ist = to_ist(self._clock())
@@ -186,14 +191,25 @@ class ScannerScheduler:
             return None
 
         deterministic_key = run_key or f"{job_name}:{trading_day.isoformat()}"
-        job_id = await self._repo.start_job(job_name, deterministic_key)
+        job_id = await self._repo.start_job(
+            job_name,
+            deterministic_key,
+            retry_statuses=retry_statuses,
+        )
         if job_id is None:
             logger.info("Duplicate run prevented for %s (%s).", job_name, deterministic_key)
             return None
 
         try:
             outcome = await coro_factory()
-            await self._repo.finish_job(job_id, "COMPLETED", {"trading_day": trading_day.isoformat()})
+            final_status = "COMPLETED"
+            detail: dict[str, Any] = {"trading_day": trading_day.isoformat()}
+            if job_name == "PREMARKET_INGESTION" and isinstance(outcome, dict):
+                if outcome.get("token_expired"):
+                    final_status = "TOKEN_EXPIRED"
+                elif not outcome.get("market_open"):
+                    final_status = "SKIPPED_WEEKEND" if not is_weekday(trading_day) else "SKIPPED_HOLIDAY"
+            await self._repo.finish_job(job_id, final_status, detail)
             return outcome
         except Exception as exc:
             safe_error = redact_secrets(str(exc))
@@ -270,21 +286,34 @@ class ScannerScheduler:
         if self._premarket_job is None:
             return None
         return await self.run_job_with_guard(
-            "PREMARKET_INGESTION", self._premarket_job, check_holiday=False
+            "PREMARKET_INGESTION",
+            self._premarket_job,
+            check_holiday=False,
+            retry_statuses=("FAILED", "TOKEN_EXPIRED"),
         )
 
-    async def _run_start_stream(self) -> Any:
+    async def _run_start_stream(self, *, allow_restart: bool = False) -> Any:
         if self._start_stream_job is None:
             return None
-        return await self.run_job_with_guard("START_WEBSOCKET_STREAM", self._start_stream_job)
+        retry = ("FAILED", "COMPLETED") if allow_restart else ("FAILED",)
+        return await self.run_job_with_guard(
+            "START_WEBSOCKET_STREAM",
+            self._start_stream_job,
+            retry_statuses=retry,
+        )
 
-    async def _run_start_fno_polling(self) -> Any:
+    async def _run_start_fno_polling(self, *, allow_restart: bool = False) -> Any:
         async def _launch() -> None:
             if self._fno_poll_task is not None and not self._fno_poll_task.done():
                 return
             self._fno_poll_task = asyncio.create_task(self._fno_polling_loop(), name="fno-polling-loop")
 
-        return await self.run_job_with_guard("START_FNO_POLLING", _launch)
+        retry = ("FAILED", "COMPLETED") if allow_restart else ("FAILED",)
+        return await self.run_job_with_guard(
+            "START_FNO_POLLING",
+            _launch,
+            retry_statuses=retry,
+        )
 
     async def _run_swing_gap_invalidation(self) -> Any:
         if self._swing_gap_job is None:

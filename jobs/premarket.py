@@ -308,7 +308,11 @@ async def run_premarket(
         "elapsed_seconds": 0.0,
     }
 
-    job_id = await repository.start_job("premarket", f"premarket:{effective_date.isoformat()}")
+    job_id = await repository.start_job(
+        "premarket",
+        f"premarket:{effective_date.isoformat()}",
+        retry_statuses=("FAILED", "TOKEN_EXPIRED"),
+    )
 
     try:
         # 1. Validate authentication (never expose token, never refresh token).

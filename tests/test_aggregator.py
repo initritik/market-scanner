@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from common.clock import IST
-from common.models import Tick
+from common.models import Candle, Tick
 from data.aggregator import CandleAggregator
 
 
@@ -192,3 +192,49 @@ def test_preopen_excluded_volume_accurate_and_clock_close_rejects_late_ticks() -
     agg_wait.process_tick(_tick(key_wait, datetime(2026, 12, 21, 9, 34, 10, tzinfo=IST), 100.0, vtt=100))
     assert agg_wait.close_expired_bars(datetime(2026, 12, 21, 9, 35, 1, tzinfo=IST), grace_seconds=2.0) == []
     assert len(agg_wait.close_expired_bars(datetime(2026, 12, 21, 9, 35, 2, tzinfo=IST), grace_seconds=2.0)) == 1
+
+
+def test_seed_intraday_candles_builds_or_merges_live_and_excludes_incomplete() -> None:
+    agg = CandleAggregator()
+    key = "NSE_EQ|RECOVER"
+    day = date(2026, 12, 21)
+
+    bars = [
+        Candle(key, datetime(2026, 12, 21, 9, 15, tzinfo=IST), "1m", 100.0, 102.0, 99.5, 101.0, 500, vwap=100.5),
+        Candle(key, datetime(2026, 12, 21, 9, 29, tzinfo=IST), "1m", 101.0, 104.0, 100.0, 103.0, 700, vwap=101.2),
+        Candle(key, datetime(2026, 12, 21, 10, 58, tzinfo=IST), "1m", 103.0, 105.0, 102.5, 104.5, 300, vwap=102.0),
+        Candle(key, datetime(2026, 12, 21, 10, 59, tzinfo=IST), "1m", 104.5, 106.0, 104.0, 105.5, 400, vwap=102.5),
+        # In-progress minute at now=11:00:30 must be ignored.
+        Candle(key, datetime(2026, 12, 21, 11, 0, tzinfo=IST), "1m", 105.5, 109.0, 105.0, 108.0, 900, vwap=103.0),
+    ]
+
+    # Before 09:30, OR must NOT be finalized yet.
+    early = agg.seed_intraday_candles(key, bars[:1], trading_day=day, now=datetime(2026, 12, 21, 9, 20, tzinfo=IST))
+    assert early == {"bars_seeded": 1, "opening_range_built": False}
+    assert agg.get_opening_range(key) is None
+
+    # After 09:30, full OR + completed 1m bars seeded; last_timestamp/last_vtt remain unset.
+    seeded = agg.seed_intraday_candles(key, bars, trading_day=day, now=datetime(2026, 12, 21, 11, 0, 30, tzinfo=IST))
+    assert seeded == {"bars_seeded": 4, "opening_range_built": True}
+    or_data = agg.get_opening_range(key)
+    assert or_data is not None
+    assert or_data["open"] == 100.0
+    assert or_data["high"] == 104.0
+    assert or_data["low"] == 99.5
+    assert or_data["close"] == 103.0
+    assert or_data["volume"] == 1200
+    assert agg.get_latest_price(key) == 105.5
+    assert agg.get_latest_quote(key) is None  # historical seed never fakes a live quote timestamp
+    assert agg.get_cumulative_volume(key, datetime(2026, 12, 21, 10, 59, tzinfo=IST)) == 1900
+
+    # Late tick inside seeded minute 10:59 must NOT reopen or duplicate (it anchors live vtt=2500).
+    assert agg.process_tick(_tick(key, datetime(2026, 12, 21, 10, 59, 45, tzinfo=IST), 120.0, vtt=2500)) == []
+    assert len(agg.get_recent_1m(key, limit=10)) == 4
+
+    # Live tick at 11:00:35 computes delta from anchor vtt (5000 - 2500 = 2500) without false reset.
+    assert agg.process_tick(_tick(key, datetime(2026, 12, 21, 11, 0, 35, tzinfo=IST), 106.0, vtt=5000)) == []
+    emitted = agg.close_expired_bars(datetime(2026, 12, 21, 11, 1, 2, tzinfo=IST), grace_seconds=2.0)
+    assert len(emitted) == 1 and emitted[0].timestamp == datetime(2026, 12, 21, 11, 0, tzinfo=IST)
+    assert emitted[0].volume == 2500
+    assert agg._states[key].vtt_reset_seen is False
+    assert agg.get_cumulative_volume(key, emitted[0].timestamp) == 5000

@@ -258,3 +258,57 @@ async def test_mute_daily_controls_iv_history_oi_and_jobs(tmp_path: Path) -> Non
         assert job_row["finished_at"] is not None
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_job_retry_statuses_interrupted_recovery_and_get_muted_symbols(tmp_path: Path) -> None:
+    db = Database(tmp_path / "repo_recovery.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    day = date(2026, 12, 21)
+    try:
+        # Completed job cannot be reclaimed even with retry_statuses=("FAILED",).
+        done_id = await repo.start_job("PREMARKET_INGESTION", f"PREMARKET_INGESTION:{day.isoformat()}")
+        assert done_id is not None
+        await repo.finish_job(done_id, "COMPLETED", {"ok": True})
+        assert (
+            await repo.start_job(
+                "PREMARKET_INGESTION",
+                f"PREMARKET_INGESTION:{day.isoformat()}",
+                retry_statuses=("FAILED", "TOKEN_EXPIRED"),
+            )
+            is None
+        )
+
+        # FAILED job can be reclaimed with retry_statuses=("FAILED",).
+        fail_id = await repo.start_job("SWING_EOD_SCAN", f"SWING_EOD_SCAN:{day.isoformat()}")
+        assert fail_id is not None
+        await repo.finish_job(fail_id, "FAILED", {"error": "RuntimeError"})
+        assert await repo.start_job("SWING_EOD_SCAN", f"SWING_EOD_SCAN:{day.isoformat()}") is None
+        retried_id = await repo.start_job(
+            "SWING_EOD_SCAN",
+            f"SWING_EOD_SCAN:{day.isoformat()}",
+            retry_statuses=("FAILED",),
+        )
+        assert retried_id == fail_id
+        assert await repo.get_job_status(f"SWING_EOD_SCAN:{day.isoformat()}") == "RUNNING"
+
+        # Interrupted RUNNING job reset to FAILED and becomes retryable.
+        stale_id = await repo.start_job("premarket", f"premarket:{day.isoformat()}")
+        assert stale_id is not None
+        reset_keys = await repo.mark_running_jobs_interrupted(day)
+        assert sorted(reset_keys) == sorted([f"SWING_EOD_SCAN:{day.isoformat()}", f"premarket:{day.isoformat()}"])
+        assert await repo.get_job_status(f"premarket:{day.isoformat()}") == "FAILED"
+        assert await repo.get_job_status(f"PREMARKET_INGESTION:{day.isoformat()}") == "COMPLETED"
+
+        # get_muted_symbols groups persisted mutes by section.
+        await repo.mute_symbol(day, "INTRADAY", "infy", "manual")
+        await repo.mute_symbol(day, "INTRADAY", "tcs", "manual")
+        await repo.mute_symbol(day, "FNO", "nifty", "manual")
+        grouped = await repo.get_muted_symbols(day)
+        assert grouped == {
+            "INTRADAY": frozenset({"INFY", "TCS"}),
+            "FNO": frozenset({"NIFTY"}),
+        }
+    finally:
+        await db.close()

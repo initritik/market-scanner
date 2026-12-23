@@ -275,7 +275,11 @@ class SignalGrader:
 
     async def grade_all(self, trading_date: date) -> dict[str, Any]:
         """Run Intraday, Swing, and F&O grading idempotently under job tracking."""
-        job_id = await self._repo.start_job("grading", f"grading:{trading_date.isoformat()}")
+        job_id = await self._repo.start_job(
+            "grading",
+            f"grading:{trading_date.isoformat()}",
+            retry_statuses=("FAILED",),
+        )
         intraday = await self.grade_intraday_signals(trading_date)
         swing = await self.grade_swing_signals(trading_date)
         fno = await self.grade_fno_signals(trading_date)

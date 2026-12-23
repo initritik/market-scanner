@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from alerts.telegram_bot import ScannerTelegramBot
-from common.clock import current_trading_date, to_ist
+from common.clock import current_trading_date, now_ist, to_ist
 from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
 from common.logging_config import configure_logging, redact_secrets
 from common.models import Candle, Instrument, Section, Signal
@@ -22,6 +22,7 @@ from data.aggregator import CandleAggregator, _align_15m_start
 from data.universe import _parse_constituents_csv, load_json_settings, select_stream_subscriptions
 from jobs.grading import SignalGrader
 from jobs.premarket import _DAILY_CALENDAR_LOOKBACK_DAYS, _check_token_status, run_premarket
+from jobs.recovery import run_startup_recovery
 from jobs.scheduler import ScannerScheduler
 from risk.portfolio import PortfolioRiskManager
 from scanners.fno import FNOScanner
@@ -59,6 +60,7 @@ class ApplicationContext:
     alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] | None = None
     drain_pipeline: Callable[[], Awaitable[None]] | None = None
     get_pipeline_stats: Callable[[], dict[str, Any]] | None = None
+    recover_on_startup: Callable[[], Awaitable[dict[str, Any]]] | None = None
     _flush_intraday_summaries: Callable[[], None] | None = None
     _stop_workers: Callable[[], Awaitable[None]] | None = None
 
@@ -308,15 +310,23 @@ async def build_application(settings: Settings) -> ApplicationContext:
     rate_limiter = AsyncRateLimiter(settings.api_min_interval_seconds)
     upstox_client = UpstoxRestClient(settings, rate_limiter=rate_limiter)
 
+    scheduler_ref: dict[str, ScannerScheduler] = {}
+
+    def _today() -> date:
+        sched = scheduler_ref.get("scheduler")
+        if sched is not None and sched._clock is not now_ist:
+            return to_ist(sched._clock()).date()
+        return current_trading_date()
+
     # 4. Risk manager & memory-efficient CandleAggregator.
-    risk_manager = PortfolioRiskManager(repository, settings)
+    risk_manager = PortfolioRiskManager(repository, settings, trading_day_provider=_today)
     aggregator = CandleAggregator(
         market_open=settings.market_open,
         market_close=settings.market_close,
     )
 
     # Shared runtime state updated by pre-market job and read by /status.
-    token_expired, token_warning, _days_left = _check_token_status(settings, current_trading_date())
+    token_expired, token_warning, _days_left = _check_token_status(settings, _today())
     initial_auth_status = (
         "EXPIRED" if token_expired else ("EXPIRING_SOON" if token_warning else "CONFIGURED")
     )
@@ -329,7 +339,6 @@ async def build_application(settings: Settings) -> ApplicationContext:
         "banned_symbols": set(),
     }
     shutting_down = False
-    scheduler_ref: dict[str, ScannerScheduler] = {}
     pending_tasks: set[asyncio.Task[Any]] = set()
 
     def _track_task(coro: Awaitable[Any], *, name: str) -> None:
@@ -585,11 +594,15 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 redact_secrets(str(exc)),
             )
 
-    async def _load_ban_status_for_day(trading_day: date) -> dict[str, Any]:
+    async def _load_ban_status_for_day(
+        trading_day: date,
+        *,
+        notify_on_missing: bool = True,
+    ) -> dict[str, Any]:
         ban_status = await repository.get_fno_ban_status(trading_day)
         runtime_state["fno_enabled"] = bool(ban_status["fetched_ok"])
         runtime_state["banned_symbols"] = set(ban_status["banned_symbols"])
-        if not ban_status["fetched_ok"] and trading_day not in ban_warning_sent_days:
+        if notify_on_missing and not ban_status["fetched_ok"] and trading_day not in ban_warning_sent_days:
             ban_warning_sent_days.add(trading_day)
             detail = f" ({ban_status['error_message']})" if ban_status.get("error_message") else ""
             try:
@@ -706,6 +719,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             upstox_client,
             repository,
             telegram_bot.send_notification,
+            trading_date=_today(),
             cache_dir=cache_dir,
         )
         runtime_state["premarket_status"] = "COMPLETED" if result.get("market_open") else "CLOSED"
@@ -723,7 +737,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _start_stream_job() -> None:
         if shutting_down:
             return
-        trading_day = current_trading_date()
+        trading_day = _today()
         universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
         streaming_cfg = universe_config.get("streaming") or {}
         max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
@@ -771,7 +785,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 suffix,
             )
 
-        if plan["subscription_keys"]:
+        if open_trade_keys:
+            await stream_manager.subscribe_active_trade_instruments(sorted(open_trade_keys))
+        if plan["subscription_keys"] or open_trade_keys:
             _ensure_workers_started()
             await stream_manager.start(plan["subscription_keys"])
 
@@ -875,16 +891,21 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _swing_gap_job() -> None:
         if shutting_down:
             return
+        trading_day = _today()
         swing_signals = await repository.get_ungraded_signals(Section.SWING)
         for sig in swing_signals:
-            latest = aggregator.get_latest_price(sig.instrument_key)
-            if latest is not None:
-                await swing_scanner.validate_morning_gap(sig, latest)
+            opening_range = aggregator.get_opening_range(sig.instrument_key)
+            if opening_range is not None and opening_range.get("trading_day") == trading_day:
+                open_price: float | None = float(opening_range["open"])
+            else:
+                open_price = aggregator.get_latest_price(sig.instrument_key)
+            if open_price is not None:
+                await swing_scanner.validate_morning_gap(sig, open_price)
 
     async def _swing_scan_job():
         if shutting_down:
             return []
-        trading_day = current_trading_date()
+        trading_day = _today()
         active_eq = await repository.get_active_instruments(segment="NSE_EQ")
         fo_instruments = await repository.get_active_instruments(segment="NSE_FO")
         ban_status = await _load_ban_status_for_day(trading_day)
@@ -1136,6 +1157,110 @@ async def build_application(settings: Settings) -> ApplicationContext:
             _enqueue_alert("signal", signal, summary_bucket)
         return signal
 
+    async def _restore_state_for_day(trading_day: date) -> dict[str, Any]:
+        todays_signals = await repository.get_signals(trading_day)
+        existing_ids = {sig.id for sig in todays_signals}
+        sent_signal_ids.update(existing_ids)
+        telegram_bot._sent_signal_ids.update(existing_ids)
+
+        daily_control = await repository.get_daily_control(trading_day)
+        muted_by_section = await repository.get_muted_symbols(trading_day)
+        muted_count = sum(len(syms) for syms in muted_by_section.values())
+        loss_locked = await risk_manager.is_daily_loss_locked()
+
+        open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=False)
+        if open_trade_keys:
+            await stream_manager.subscribe_active_trade_instruments(sorted(open_trade_keys))
+
+        ban_status = await _load_ban_status_for_day(trading_day, notify_on_missing=False)
+        if not ban_status["fetched_ok"]:
+            ban_warning_sent_days.add(trading_day)
+        runtime_state["mute_all"] = bool(daily_control["mute_all"])
+        runtime_state["daily_loss_locked"] = bool(loss_locked)
+        runtime_state["muted_symbol_count"] = muted_count
+        return {
+            "sent_alerts": len(existing_ids),
+            "muted_symbols": muted_count,
+            "mute_all": bool(daily_control["mute_all"]),
+            "loss_locked": bool(loss_locked),
+            "open_trade_keys": len(open_trade_keys),
+            "ban_status": ban_status["status"],
+        }
+
+    async def _backfill_intraday_for_day(trading_day: date, now_dt: datetime) -> dict[str, Any]:
+        universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+        streaming_cfg = universe_config.get("streaming") or {}
+        max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
+        benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+
+        active_instruments = await repository.get_active_instruments()
+        open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=True)
+        nifty50_isins = _load_cached_nifty50_isins(cache_dir)
+        plan = select_stream_subscriptions(
+            active_instruments,
+            as_of=trading_day,
+            open_trade_keys=open_trade_keys,
+            nifty50_isins=nifty50_isins,
+            max_subscriptions=max_subscriptions,
+            benchmark_name=benchmark_name,
+        )
+        inst_by_key = {inst.instrument_key: inst for inst in active_instruments}
+        target_keys = [
+            key
+            for key in plan["subscription_keys"]
+            if key in inst_by_key and inst_by_key[key].segment in ("NSE_INDEX", "NSE_EQ")
+        ]
+
+        bars_seeded = 0
+        or_rebuilt = 0
+        failed = 0
+        auth_expired = False
+        for key in target_keys:
+            if shutting_down:
+                break
+            try:
+                candles = await get_current_day_candles(upstox_client, key, "minutes", 1)
+                seeded = aggregator.seed_intraday_candles(
+                    key,
+                    candles,
+                    trading_day=trading_day,
+                    now=now_dt,
+                )
+                bars_seeded += int(seeded["bars_seeded"])
+                if seeded["opening_range_built"]:
+                    or_rebuilt += 1
+            except UpstoxAuthenticationError as exc:
+                auth_expired = True
+                runtime_state["upstox_auth_status"] = "EXPIRED"
+                logger.error(
+                    "Intraday backfill aborted due to authentication error (HTTP 401): %s",
+                    redact_secrets(str(exc)),
+                )
+                break
+            except (UpstoxAPIError, DataValidationError) as exc:
+                failed += 1
+                logger.warning("Intraday backfill failed for %s: %s", key, redact_secrets(str(exc)))
+
+        return {
+            "total": len(target_keys),
+            "bars_seeded": bars_seeded,
+            "or_rebuilt": or_rebuilt,
+            "failed": failed,
+            "auth_expired": auth_expired,
+        }
+
+    async def _recover_on_startup() -> dict[str, Any]:
+        return await run_startup_recovery(
+            settings=settings,
+            repository=repository,
+            scheduler=scheduler,
+            telegram_bot=telegram_bot,
+            restore_state_fn=_restore_state_for_day,
+            backfill_fn=_backfill_intraday_for_day,
+            clock=lambda: scheduler._clock(),
+            holiday_checker=scheduler.is_holiday,
+        )
+
     scheduler = ScannerScheduler(
         settings,
         database,
@@ -1171,6 +1296,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         alert_queue=alert_queue,
         drain_pipeline=_drain_pipeline,
         get_pipeline_stats=_get_pipeline_stats,
+        recover_on_startup=_recover_on_startup,
         _flush_intraday_summaries=_flush_intraday_summaries,
         _stop_workers=_stop_workers,
     )
@@ -1255,9 +1381,12 @@ async def run_application(
         ctx = await builder(resolved_settings)
         await ctx.telegram_bot.start()
         ctx.scheduler.start()
-        await ctx.telegram_bot.send_notification(
-            "market-scanner online and ready (manual Kite execution only)."
-        )
+        if ctx.recover_on_startup is not None:
+            await ctx.recover_on_startup()
+        else:
+            await ctx.telegram_bot.send_notification(
+                "market-scanner online and ready (manual Kite execution only)."
+            )
         await event.wait()
     except Exception as exc:
         logger.exception("Fatal runtime error in market-scanner: %s", redact_secrets(str(exc)))

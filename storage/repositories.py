@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
@@ -990,6 +990,22 @@ class ScannerRepository:
         )
         return row is not None
 
+    async def get_muted_symbols(self, trading_day: date) -> dict[str, frozenset[str]]:
+        """Return muted symbols for ``trading_day`` grouped by section."""
+        rows = await self._db.fetch_all(
+            """
+            SELECT section, symbol FROM muted_symbols
+            WHERE trading_day = ?
+            ORDER BY section ASC, symbol ASC
+            """,
+            (trading_day.isoformat(),),
+        )
+        grouped: dict[str, set[str]] = {}
+        for row in rows:
+            sec = str(row["section"])
+            grouped.setdefault(sec, set()).add(str(row["symbol"]).strip().upper())
+        return {sec: frozenset(syms) for sec, syms in grouped.items()}
+
     async def set_daily_control(
         self,
         trading_day: date,
@@ -1245,25 +1261,112 @@ class ScannerRepository:
         )
         return dict(row) if row is not None else None
 
-    async def start_job(self, job_name: str, run_key: str) -> int | None:
-        """Record the start of a job run; return None if ``run_key`` already exists."""
+    async def get_job_status(self, run_key: str) -> str | None:
+        """Return the stored status for ``run_key``, or None if absent."""
+        if not run_key.strip():
+            raise DataValidationError("run_key must be a non-empty string.")
+        row = await self._db.fetch_one(
+            "SELECT status FROM job_runs WHERE run_key = ?",
+            (run_key.strip(),),
+        )
+        return str(row["status"]) if row is not None else None
+
+    async def mark_running_jobs_interrupted(
+        self,
+        trading_day: date | None = None,
+    ) -> list[str]:
+        """Mark jobs left in RUNNING state by a prior crash as FAILED so they can retry.
+
+        When ``trading_day`` is provided, only keys ending in ``:YYYY-MM-DD`` for that
+        date are updated. Returns the list of affected ``run_key`` values.
+        """
+        finished_at = _format_aware_timestamp(now_ist())
+        detail_json = _serialize_json({"error": "interrupted_by_restart"}, field_name="details")
+        async with self._db.transaction() as conn:
+            if trading_day is not None:
+                suffix = f"%:{trading_day.isoformat()}"
+                async with conn.execute(
+                    "SELECT run_key FROM job_runs WHERE status = 'RUNNING' AND run_key LIKE ?",
+                    (suffix,),
+                ) as cursor:
+                    keys = [str(row["run_key"]) for row in await cursor.fetchall()]
+                if keys:
+                    await conn.execute(
+                        """
+                        UPDATE job_runs
+                        SET status = 'FAILED', finished_at = ?, detail_json = ?
+                        WHERE status = 'RUNNING' AND run_key LIKE ?
+                        """,
+                        (finished_at, detail_json, suffix),
+                    )
+            else:
+                async with conn.execute(
+                    "SELECT run_key FROM job_runs WHERE status = 'RUNNING'"
+                ) as cursor:
+                    keys = [str(row["run_key"]) for row in await cursor.fetchall()]
+                if keys:
+                    await conn.execute(
+                        """
+                        UPDATE job_runs
+                        SET status = 'FAILED', finished_at = ?, detail_json = ?
+                        WHERE status = 'RUNNING'
+                        """,
+                        (finished_at, detail_json),
+                    )
+        return sorted(keys)
+
+    async def start_job(
+        self,
+        job_name: str,
+        run_key: str,
+        *,
+        retry_statuses: Collection[str] = (),
+    ) -> int | None:
+        """Record the start of a job run; return None if ``run_key`` already exists.
+
+        By default, any existing row for ``run_key`` blocks a duplicate run (including
+        ``RUNNING``). Pass ``retry_statuses`` (e.g. ``("FAILED",)``) to atomically
+        reclaim an existing row whose status is in that allowlist.
+        """
         if not job_name.strip() or not run_key.strip():
             raise DataValidationError("job_name and run_key must be non-empty strings.")
+        norm_name = job_name.strip()
+        norm_key = run_key.strip()
         job_id = f"job-{uuid4().hex}"
         started_at = _format_aware_timestamp(now_ist())
+        allowed_retry = tuple(sorted({s.strip().upper() for s in retry_statuses if s and s.strip()}))
         try:
             cursor = await self._db.execute(
                 """
                 INSERT INTO job_runs (id, job_name, run_key, status, started_at, detail_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (job_id, job_name.strip(), run_key.strip(), "RUNNING", started_at, "{}"),
+                (job_id, norm_name, norm_key, "RUNNING", started_at, "{}"),
             )
             return int(cursor.lastrowid) if cursor.lastrowid is not None else None
         except sqlite3.IntegrityError as exc:
-            if "unique constraint failed: job_runs.run_key" in str(exc).lower():
+            if "unique constraint failed: job_runs.run_key" not in str(exc).lower():
+                raise
+            if not allowed_retry:
                 return None
-            raise
+            placeholders = ", ".join("?" for _ in allowed_retry)
+            async with self._db.transaction() as conn:
+                upd = await conn.execute(
+                    f"""
+                    UPDATE job_runs
+                    SET job_name = ?, status = 'RUNNING', started_at = ?, finished_at = NULL, detail_json = '{{}}'
+                    WHERE run_key = ? AND UPPER(status) IN ({placeholders})
+                    """,
+                    (norm_name, started_at, norm_key, *allowed_retry),
+                )
+                if upd.rowcount != 1:
+                    return None
+                async with conn.execute(
+                    "SELECT rowid FROM job_runs WHERE run_key = ?",
+                    (norm_key,),
+                ) as row_cursor:
+                    row = await row_cursor.fetchone()
+                return int(row[0]) if row is not None else None
 
     async def finish_job(
         self,

@@ -171,18 +171,38 @@ class CandleAggregator:
         state.last_emitted_15m = bar.bucket_start
         emitted.append(candle)
 
-        # Opening range comes exclusively from the 09:15-09:30 completed candle.
+        # Opening range comes exclusively from the 09:15-09:30 completed candle
+        # (merged with any seeded 1m bars in that window after a mid-range restart).
         if bar.bucket_start.time() == self._market_open:
+            or_start = bar.bucket_start
+            or_end = or_start + timedelta(minutes=15)
+            seeded_or_bars = [
+                b
+                for b in state.bars_1m
+                if or_start <= to_ist(b.timestamp) < or_end
+            ]
+            if seeded_or_bars:
+                or_open = seeded_or_bars[0].open
+                or_high = max(candle.high, *(b.high for b in seeded_or_bars))
+                or_low = min(candle.low, *(b.low for b in seeded_or_bars))
+                or_close = candle.close
+                or_volume = max(candle.volume, sum(b.volume for b in seeded_or_bars))
+            else:
+                or_open = candle.open
+                or_high = candle.high
+                or_low = candle.low
+                or_close = candle.close
+                or_volume = candle.volume
             state.opening_range = {
                 "instrument_key": candle.instrument_key,
-                "trading_day": bar.bucket_start.date(),
-                "start": bar.bucket_start,
-                "end": bar.bucket_start + timedelta(minutes=15),
-                "open": candle.open,
-                "high": candle.high,
-                "low": candle.low,
-                "close": candle.close,
-                "volume": candle.volume,
+                "trading_day": or_start.date(),
+                "start": or_start,
+                "end": or_end,
+                "open": or_open,
+                "high": or_high,
+                "low": or_low,
+                "close": or_close,
+                "volume": or_volume,
             }
 
     def process_tick(self, tick: Tick) -> list[Candle]:
@@ -350,6 +370,123 @@ class CandleAggregator:
             if state.current_15m is not None and cutoff >= state.current_15m.bucket_start + timedelta(minutes=15):
                 self._finalize_15m(state, emitted)
         return emitted
+
+    def seed_intraday_candles(
+        self,
+        instrument_key: str,
+        candles: list[Candle],
+        *,
+        trading_day: date,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Seed completed 1m bars and opening range from historical intraday candles.
+
+        Merges non-destructively beneath any live bars already collected, never
+        overwrites live ``last_timestamp`` or ``last_vtt`` (so live freshness checks
+        and WebSocket ``vtt`` anchoring remain accurate), and never emits alerts.
+        """
+        now_ist_dt = to_ist(now)
+        or_end = datetime.combine(trading_day, self._market_open, tzinfo=IST) + timedelta(minutes=15)
+
+        by_ts: dict[datetime, Candle] = {}
+        for bar in candles:
+            if bar.interval != "1m":
+                continue
+            ts_ist = to_ist(bar.timestamp)
+            if ts_ist.date() != trading_day:
+                continue
+            bar_time = ts_ist.timetz().replace(tzinfo=None)
+            if bar_time < self._market_open or bar_time >= self._market_close:
+                continue
+            # Exclude in-progress minute candles so only closed bars are seeded.
+            if ts_ist + timedelta(minutes=1) > now_ist_dt:
+                continue
+            by_ts[ts_ist] = Candle(
+                instrument_key=instrument_key,
+                timestamp=ts_ist,
+                interval="1m",
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+                vwap=bar.vwap,
+                oi_open=bar.oi_open,
+                oi_close=bar.oi_close,
+                oi_delta=bar.oi_delta,
+            )
+
+        if not by_ts:
+            return {"bars_seeded": 0, "opening_range_built": False}
+
+        ordered = [by_ts[ts] for ts in sorted(by_ts)]
+        state = self._get_or_create_state(instrument_key)
+
+        if state.last_trade_date is None:
+            state.last_trade_date = trading_day
+
+        # Compute cumulative volume from historical per-minute bars.
+        running_vol = 0
+        seeded_cum_vol: dict[datetime, int] = {}
+        for bar in ordered:
+            running_vol += bar.volume
+            seeded_cum_vol[bar.timestamp] = running_vol
+
+        # Merge 1m bars without overwriting any bar already built from live ticks.
+        merged_bars: dict[datetime, Candle] = {bar.timestamp: bar for bar in ordered}
+        for live_bar in state.bars_1m:
+            merged_bars[to_ist(live_bar.timestamp)] = live_bar
+        state.bars_1m.clear()
+        for ts in sorted(merged_bars)[-self._max_1m_bars :]:
+            state.bars_1m.append(merged_bars[ts])
+
+        # Merge cumulative volumes preserving live entries.
+        merged_cum: dict[datetime, int] = dict(seeded_cum_vol)
+        for live_ts, live_vol in state.cum_vol_1m:
+            merged_cum[to_ist(live_ts)] = live_vol
+        state.cum_vol_1m.clear()
+        for ts in sorted(merged_cum)[-self._max_1m_bars :]:
+            state.cum_vol_1m.append((ts, merged_cum[ts]))
+
+        latest_seeded_ts = ordered[-1].timestamp
+        if state.last_emitted_1m is None or latest_seeded_ts > state.last_emitted_1m:
+            state.last_emitted_1m = latest_seeded_ts
+        if state.last_timestamp is None:
+            state.latest_price = ordered[-1].close
+        if state.last_vtt is None:
+            state.day_volume_total = running_vol
+
+        # Advance last_emitted_15m past any fully completed 15m bucket in the seeded range.
+        completed_15m_starts: list[datetime] = []
+        for bar in ordered:
+            b15 = _align_15m_start(bar.timestamp, self._market_open)
+            if b15 + timedelta(minutes=15) <= now_ist_dt:
+                completed_15m_starts.append(b15)
+        if completed_15m_starts:
+            max_15m = max(completed_15m_starts)
+            if state.last_emitted_15m is None or max_15m > state.last_emitted_15m:
+                state.last_emitted_15m = max_15m
+
+        # Build opening range only once 09:30 has passed and [09:15, 09:30) bars exist.
+        or_built = False
+        if state.opening_range is None and now_ist_dt >= or_end:
+            or_start = datetime.combine(trading_day, self._market_open, tzinfo=IST)
+            or_bars = [bar for bar in ordered if or_start <= bar.timestamp < or_end]
+            if or_bars:
+                state.opening_range = {
+                    "instrument_key": instrument_key,
+                    "trading_day": trading_day,
+                    "start": or_start,
+                    "end": or_end,
+                    "open": or_bars[0].open,
+                    "high": max(b.high for b in or_bars),
+                    "low": min(b.low for b in or_bars),
+                    "close": or_bars[-1].close,
+                    "volume": sum(b.volume for b in or_bars),
+                }
+                or_built = True
+
+        return {"bars_seeded": len(ordered), "opening_range_built": or_built}
 
     def get_latest_price(self, instrument_key: str) -> float | None:
         """Return the latest observed LTP for ``instrument_key``."""
