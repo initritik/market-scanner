@@ -373,6 +373,15 @@ class ScannerTelegramBot:
         )
         if delivered:
             self._sent_signal_ids.add(signal.id)
+            sent_ts = to_ist(self._clock())
+            try:
+                await self._repo.record_signal_alert_sent(signal.id, sent_ts)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to record alert_sent_at for signal %s: %s",
+                    signal.id,
+                    redact_secrets(str(exc)),
+                )
         return delivered
 
     async def send_notification(self, message: str) -> None:

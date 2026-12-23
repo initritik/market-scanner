@@ -50,6 +50,7 @@ class GradedOutcome(StrEnum):
     TARGET_HIT = "TARGET_HIT"
     STOP_LOSS_HIT = "STOP_LOSS_HIT"
     EXPIRED = "EXPIRED"
+    NOT_TRIGGERED = "NOT_TRIGGERED"
     AMBIGUOUS = "AMBIGUOUS"
 
 
@@ -353,6 +354,7 @@ class Signal:
     metadata: dict[str, Any] = field(default_factory=dict)
     status: SignalStatus = SignalStatus.GENERATED
     graded_outcome: GradedOutcome | None = None
+    alert_sent_at: datetime | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str("id", self.id)
@@ -385,6 +387,8 @@ class Signal:
         object.__setattr__(self, "metadata", _validate_json_metadata(self.metadata))
         _validate_enum("status", self.status, SignalStatus)
         _validate_enum("graded_outcome", self.graded_outcome, GradedOutcome, allow_none=True)
+        if self.alert_sent_at is not None:
+            _validate_aware_datetime("alert_sent_at", self.alert_sent_at)
 
 
 @dataclass(frozen=True, slots=True)

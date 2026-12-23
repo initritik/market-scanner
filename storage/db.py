@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -210,11 +210,20 @@ async def _migrate_v4(conn: aiosqlite.Connection) -> None:
     )
 
 
+async def _migrate_v5(conn: aiosqlite.Connection) -> None:
+    """Add alert_sent_at column to signals_log to grade strictly after alert delivery."""
+    async with conn.execute("PRAGMA table_info(signals_log);") as cursor:
+        columns = {str(row[1]) for row in await cursor.fetchall()}
+    if "alert_sent_at" not in columns:
+        await conn.execute("ALTER TABLE signals_log ADD COLUMN alert_sent_at TEXT;")
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
     (3, _migrate_v3),
     (4, _migrate_v4),
+    (5, _migrate_v5),
 )
 
 

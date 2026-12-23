@@ -115,6 +115,9 @@ class Settings:
     intraday_stop_lookback_minutes: int = 15
     intraday_start: time = time(9, 31)
     intraday_end: time = time(14, 45)
+    intraday_squareoff_time: time = time(15, 15)
+    intraday_slippage_bps_per_side: float = 5.0
+    intraday_charges_bps_round_trip: float = 10.0
     midday_start: time = time(11, 30)
     midday_end: time = time(13, 30)
 
@@ -207,6 +210,20 @@ class Settings:
 
         if self.intraday_start >= self.intraday_end:
             raise ConfigurationError("intraday_start must be earlier than intraday_end.")
+        if self.intraday_end >= self.intraday_squareoff_time:
+            raise ConfigurationError("intraday_end must be earlier than intraday_squareoff_time.")
+        if self.intraday_squareoff_time > self.market_close:
+            raise ConfigurationError("intraday_squareoff_time must not be later than market_close.")
+        if (
+            not math.isfinite(self.intraday_slippage_bps_per_side)
+            or self.intraday_slippage_bps_per_side < 0.0
+        ):
+            raise ConfigurationError("intraday_slippage_bps_per_side must be a non-negative finite number.")
+        if (
+            not math.isfinite(self.intraday_charges_bps_round_trip)
+            or self.intraday_charges_bps_round_trip < 0.0
+        ):
+            raise ConfigurationError("intraday_charges_bps_round_trip must be a non-negative finite number.")
         if self.midday_start >= self.midday_end:
             raise ConfigurationError("midday_start must be earlier than midday_end.")
         if self.stream_start_time >= self.market_open:
@@ -335,6 +352,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         intraday_stop_lookback_minutes=_parse_int(env, "INTRADAY_STOP_LOOKBACK_MINUTES", 15),
         intraday_start=_parse_time(env, "INTRADAY_START", time(9, 31)),
         intraday_end=_parse_time(env, "INTRADAY_END", time(14, 45)),
+        intraday_squareoff_time=_parse_time(env, "INTRADAY_SQUAREOFF_TIME", time(15, 15)),
+        intraday_slippage_bps_per_side=_parse_float(env, "INTRADAY_SLIPPAGE_BPS_PER_SIDE", 5.0),
+        intraday_charges_bps_round_trip=_parse_float(env, "INTRADAY_CHARGES_BPS_ROUND_TRIP", 10.0),
         midday_start=_parse_time(env, "MIDDAY_START", time(11, 30)),
         midday_end=_parse_time(env, "MIDDAY_END", time(13, 30)),
         # Swing

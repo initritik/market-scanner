@@ -211,6 +211,7 @@ def _row_to_instrument(row: aiosqlite.Row) -> Instrument:
 
 def _row_to_signal(row: aiosqlite.Row) -> Signal:
     outcome_raw = row["graded_outcome"]
+    sent_raw = row["alert_sent_at"] if "alert_sent_at" in row.keys() else None
     raw_score = row["score"]
     score: int | float = int(raw_score) if isinstance(raw_score, float) and raw_score.is_integer() else raw_score
     return Signal(
@@ -231,6 +232,7 @@ def _row_to_signal(row: aiosqlite.Row) -> Signal:
         metadata=_deserialize_json_dict(row["metadata_json"]),
         status=SignalStatus(row["status"]),
         graded_outcome=GradedOutcome(outcome_raw) if outcome_raw else None,
+        alert_sent_at=_parse_aware_timestamp(sent_raw) if sent_raw else None,
     )
 
 
@@ -615,6 +617,7 @@ class ScannerRepository:
         """
         alert_key = _build_alert_key(signal)
         timestamp_iso = _format_aware_timestamp(signal.timestamp)
+        alert_sent_iso = _format_aware_timestamp(signal.alert_sent_at) if signal.alert_sent_at is not None else None
         metadata_json = _serialize_json(signal.metadata, field_name="metadata")
 
         try:
@@ -624,8 +627,8 @@ class ScannerRepository:
                     id, timestamp, trading_day, section, symbol, instrument_key,
                     direction, score, timeframe, entry_price, stop_loss, target_1,
                     target_2, suggested_qty, metadata_json, status, graded_outcome,
-                    alert_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    alert_key, alert_sent_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     signal.id,
@@ -646,6 +649,7 @@ class ScannerRepository:
                     signal.status.value,
                     signal.graded_outcome.value if signal.graded_outcome else None,
                     alert_key,
+                    alert_sent_iso,
                 ),
             )
             return signal, True
@@ -664,6 +668,49 @@ class ScannerRepository:
         )
         if cursor.rowcount == 0:
             raise DataValidationError(f"Signal not found for identifier: {signal_id}.")
+
+    async def record_signal_alert_sent(self, signal_id: str, sent_at: datetime) -> bool:
+        """Persist the first actual Telegram alert delivery timestamp for ``signal_id``."""
+        if not isinstance(signal_id, str) or not signal_id.strip():
+            raise DataValidationError("signal_id must be a non-empty string.")
+        sent_iso = _format_aware_timestamp(sent_at)
+        cursor = await self._db.execute(
+            """
+            UPDATE signals_log
+            SET alert_sent_at = ?
+            WHERE id = ? AND alert_sent_at IS NULL
+            """,
+            (sent_iso, signal_id.strip()),
+        )
+        return cursor.rowcount == 1
+
+    async def get_signals_in_range(
+        self,
+        start_day: date,
+        end_day: date,
+        section: str | None = None,
+    ) -> list[Signal]:
+        """Return signals with ``start_day <= trading_day <= end_day``."""
+        if section is not None:
+            norm_section = Section(_normalize_enum_value(section)).value
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM signals_log
+                WHERE trading_day >= ? AND trading_day <= ? AND section = ?
+                ORDER BY trading_day ASC, timestamp ASC, rowid ASC
+                """,
+                (start_day.isoformat(), end_day.isoformat(), norm_section),
+            )
+        else:
+            rows = await self._db.fetch_all(
+                """
+                SELECT * FROM signals_log
+                WHERE trading_day >= ? AND trading_day <= ?
+                ORDER BY trading_day ASC, timestamp ASC, rowid ASC
+                """,
+                (start_day.isoformat(), end_day.isoformat()),
+            )
+        return [_row_to_signal(row) for row in rows]
 
     async def get_signals(self, trading_day: date, section: str | None = None) -> list[Signal]:
         """Return signals for a trading day, optionally filtered by section."""

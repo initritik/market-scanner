@@ -357,8 +357,50 @@ def format_squareoff_reminder(trades: list[ActiveTrade]) -> str:
     return _clamp_for_single_message("\n".join(lines))
 
 
+def _fmt_stats_block(title: str, stats: dict[str, Any]) -> list[str]:
+    overall = stats.get("overall") if isinstance(stats.get("overall"), dict) else {}
+    wr_str = _fmt_num(overall.get("win_rate_pct"), 1, "%")
+    avg_r_str = _fmt_signed_num(overall.get("avg_r"), 2, "R")
+    tot_r_str = _fmt_signed_num(overall.get("total_net_r"), 2, "R")
+    lines = [
+        f"<b>{_esc(title)}</b>",
+        (
+            f"Signals: {_fmt_int(overall.get('signals'))} | "
+            f"Triggered: {_fmt_int(overall.get('triggered'))} | "
+            f"Not Triggered: {_fmt_int(overall.get('not_triggered'))}"
+        ),
+        (
+            f"Win Rate: {wr_str} | Avg R: {avg_r_str} | "
+            f"Total Net R: {tot_r_str} | Net P&amp;L: {_fmt_inr(overall.get('total_net_pnl_inr'))}"
+        ),
+    ]
+    by_score = stats.get("by_score") if isinstance(stats.get("by_score"), dict) else {}
+    if by_score:
+        lines.append("By Score:")
+        for key, bucket in by_score.items():
+            lines.append(
+                f"  {_esc(key)}: sig={_fmt_int(bucket.get('signals'))} "
+                f"trig={_fmt_int(bucket.get('triggered'))} "
+                f"WR={_fmt_num(bucket.get('win_rate_pct'), 1, '%')} "
+                f"avgR={_fmt_signed_num(bucket.get('avg_r'), 2, 'R')} "
+                f"netR={_fmt_signed_num(bucket.get('total_net_r'), 2, 'R')}"
+            )
+    by_time = stats.get("by_time_bucket") if isinstance(stats.get("by_time_bucket"), dict) else {}
+    if by_time:
+        lines.append("By 15m Time:")
+        for key, bucket in by_time.items():
+            lines.append(
+                f"  {_esc(key)}: sig={_fmt_int(bucket.get('signals'))} "
+                f"trig={_fmt_int(bucket.get('triggered'))} "
+                f"WR={_fmt_num(bucket.get('win_rate_pct'), 1, '%')} "
+                f"avgR={_fmt_signed_num(bucket.get('avg_r'), 2, 'R')} "
+                f"netR={_fmt_signed_num(bucket.get('total_net_r'), 2, 'R')}"
+            )
+    return lines
+
+
 def format_daily_summary(summary: dict[str, Any]) -> str:
-    """Format end-of-day scanner summary statistics."""
+    """Format end-of-day scanner summary statistics including daily and 30-day splits."""
     banned = summary.get("banned_symbols")
     banned_str = ", ".join(_esc(s) for s in banned) if isinstance(banned, list) and banned else "None"
     lines = [
@@ -372,10 +414,15 @@ def format_daily_summary(summary: dict[str, Any]) -> str:
         f"Total P&amp;L: {_fmt_inr(summary.get('total_pnl'))}",
         f"Daily Loss Locked: {_esc(summary.get('daily_loss_locked'))}",
         f"F&amp;O Banned Symbols: {banned_str}",
-        "",
-        "<i>Manual execution on Kite. No order has been placed.</i>",
     ]
-    return _clamp_for_single_message("\n".join(lines))
+    daily_stats = summary.get("daily_stats")
+    if isinstance(daily_stats, dict):
+        lines.extend(["", *_fmt_stats_block("Today Intraday Stats (net of costs)", daily_stats)])
+    rolling_stats = summary.get("rolling_30d_stats")
+    if isinstance(rolling_stats, dict):
+        lines.extend(["", *_fmt_stats_block("Last 30 Days Intraday Stats (net of costs)", rolling_stats)])
+    lines.extend(["", "<i>Manual execution on Kite. No order has been placed.</i>"])
+    return "\n".join(lines)
 
 
 def format_status(status: dict[str, Any]) -> str:

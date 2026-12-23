@@ -250,3 +250,257 @@ async def test_swing_horizon_delayed_hit_expiry_and_fno_thesis_only(tmp_path: Pa
         assert fno_after.metadata["grading"]["basket_profit_inferred"] is False
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d_splits(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "grade_trust.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    day = date(2026, 12, 21)
+    prev_day = date(2026, 12, 10)
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_SQUAREOFF_TIME": "15:15",
+            "INTRADAY_SLIPPAGE_BPS_PER_SIDE": "5.0",
+            "INTRADAY_CHARGES_BPS_ROUND_TRIP": "10.0",
+        }
+    )
+    try:
+        # 1. Alert sent at 09:35:04 (bar at 09:35:00 MUST be ignored; 09:36+ graded).
+        s_cutoff = Signal(
+            id="s-cutoff",
+            timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="CUTOFF",
+            instrument_key="NSE_EQ|CUTOFF",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        # 2. Never reaches entry (drops to SL without ever hitting 100) -> NOT_TRIGGERED.
+        s_nt = Signal(
+            id="s-nt",
+            timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="NOTRIG",
+            instrument_key="NSE_EQ|NOTRIG",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=4,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        # 3. Stop hit before target (entry on 09:36, SL on 09:37, TGT on 09:38).
+        s_sl = Signal(
+            id="s-sl",
+            timestamp=datetime(2026, 12, 21, 9, 50, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="SLFIRST",
+            instrument_key="NSE_EQ|SLFIRST",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=4,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        # 4. Target hit before stop.
+        s_tgt = Signal(
+            id="s-tgt",
+            timestamp=datetime(2026, 12, 21, 9, 50, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="TGTFIRST",
+            instrument_key="NSE_EQ|TGTFIRST",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        # 5. Same bar touches both SL and target after entry -> conservative STOP_LOSS_HIT.
+        s_both = Signal(
+            id="s-both",
+            timestamp=datetime(2026, 12, 21, 10, 5, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="BOTH",
+            instrument_key="NSE_EQ|BOTH",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        # 6. Triggered and still open at 15:15 -> exits at 15:14 close (15:16 target ignored).
+        s_exp = Signal(
+            id="s-exp",
+            timestamp=datetime(2026, 12, 21, 10, 5, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="OPEN1515",
+            instrument_key="NSE_EQ|OPEN1515",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=4,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        # 7. Historical signal within last 30 days (included in 30d report, excluded from daily).
+        s_prev = Signal(
+            id="s-prev",
+            timestamp=datetime(2026, 12, 10, 9, 35, 0, tzinfo=IST),
+            trading_day=prev_day,
+            section=Section.INTRADAY,
+            symbol="OLDWIN",
+            instrument_key="NSE_EQ|OLDWIN",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+            graded_outcome=GradedOutcome.TARGET_HIT,
+            metadata={"grading": {"net_r": 1.9, "net_pnl_inr": 380.0}},
+        )
+
+        for sig in (s_cutoff, s_nt, s_sl, s_tgt, s_both, s_exp, s_prev):
+            await repo.insert_signal_if_new(sig)
+        await repo.record_signal_alert_sent("s-cutoff", datetime(2026, 12, 21, 9, 35, 4, tzinfo=IST))
+        # Second call must not overwrite first delivery timestamp.
+        assert await repo.record_signal_alert_sent("s-cutoff", datetime(2026, 12, 21, 9, 40, 0, tzinfo=IST)) is False
+
+        async def fetch_1m(sig: Signal, d: date) -> list[Candle]:
+            k = sig.instrument_key
+            if sig.id == "s-cutoff":
+                return [
+                    # Bar at 09:35:00 overlaps pre-delivery seconds -> MUST be ignored.
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 35, tzinfo=IST), 106.0, 100.0, 105.0),
+                    # Bar at 09:36:00 stays below entry 100 -> NOT_TRIGGERED at 15:14.
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), 99.5, 98.5, 99.0),
+                    _bar_1m(k, datetime(2026, 12, 21, 15, 14, tzinfo=IST), 99.8, 99.0, 99.5),
+                ]
+            if sig.id == "s-nt":
+                return [
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), 99.5, 90.0, 95.0),
+                    _bar_1m(k, datetime(2026, 12, 21, 15, 14, tzinfo=IST), 99.0, 96.0, 97.5),
+                ]
+            if sig.id == "s-sl":
+                return [
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 51, tzinfo=IST), 100.5, 99.5, 100.2),
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 52, tzinfo=IST), 100.0, 97.5, 98.0),
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 53, tzinfo=IST), 105.0, 99.0, 104.5),
+                ]
+            if sig.id == "s-tgt":
+                return [
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 51, tzinfo=IST), 100.5, 99.5, 100.2),
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 52, tzinfo=IST), 104.5, 100.0, 104.2),
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 53, tzinfo=IST), 104.0, 97.0, 97.5),
+                ]
+            if sig.id == "s-both":
+                return [
+                    _bar_1m(k, datetime(2026, 12, 21, 10, 6, tzinfo=IST), 100.5, 99.5, 100.2),
+                    _bar_1m(k, datetime(2026, 12, 21, 10, 7, tzinfo=IST), 105.0, 97.0, 101.0),
+                ]
+            # s-exp: triggers at 10:06, drifts to 101.5 at 15:14, hits target only at 15:16 (ignored).
+            return [
+                _bar_1m(k, datetime(2026, 12, 21, 10, 6, tzinfo=IST), 100.5, 99.5, 100.2),
+                _bar_1m(k, datetime(2026, 12, 21, 15, 14, tzinfo=IST), 102.0, 100.5, 101.5),
+                _bar_1m(k, datetime(2026, 12, 21, 15, 16, tzinfo=IST), 106.0, 101.5, 105.5),
+            ]
+
+        grader = SignalGrader(settings, repo, intraday_1m_fetcher=fetch_1m)
+        counts = await grader.grade_intraday_signals(day)
+        assert counts == {
+            "graded": 6,
+            "skipped": 0,
+            "missing_data": 0,
+            "target_hit": 1,
+            "stop_loss_hit": 2,
+            "expired": 1,
+            "not_triggered": 2,
+        }
+
+        got_cutoff = await repo.get_signal_by_id("s-cutoff")
+        assert got_cutoff is not None
+        assert got_cutoff.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert got_cutoff.metadata["grading"]["cutoff_source"] == "alert_sent_at"
+        assert got_cutoff.metadata["grading"]["exit_price"] == 99.5
+        assert got_cutoff.metadata["grading"]["net_r"] == 0.0
+        assert got_cutoff.metadata["grading"]["net_pnl_inr"] == 0.0
+
+        got_nt = await repo.get_signal_by_id("s-nt")
+        assert got_nt is not None and got_nt.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert got_nt.metadata["grading"]["exit_price"] == 97.5
+
+        got_sl = await repo.get_signal_by_id("s-sl")
+        assert got_sl is not None and got_sl.graded_outcome == GradedOutcome.STOP_LOSS_HIT
+        # Gross -200 INR; slippage = (0.05 + 0.049)*100 = 9.90; charges = 99*100*0.001 = 9.90; net = -219.80
+        assert got_sl.metadata["grading"]["gross_pnl_inr"] == pytest.approx(-200.0)
+        assert got_sl.metadata["grading"]["slippage_inr"] == pytest.approx(9.9)
+        assert got_sl.metadata["grading"]["charges_inr"] == pytest.approx(9.9)
+        assert got_sl.metadata["grading"]["net_pnl_inr"] == pytest.approx(-219.8)
+        assert got_sl.metadata["grading"]["net_r"] == pytest.approx(-1.099)
+
+        got_tgt = await repo.get_signal_by_id("s-tgt")
+        assert got_tgt is not None and got_tgt.graded_outcome == GradedOutcome.TARGET_HIT
+        # Gross +400 INR; slippage = (0.05 + 0.052)*100 = 10.20; charges = 102*100*0.001 = 10.20; net = 379.60
+        assert got_tgt.metadata["grading"]["gross_pnl_inr"] == pytest.approx(400.0)
+        assert got_tgt.metadata["grading"]["net_pnl_inr"] == pytest.approx(379.6)
+        assert got_tgt.metadata["grading"]["net_r"] == pytest.approx(1.898)
+
+        got_both = await repo.get_signal_by_id("s-both")
+        assert got_both is not None and got_both.graded_outcome == GradedOutcome.STOP_LOSS_HIT
+        assert got_both.metadata["grading"]["same_candle_conflict"] is True
+
+        got_exp = await repo.get_signal_by_id("s-exp")
+        assert got_exp is not None and got_exp.graded_outcome == GradedOutcome.EXPIRED
+        assert got_exp.metadata["grading"]["exit_price"] == 101.5
+        assert got_exp.metadata["grading"]["gross_pnl_inr"] == pytest.approx(150.0)
+        assert got_exp.metadata["grading"]["net_pnl_inr"] < 150.0
+        assert got_exp.metadata["grading"]["gross_r"] == pytest.approx(0.75)
+
+        summary = await grader.build_daily_summary(day)
+        day_ov = summary["daily_stats"]["overall"]
+        assert day_ov["signals"] == 6
+        assert day_ov["triggered"] == 4
+        assert day_ov["not_triggered"] == 2
+        assert day_ov["wins"] == 1 and day_ov["losses"] == 2 and day_ov["expired"] == 1
+        assert day_ov["win_rate_pct"] == pytest.approx(33.33, abs=0.01)
+        assert "+5" in summary["daily_stats"]["by_score"]
+        assert "+4" in summary["daily_stats"]["by_score"]
+        assert "09:30" in summary["daily_stats"]["by_time_bucket"]
+        assert "09:45" in summary["daily_stats"]["by_time_bucket"]
+        assert "10:00" in summary["daily_stats"]["by_time_bucket"]
+
+        roll_ov = summary["rolling_30d_stats"]["overall"]
+        assert roll_ov["signals"] == 7
+        assert roll_ov["triggered"] == 5
+        assert roll_ov["wins"] == 2 and roll_ov["losses"] == 2
+        assert roll_ov["win_rate_pct"] == pytest.approx(50.0)
+    finally:
+        await db.close()

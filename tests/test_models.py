@@ -42,6 +42,7 @@ def test_enums_have_expected_members() -> None:
         "TARGET_HIT",
         "STOP_LOSS_HIT",
         "EXPIRED",
+        "NOT_TRIGGERED",
         "AMBIGUOUS",
     ]
     assert [m.value for m in TradeStatus] == ["OPEN", "CLOSED"]

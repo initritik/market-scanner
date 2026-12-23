@@ -276,10 +276,45 @@ def test_squareoff_summary_status_and_positions() -> None:
             "total_pnl": -250.0,
             "daily_loss_locked": False,
             "banned_symbols": ["IDEA", "M&MFIN"],
+            "daily_stats": {
+                "overall": {
+                    "signals": 2,
+                    "triggered": 1,
+                    "not_triggered": 1,
+                    "win_rate_pct": 100.0,
+                    "avg_r": 1.85,
+                    "total_net_r": 1.85,
+                    "total_net_pnl_inr": 370.0,
+                },
+                "by_score": {
+                    "+5": {"signals": 2, "triggered": 1, "win_rate_pct": 100.0, "avg_r": 1.85, "total_net_r": 1.85}
+                },
+                "by_time_bucket": {
+                    "09:30": {"signals": 2, "triggered": 1, "win_rate_pct": 100.0, "avg_r": 1.85, "total_net_r": 1.85}
+                },
+            },
+            "rolling_30d_stats": {
+                "overall": {
+                    "signals": 10,
+                    "triggered": 7,
+                    "not_triggered": 3,
+                    "win_rate_pct": 50.0,
+                    "avg_r": 0.42,
+                    "total_net_r": 2.94,
+                    "total_net_pnl_inr": 588.0,
+                },
+                "by_score": {},
+                "by_time_bucket": {},
+            },
         }
     )
     assert "M&amp;MFIN" in summary
     assert "-₹500.00" in summary
+    assert "Today Intraday Stats (net of costs)" in summary
+    assert "Last 30 Days Intraday Stats (net of costs)" in summary
+    assert "By Score:" in summary
+    assert "By 15m Time:" in summary
+    assert "+1.85R" in summary
 
     status = format_status(
         {

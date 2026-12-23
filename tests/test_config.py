@@ -80,6 +80,9 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.intraday_stop_lookback_minutes == 15
     assert settings.intraday_start == time(9, 31)
     assert settings.intraday_end == time(14, 45)
+    assert settings.intraday_squareoff_time == time(15, 15)
+    assert settings.intraday_slippage_bps_per_side == 5.0
+    assert settings.intraday_charges_bps_round_trip == 10.0
     assert settings.midday_start == time(11, 30)
     assert settings.midday_end == time(13, 30)
 
