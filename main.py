@@ -151,6 +151,7 @@ class ApplicationContext:
     fno_scanner: FNOScanner
     grader: SignalGrader
     eval_queue: asyncio.Queue[Candle] | None = None
+    fno_priority_queue: asyncio.Queue[tuple[Instrument, dict[str, Any]]] | None = None
     alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] | None = None
     drain_pipeline: Callable[[], Awaitable[None]] | None = None
     get_pipeline_stats: Callable[[], dict[str, Any]] | None = None
@@ -454,19 +455,28 @@ async def build_application(settings: Settings) -> ApplicationContext:
         trading_day_provider=_today,
     )
 
-    # 6. Decoupled bounded queues for Stage 2 (eval) and Stage 3 (Telegram alerts).
+    # 6. Decoupled bounded queues for Stage 2 (eval), F&O priority breakouts, and Stage 3 (Telegram alerts).
     eval_queue: asyncio.Queue[Candle] = asyncio.Queue(maxsize=settings.eval_queue_size)
+    fno_priority_queue: asyncio.Queue[tuple[Instrument, dict[str, Any]]] = asyncio.Queue(
+        maxsize=settings.fno_priority_queue_size
+    )
     alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] = asyncio.Queue(maxsize=settings.alert_queue_size)
     pipeline_metrics: dict[str, int] = {
         "eval_max_depth": 0,
         "eval_dropped": 0,
         "eval_total_dropped": 0,
+        "fno_priority_max_depth": 0,
+        "fno_priority_dropped": 0,
         "alert_max_depth": 0,
         "alert_dropped_full": 0,
         "alert_total_dropped_full": 0,
         "alert_total_dropped_stale": 0,
     }
-    worker_tasks: dict[str, asyncio.Task[None] | None] = {"eval": None, "alert": None}
+    worker_tasks: dict[str, asyncio.Task[None] | None] = {
+        "eval": None,
+        "fno_priority": None,
+        "alert": None,
+    }
 
     async def _eval_worker() -> None:
         while True:
@@ -519,22 +529,92 @@ async def build_application(settings: Settings) -> ApplicationContext:
                                 if stats_bucket is not None:
                                     stats_bucket["dropped_alert_stale"] += 1
                     else:
-                        delay_s = max(0.0, (to_ist(telegram_bot._clock()) - to_ist(sig.timestamp)).total_seconds())
+                        accepted_at = to_ist(telegram_bot._clock())
+                        delay_s = max(0.0, (accepted_at - to_ist(sig.timestamp)).total_seconds())
                         if stats_bucket is not None:
                             stats_bucket["alert_delays_seconds"].append(delay_s)
+                        if sig.section == Section.FNO:
+                            lat = sig.metadata.get("latency") if isinstance(sig.metadata.get("latency"), dict) else {}
+                            first_raw = lat.get("first_triggered_at")
+                            eval_raw = lat.get("evaluated_at")
+                            candle_raw = lat.get("candle_closed_at")
+                            trig_to_alert = (
+                                round(max(0.0, (accepted_at - to_ist(datetime.fromisoformat(first_raw))).total_seconds()), 3)
+                                if isinstance(first_raw, str)
+                                else None
+                            )
+                            candle_to_alert = (
+                                round(max(0.0, (accepted_at - to_ist(datetime.fromisoformat(candle_raw))).total_seconds()), 3)
+                                if isinstance(candle_raw, str)
+                                else None
+                            )
+                            logger.info(
+                                "FNO alert accepted by Telegram: symbol=%s key=%s signal_id=%s source=%s "
+                                "first_triggered_at=%s evaluated_at=%s telegram_accepted_at=%s "
+                                "trigger_to_alert_s=%s candle_to_alert_s=%s.",
+                                sig.symbol,
+                                sig.instrument_key,
+                                sig.id,
+                                lat.get("source"),
+                                first_raw,
+                                eval_raw,
+                                accepted_at.isoformat(),
+                                trig_to_alert,
+                                candle_to_alert,
+                            )
             finally:
                 alert_queue.task_done()
+
+    async def _fno_priority_worker() -> None:
+        while True:
+            inst, trigger = await fno_priority_queue.get()
+            try:
+                if shutting_down:
+                    fno_scanner.release_priority_inflight(inst.instrument_key)
+                    continue
+                trig_day: date = trigger["trading_day"]
+                await _ensure_fno_context_loaded(trig_day)
+                ban_status = await _load_ban_status_for_day(trig_day)
+                try:
+                    await fno_scanner.evaluate_priority_trigger(
+                        inst,
+                        trigger,
+                        banned_symbols=ban_status["banned_symbols"],
+                        fno_enabled=ban_status["fetched_ok"],
+                        on_signal=_enqueue_fno_signal,
+                    )
+                except UpstoxAuthenticationError as exc:
+                    runtime_state["upstox_auth_status"] = "EXPIRED"
+                    logger.error(
+                        "F&O priority worker aborted trigger for %s due to HTTP 401: %s",
+                        inst.trading_symbol,
+                        redact_secrets(str(exc)),
+                    )
+                    await telegram_bot.send_notification(
+                        f"F&O priority evaluation aborted ({trig_day.isoformat()}): "
+                        "Upstox authentication failed (HTTP 401). Renew token manually and restart."
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "F&O priority worker error for %s: %s",
+                        inst.trading_symbol,
+                        redact_secrets(str(exc)),
+                    )
+            finally:
+                fno_priority_queue.task_done()
 
     def _ensure_workers_started() -> None:
         if shutting_down:
             return
         if worker_tasks["eval"] is None or worker_tasks["eval"].done():
             worker_tasks["eval"] = asyncio.create_task(_eval_worker(), name="pipeline-eval-worker")
+        if worker_tasks["fno_priority"] is None or worker_tasks["fno_priority"].done():
+            worker_tasks["fno_priority"] = asyncio.create_task(_fno_priority_worker(), name="fno-priority-worker")
         if worker_tasks["alert"] is None or worker_tasks["alert"].done():
             worker_tasks["alert"] = asyncio.create_task(_alert_worker(), name="pipeline-alert-worker")
 
     async def _stop_workers() -> None:
-        for key in ("eval", "alert"):
+        for key in ("eval", "fno_priority", "alert"):
             task = worker_tasks[key]
             worker_tasks[key] = None
             if task is not None and not task.done():
@@ -547,6 +627,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _drain_pipeline() -> None:
         _ensure_workers_started()
         await eval_queue.join()
+        await fno_priority_queue.join()
         await alert_queue.join()
 
     def _enqueue_alert(kind: str, payload: Any, summary_bucket: datetime | None) -> None:
@@ -582,6 +663,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
             "eval_queue_depth": eval_queue.qsize(),
             "eval_max_depth": pipeline_metrics["eval_max_depth"],
             "eval_total_dropped": pipeline_metrics["eval_total_dropped"],
+            "fno_priority_queue_depth": fno_priority_queue.qsize(),
+            "fno_priority_max_depth": pipeline_metrics["fno_priority_max_depth"],
+            "fno_priority_dropped": pipeline_metrics["fno_priority_dropped"],
             "alert_queue_depth": alert_queue.qsize(),
             "alert_max_depth": pipeline_metrics["alert_max_depth"],
             "alert_total_dropped_full": pipeline_metrics["alert_total_dropped_full"],
@@ -665,15 +749,114 @@ async def build_application(settings: Settings) -> ApplicationContext:
     )
     fno_cycle_state: dict[str, Any] = {
         "trading_day": None,
-        "india_vix": None,
+        "vix_key": None,
+        "underlyings": [],
+        "underlyings_by_key": {},
         "baselines": {},
         "nearest_by_key": {},
         "nearest_by_symbol": {},
         "prev_futures_oi": {},
     }
+    fno_vix_cache: dict[str, Any] = {
+        "trading_day": None,
+        "fetched_at": None,
+        "value": None,
+    }
+    fno_vix_lock = asyncio.Lock()
+    fno_context_lock = asyncio.Lock()
+
+    async def _refresh_fno_context(trading_day: date) -> list[Instrument]:
+        async with fno_context_lock:
+            active_eq = await repository.get_active_instruments(segment="NSE_EQ")
+            active_idx = await repository.get_active_instruments(segment="NSE_INDEX")
+            active_fo = await repository.get_active_instruments(segment="NSE_FO")
+            underlyings = [*active_idx, *active_eq]
+
+            nearest_futures = select_nearest_futures(active_fo, trading_day)
+            nearest_by_key: dict[str, Instrument] = {}
+            nearest_by_symbol: dict[str, Instrument] = {}
+            prev_futures_oi: dict[str, dict[str, Any]] = {}
+            for fut in nearest_futures:
+                if fut.underlying_key:
+                    nearest_by_key.setdefault(fut.underlying_key, fut)
+                if fut.underlying_symbol:
+                    nearest_by_symbol.setdefault(fut.underlying_symbol.strip().upper(), fut)
+                prev_row = await repository.get_latest_futures_oi(fut.instrument_key, before_date=trading_day)
+                if prev_row is not None:
+                    prev_futures_oi[fut.instrument_key] = prev_row
+
+            baselines: dict[str, dict[str, Any]] = {}
+            for inst in underlyings:
+                bl = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+                if bl is not None:
+                    baselines[inst.instrument_key] = bl
+
+            vix_inst = _resolve_india_vix_index(active_idx)
+            fno_cycle_state["trading_day"] = trading_day
+            fno_cycle_state["vix_key"] = vix_inst.instrument_key if vix_inst is not None else None
+            fno_cycle_state["underlyings"] = underlyings
+            fno_cycle_state["underlyings_by_key"] = {
+                inst.instrument_key: inst
+                for inst in underlyings
+                if inst.instrument_key in nearest_by_key
+                or inst.trading_symbol.strip().upper() in nearest_by_symbol
+            }
+            fno_cycle_state["baselines"] = baselines
+            fno_cycle_state["nearest_by_key"] = nearest_by_key
+            fno_cycle_state["nearest_by_symbol"] = nearest_by_symbol
+            fno_cycle_state["prev_futures_oi"] = prev_futures_oi
+            await _load_ban_status_for_day(trading_day, notify_on_missing=False)
+            return underlyings
+
+    async def _ensure_fno_context_loaded(trading_day: date) -> None:
+        if fno_cycle_state["trading_day"] != trading_day:
+            await _refresh_fno_context(trading_day)
 
     async def _fetch_fno_india_vix() -> float | None:
-        return fno_cycle_state["india_vix"]
+        now_dt = to_ist(fno_scanner._clock())
+        trading_day = now_dt.date()
+        async with fno_vix_lock:
+            cached_day = fno_vix_cache["trading_day"]
+            cached_at = fno_vix_cache["fetched_at"]
+            if (
+                cached_day == trading_day
+                and cached_at is not None
+                and (now_dt - cached_at).total_seconds() < settings.fno_vix_cache_seconds
+            ):
+                return fno_vix_cache["value"]
+
+            vix_key: str | None = fno_cycle_state.get("vix_key")
+            if vix_key is None:
+                logger.warning(
+                    "India VIX instrument from settings/universe.json not found in active NSE_INDEX instruments; "
+                    "breakout signals will be skipped."
+                )
+                fno_vix_cache.update({"trading_day": trading_day, "fetched_at": now_dt, "value": None})
+                return None
+
+            india_vix: float | None = None
+            try:
+                quotes = await get_ltp_quotes(upstox_client, [vix_key])
+                india_vix = quotes.get(vix_key)
+                if india_vix is None:
+                    logger.warning(
+                        "India VIX quote missing from /v3/market-quote/ltp response; breakout signals will be skipped."
+                    )
+            except UpstoxAuthenticationError as exc:
+                runtime_state["upstox_auth_status"] = "EXPIRED"
+                logger.error("F&O poll aborted due to authentication error fetching India VIX: %s", redact_secrets(str(exc)))
+                await telegram_bot.send_notification(
+                    f"F&O poll aborted ({trading_day.isoformat()}): Upstox authentication failed (HTTP 401). "
+                    "Renew token manually and restart."
+                )
+                raise
+            except (UpstoxAPIError, DataValidationError) as exc:
+                logger.warning(
+                    "Failed to fetch India VIX (%s); breakout signals will be skipped.",
+                    redact_secrets(str(exc)),
+                )
+            fno_vix_cache.update({"trading_day": trading_day, "fetched_at": now_dt, "value": india_vix})
+            return india_vix
 
     ban_warning_sent_days: set[date] = set()
     sent_signal_ids: set[str] = set()
@@ -691,6 +874,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 sig.section.value,
                 redact_secrets(str(exc)),
             )
+
+    async def _enqueue_fno_signal(sig: Signal) -> None:
+        if sig.id in sent_signal_ids:
+            return
+        sent_signal_ids.add(sig.id)
+        _enqueue_alert("signal", sig, None)
 
     async def _load_ban_status_for_day(
         trading_day: date,
@@ -902,69 +1091,81 @@ async def build_application(settings: Settings) -> ApplicationContext:
         await _stop_workers()
         _flush_intraday_summaries()
 
+    async def _fno_contract_warmup_job() -> dict[str, Any]:
+        if shutting_down:
+            return {}
+        trading_day = _today()
+        underlyings = await _refresh_fno_context(trading_day)
+        ban_status = await _load_ban_status_for_day(trading_day, notify_on_missing=False)
+        try:
+            return await fno_scanner.warmup_contracts_cache(
+                underlyings,
+                banned_symbols=ban_status["banned_symbols"],
+                fno_enabled=ban_status["fetched_ok"],
+            )
+        except UpstoxAuthenticationError as exc:
+            runtime_state["upstox_auth_status"] = "EXPIRED"
+            logger.error("F&O contract warmup aborted due to HTTP 401: %s", redact_secrets(str(exc)))
+            await telegram_bot.send_notification(
+                f"F&O contract warmup aborted ({trading_day.isoformat()}): Upstox authentication failed (HTTP 401). "
+                "Renew token manually and restart."
+            )
+            raise
+
+    async def _fno_candle_handler(candle: Candle) -> None:
+        if shutting_down:
+            return
+        candle_ts = to_ist(candle.timestamp)
+        trading_day = candle_ts.date()
+        await _ensure_fno_context_loaded(trading_day)
+
+        inst: Instrument | None = fno_cycle_state["underlyings_by_key"].get(candle.instrument_key)
+        if inst is None:
+            return
+        if fno_scanner.has_option_contracts(inst.instrument_key, trading_day) is False:
+            return
+
+        ctx = _fno_market_context(inst)
+        if not ctx.get("level_breakout") or not ctx.get("breakout_direction"):
+            return
+        fut_state = _fno_futures_state(inst)
+        fut_oi = fut_state.get("oi")
+        prev_oi = fut_state.get("previous_oi")
+        if fut_oi is None or prev_oi is None or float(fut_oi) <= float(prev_oi):
+            return
+
+        trigger = fno_scanner.try_register_breakout_trigger(
+            inst,
+            direction=str(ctx["breakout_direction"]),
+            candle_closed_at=candle_ts + timedelta(minutes=1),
+            now_ist_dt=to_ist(fno_scanner._clock()),
+            banned_symbols=runtime_state.get("banned_symbols"),
+            fno_enabled=runtime_state.get("fno_enabled"),
+        )
+        if trigger is None:
+            return
+        _ensure_workers_started()
+        try:
+            fno_priority_queue.put_nowait((inst, trigger))
+            depth = fno_priority_queue.qsize()
+            if depth > pipeline_metrics["fno_priority_max_depth"]:
+                pipeline_metrics["fno_priority_max_depth"] = depth
+        except asyncio.QueueFull:
+            fno_scanner.release_priority_inflight(inst.instrument_key)
+            pipeline_metrics["fno_priority_dropped"] += 1
+            logger.warning(
+                "F&O priority queue full (size=%d); dropped trigger for %s.",
+                settings.fno_priority_queue_size,
+                inst.trading_symbol,
+            )
+
     async def _fno_poll_job():
         if shutting_down:
             return []
         trading_day = to_ist(fno_scanner._clock()).date()
-        active_eq = await repository.get_active_instruments(segment="NSE_EQ")
-        active_idx = await repository.get_active_instruments(segment="NSE_INDEX")
-        active_fo = await repository.get_active_instruments(segment="NSE_FO")
-        underlyings = [*active_idx, *active_eq]
-
-        nearest_futures = select_nearest_futures(active_fo, trading_day)
-        nearest_by_key: dict[str, Instrument] = {}
-        nearest_by_symbol: dict[str, Instrument] = {}
-        prev_futures_oi: dict[str, dict[str, Any]] = {}
-        for fut in nearest_futures:
-            if fut.underlying_key:
-                nearest_by_key.setdefault(fut.underlying_key, fut)
-            if fut.underlying_symbol:
-                nearest_by_symbol.setdefault(fut.underlying_symbol.strip().upper(), fut)
-            prev_row = await repository.get_latest_futures_oi(fut.instrument_key, before_date=trading_day)
-            if prev_row is not None:
-                prev_futures_oi[fut.instrument_key] = prev_row
-
-        baselines: dict[str, dict[str, Any]] = {}
-        for inst in underlyings:
-            bl = await repository.get_daily_baseline(inst.instrument_key, trading_day)
-            if bl is not None:
-                baselines[inst.instrument_key] = bl
-
-        india_vix: float | None = None
-        vix_inst = _resolve_india_vix_index(active_idx)
-        if vix_inst is None:
-            logger.warning(
-                "India VIX instrument from settings/universe.json not found in active NSE_INDEX instruments; "
-                "breakout signals will be skipped."
-            )
-        else:
-            try:
-                quotes = await get_ltp_quotes(upstox_client, [vix_inst.instrument_key])
-                india_vix = quotes.get(vix_inst.instrument_key)
-                if india_vix is None:
-                    logger.warning(
-                        "India VIX quote missing from /v3/market-quote/ltp response; breakout signals will be skipped."
-                    )
-            except UpstoxAuthenticationError as exc:
-                runtime_state["upstox_auth_status"] = "EXPIRED"
-                logger.error("F&O poll aborted due to authentication error fetching India VIX: %s", redact_secrets(str(exc)))
-                await telegram_bot.send_notification(
-                    f"F&O poll aborted ({trading_day.isoformat()}): Upstox authentication failed (HTTP 401). "
-                    "Renew token manually and restart."
-                )
-                raise
-            except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning(
-                    "Failed to fetch India VIX (%s); breakout signals will be skipped.",
-                    redact_secrets(str(exc)),
-                )
-
-        fno_cycle_state["trading_day"] = trading_day
-        fno_cycle_state["india_vix"] = india_vix
-        fno_cycle_state["baselines"] = baselines
-        fno_cycle_state["nearest_by_key"] = nearest_by_key
-        fno_cycle_state["nearest_by_symbol"] = nearest_by_symbol
-        fno_cycle_state["prev_futures_oi"] = prev_futures_oi
+        underlyings = await _refresh_fno_context(trading_day)
+        # Prime cached VIX once per minute (never clears shared fno_cycle_state out from under priority worker).
+        await _fetch_fno_india_vix()
         ban_status = await _load_ban_status_for_day(trading_day)
 
         try:
@@ -972,7 +1173,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 underlyings,
                 banned_symbols=ban_status["banned_symbols"],
                 fno_enabled=ban_status["fetched_ok"],
-                on_signal=_send_signal_once,
+                on_signal=_enqueue_fno_signal,
             )
         except UpstoxAuthenticationError as exc:
             runtime_state["upstox_auth_status"] = "EXPIRED"
@@ -982,13 +1183,6 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 "Renew token manually and restart."
             )
             raise
-        finally:
-            fno_cycle_state["trading_day"] = None
-            fno_cycle_state["india_vix"] = None
-            fno_cycle_state["baselines"] = {}
-            fno_cycle_state["nearest_by_key"] = {}
-            fno_cycle_state["nearest_by_symbol"] = {}
-            fno_cycle_state["prev_futures_oi"] = {}
 
         runtime_state["fno_freshness"] = "FRESH"
         return signals
@@ -1521,7 +1715,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
         ban_retry_job=_ban_retry_job,
         start_stream_job=_start_stream_job,
         stop_stream_job=_stop_stream_job,
+        fno_contract_warmup_job=_fno_contract_warmup_job,
         fno_poll_job=_fno_poll_job,
+        fno_candle_handler=_fno_candle_handler,
         swing_gap_job=_swing_gap_job,
         swing_scan_job=_swing_scan_job,
         readiness_check_job=_readiness_check_job,
@@ -1549,6 +1745,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         fno_scanner=fno_scanner,
         grader=grader,
         eval_queue=eval_queue,
+        fno_priority_queue=fno_priority_queue,
         alert_queue=alert_queue,
         drain_pipeline=_drain_pipeline,
         get_pipeline_stats=_get_pipeline_stats,

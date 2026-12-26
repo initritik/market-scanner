@@ -47,6 +47,7 @@ async def test_scheduler_registers_all_ist_mon_fri_jobs(tmp_path: Path) -> None:
             "START_WEBSOCKET_STREAM": (9, 10),
             "FNO_BAN_RETRY_0910": (9, 10),
             "READINESS_CHECK": (9, 12),
+            "FNO_CONTRACT_WARMUP": (9, 14),
             "START_FNO_POLLING": (9, 20),
             "SWING_GAP_INVALIDATION": (9, 25),
             "MIS_SQUAREOFF_REMINDER": (15, 5),
@@ -244,6 +245,63 @@ async def test_top_opportunities_digest_window_gating(tmp_path: Path) -> None:
             await scheduler._run_top_opportunities()
         # 09:30 (<09:31), 11:45 & 13:30 (midday pause), 15:00 (>14:45) are skipped; 11:30 runs for 11:15..11:29.
         assert ran_times == ["09:45", "11:30", "13:45", "14:45"]
+    finally:
+        await scheduler.shutdown()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_fno_sweep_interval_measured_from_cycle_start_and_candle_window(tmp_path: Path) -> None:
+    db = Database(tmp_path / "sched_fno_cadence.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    now_ref = [datetime(2026, 12, 21, 9, 20, tzinfo=IST)]
+    sleeps: list[float] = []
+    cycles = 0
+    fno_seen: list[datetime] = []
+
+    async def fake_poll():
+        nonlocal cycles
+        cycles += 1
+        if cycles == 1:
+            # First sweep takes 220s -> should sleep only 80s (300 - 220), NOT 300s!
+            now_ref[0] += timedelta(seconds=220)
+        elif cycles == 2:
+            # Second sweep takes 310s >= 300s -> should sleep 0s (no extra sleep call!).
+            now_ref[0] += timedelta(seconds=310)
+        else:
+            now_ref[0] = datetime(2026, 12, 21, 15, 0, tzinfo=IST)
+        return []
+
+    async def rec_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now_ref[0] += timedelta(seconds=delay)
+
+    async def on_fno_candle(bar: Candle) -> None:
+        fno_seen.append(bar.timestamp)
+
+    from datetime import timedelta
+
+    scheduler = ScannerScheduler(
+        _settings(),
+        db,
+        repo,
+        fno_poll_job=fake_poll,
+        fno_candle_handler=on_fno_candle,
+        clock=lambda: now_ref[0],
+        sleep=rec_sleep,
+    )
+    try:
+        await scheduler._fno_polling_loop()
+        assert sleeps == [pytest.approx(80.0)]
+
+        # F&O candle handler runs during full 09:20-15:00 IST (incl. midday 12:15), skips 09:18 and 15:01.
+        for hh, mm in ((9, 18), (9, 19), (12, 15), (14, 59), (15, 0)):
+            await scheduler.on_completed_candle(
+                Candle("NSE_INDEX|Nifty 50", datetime(2026, 12, 21, hh, mm, tzinfo=IST), "1m", 24000, 24010, 23990, 24005, 0)
+            )
+        # alert_time = ts + 1m -> 09:20, 12:16, 15:00 are inside [09:20, 15:00]; 09:19 and 15:01 excluded.
+        assert [(t.hour, t.minute) for t in fno_seen] == [(9, 19), (12, 15), (14, 59)]
     finally:
         await scheduler.shutdown()
         await db.close()

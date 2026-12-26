@@ -258,6 +258,8 @@ async def test_banned_stock_blocked_in_all_three_scanners_index_unaffected(
 
         ctx.upstox_client._transport = httpx.MockTransport(handler)
         fno_sigs = await ctx.scheduler._fno_poll_job()
+        assert ctx.drain_pipeline is not None
+        await ctx.drain_pipeline()
         assert {s.symbol for s in fno_sigs} == {"NIFTY", "OKCO"}
         sent_texts = [call.kwargs["text"] for call in send_message.await_args_list]
         assert any("Spot Timestamp (IST): 2026-12-21 10:29:50 IST" in t for t in sent_texts)
@@ -514,10 +516,11 @@ async def test_immediate_alerts_telegram_failure_and_401_midway(
         with caplog.at_level(logging.ERROR):
             with pytest.raises(UpstoxAuthenticationError):
                 await ctx.scheduler._fno_poll_job()
+        assert ctx.drain_pipeline is not None
+        await ctx.drain_pipeline()
 
-        # AAACORP failed Telegram send -> scan still continued to BBBCORP -> BBBCORP alerted BEFORE 401 on ZZZCORP.
-        assert events.index("alert:FNO:AAACORP") < events.index("chain:BBBCORP")
-        assert events.index("alert:FNO:BBBCORP") < events.index("chain:ZZZCORP")
+        # Scanning never waits on Telegram: BBBCORP chain fetched before 401 on ZZZCORP; AAACORP send failure didn't block BBBCORP.
+        assert events.index("chain:BBBCORP") < events.index("chain:ZZZCORP")
         assert events.count("alert:FNO:AAACORP") == 1
         assert events.count("alert:FNO:BBBCORP") == 1
         assert any("telegram network failure" in rec.message for rec in caplog.records)

@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 
 from common.errors import UpstoxAPIError, UpstoxAuthenticationError, UpstoxRateLimitError
-from common.rate_limiter import AsyncRateLimiter
+from common.rate_limiter import AsyncRateLimiter, PRIORITY_NORMAL, current_request_priority
 from config import Settings
 
 logger = logging.getLogger(__name__)
@@ -131,16 +131,26 @@ class UpstoxRestClient:
 
         return payload
 
-    async def get_json(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def get_json(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        priority: int | None = None,
+    ) -> dict[str, Any]:
         """Perform a rate-limited GET request and return the validated JSON object."""
         if not path.startswith("/"):
             raise UpstoxAPIError("Upstox endpoint path must start with '/'.")
 
         client = self._ensure_client()
         max_attempts = self._max_retries + 1
+        eff_priority = current_request_priority() if priority is None else int(priority)
 
         for attempt in range(max_attempts):
-            await self._rate_limiter.acquire()
+            if priority is None and eff_priority == PRIORITY_NORMAL:
+                await self._rate_limiter.acquire()
+            else:
+                await self._rate_limiter.acquire(priority=eff_priority)
             try:
                 response = await client.get(path, params=params)
             except (httpx.TimeoutException, httpx.TransportError) as exc:

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
-import time as time_mod
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, time
 from typing import Any
@@ -14,6 +14,7 @@ from common.clock import is_weekday, now_ist, to_ist
 from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
 from common.logging_config import redact_secrets
 from common.models import Direction, Instrument, Section, Signal, SignalStatus
+from common.rate_limiter import PRIORITY_HIGH, PRIORITY_NORMAL, use_request_priority
 from config import Settings
 from risk.portfolio import PortfolioRiskManager
 from risk.sizing import calculate_defined_strategy_max_loss, calculate_option_quantity
@@ -22,6 +23,9 @@ from upstox.options import get_option_chain, get_option_contracts
 from upstox.rest_client import UpstoxRestClient
 
 logger = logging.getLogger(__name__)
+_current_skip_reason: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "fno_current_skip_reason", default=None
+)
 
 _FNO_START = time(9, 20)
 _FNO_END = time(15, 0)
@@ -142,9 +146,292 @@ class FNOScanner:
         self._chain_fetcher = option_chain_fetcher or get_option_chain
         self._clock = clock
         self._contracts_cache_day: date | None = None
+        self._contracts_seeded_day: date | None = None
         self._contracts_cache: dict[str, list[dict[str, Any]]] = {}
+        self._breakout_cooldowns: dict[str, datetime] = {}
+        self._inflight_priority_keys: set[str] = set()
+        self._first_trigger_at: dict[tuple[date, str, str], datetime] = {}
         self._last_skip_reason: str | None = None
         self.last_poll_summary: dict[str, Any] | None = None
+        self.last_warmup_summary: dict[str, Any] | None = None
+
+    def _set_skip_reason(self, reason: str | None) -> None:
+        self._last_skip_reason = reason
+        _current_skip_reason.set(reason)
+
+    def _ensure_day_state(self, today: date) -> None:
+        if self._contracts_cache_day != today:
+            self._contracts_cache_day = today
+            self._contracts_seeded_day = None
+            self._contracts_cache.clear()
+            self._breakout_cooldowns.clear()
+            self._inflight_priority_keys.clear()
+            self._first_trigger_at.clear()
+
+    async def seed_contracts_cache_from_db(self, trading_day: date) -> int:
+        """Seed today's contracts cache from active unexpired DB CE/PE rows (zero REST calls)."""
+        self._ensure_day_state(trading_day)
+        if self._contracts_seeded_day == trading_day:
+            return len(self._contracts_cache)
+        self._contracts_seeded_day = trading_day
+
+        fo_instruments = await self._repo.get_active_instruments(segment="NSE_FO")
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for inst in fo_instruments:
+            if not inst.active or inst.instrument_type not in ("CE", "PE"):
+                continue
+            if not inst.underlying_key or inst.expiry_date is None or inst.expiry_date < trading_day:
+                continue
+            grouped.setdefault(inst.underlying_key, []).append(
+                {
+                    "instrument_key": inst.instrument_key,
+                    "trading_symbol": inst.trading_symbol,
+                    "expiry": inst.expiry_date.isoformat(),
+                    "instrument_type": inst.instrument_type,
+                    "lot_size": inst.lot_size,
+                }
+            )
+        seeded = 0
+        for ukey, rows in grouped.items():
+            if ukey not in self._contracts_cache:
+                self._contracts_cache[ukey] = rows
+                seeded += 1
+        if seeded:
+            logger.info("Seeded F&O contracts cache from DB for %d underlying(s) (%s).", seeded, trading_day.isoformat())
+        return seeded
+
+    def has_option_contracts(self, underlying_key: str, today: date) -> bool | None:
+        """Return True/False when cached for ``today``, or None if not yet discovered."""
+        if self._contracts_cache_day != today or underlying_key not in self._contracts_cache:
+            return None
+        return any(
+            c.get("expiry") and date.fromisoformat(c["expiry"]) >= today
+            for c in self._contracts_cache[underlying_key]
+        )
+
+    def _nearest_expiry_from_contracts(self, contracts: list[dict[str, Any]], today: date) -> date | None:
+        expiries = sorted(
+            {
+                date.fromisoformat(c["expiry"])
+                for c in contracts
+                if c.get("expiry") and date.fromisoformat(c["expiry"]) >= today
+            }
+        )
+        return expiries[0] if expiries else None
+
+    async def warmup_contracts_cache(
+        self,
+        underlyings: list[Instrument],
+        *,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        """Pre-populate option contracts cache before 09:20 IST (DB first, then REST)."""
+        started = to_ist(self._clock())
+        today = started.date()
+        cached_from_db = await self.seed_contracts_cache_from_db(today)
+        fetched_rest = 0
+        no_contracts = 0
+        failed = 0
+
+        with use_request_priority(PRIORITY_NORMAL):
+            for underlying in underlyings:
+                if not underlying.active:
+                    continue
+                if underlying.instrument_key in self._contracts_cache:
+                    if self._nearest_expiry_from_contracts(self._contracts_cache[underlying.instrument_key], today) is None:
+                        no_contracts += 1
+                    continue
+                try:
+                    contracts = await self._contracts_fetcher(self._rest_client, underlying.instrument_key)
+                except UpstoxAuthenticationError:
+                    logger.error(
+                        "F&O contract warmup aborted due to Upstox authentication error (401) for %s.",
+                        underlying.trading_symbol,
+                    )
+                    raise
+                except (UpstoxAPIError, DataValidationError) as exc:
+                    failed += 1
+                    logger.warning(
+                        "F&O contract warmup failed for %s: %s",
+                        underlying.trading_symbol,
+                        redact_secrets(str(exc)),
+                    )
+                    continue
+                fetched_rest += 1
+                self._contracts_cache[underlying.instrument_key] = contracts
+                if self._nearest_expiry_from_contracts(contracts, today) is None:
+                    no_contracts += 1
+
+        duration_s = max(0.0, (to_ist(self._clock()) - started).total_seconds())
+        summary = {
+            "trading_day": today.isoformat(),
+            "cached_from_db": cached_from_db,
+            "fetched_rest": fetched_rest,
+            "no_contracts": no_contracts,
+            "failed": failed,
+            "duration_seconds": round(duration_s, 3),
+        }
+        self.last_warmup_summary = summary
+        logger.info(
+            "F&O contract warmup complete (%s): from_db=%d, fetched_rest=%d, no_contracts=%d, failed=%d, duration=%.2fs.",
+            today.isoformat(),
+            cached_from_db,
+            fetched_rest,
+            no_contracts,
+            failed,
+            duration_s,
+        )
+        return summary
+
+    def try_register_breakout_trigger(
+        self,
+        underlying: Instrument,
+        *,
+        direction: str,
+        candle_closed_at: datetime,
+        now_ist_dt: datetime | None = None,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Register a cheap streamed breakout trigger if eligible and outside cooldown."""
+        current_ist = to_ist(now_ist_dt or self._clock())
+        if not self._is_within_trading_window(current_ist):
+            return None
+        if not underlying.active:
+            return None
+        if self._is_banned(underlying, banned_symbols=banned_symbols, fno_enabled=fno_enabled):
+            return None
+
+        today = current_ist.date()
+        self._ensure_day_state(today)
+        key = underlying.instrument_key
+        if self.has_option_contracts(key, today) is False:
+            return None
+        if key in self._inflight_priority_keys:
+            return None
+
+        last_ts = self._breakout_cooldowns.get(key)
+        if last_ts is not None:
+            elapsed = (current_ist - last_ts).total_seconds()
+            if elapsed < self._settings.fno_breakout_cooldown_seconds:
+                return None
+
+        norm_dir = direction.strip().upper()
+        first_key = (today, key, norm_dir)
+        first_triggered_at = self._first_trigger_at.setdefault(first_key, current_ist)
+        self._breakout_cooldowns[key] = current_ist
+        self._inflight_priority_keys.add(key)
+
+        candle_closed_ist = to_ist(candle_closed_at)
+        logger.info(
+            "FNO trigger detected: symbol=%s key=%s direction=%s first_triggered_at=%s triggered_at=%s candle_closed_at=%s.",
+            underlying.trading_symbol,
+            key,
+            norm_dir,
+            first_triggered_at.isoformat(),
+            current_ist.isoformat(),
+            candle_closed_ist.isoformat(),
+        )
+        return {
+            "underlying": underlying,
+            "direction": norm_dir,
+            "trading_day": today,
+            "first_triggered_at": first_triggered_at,
+            "triggered_at": current_ist,
+            "candle_closed_at": candle_closed_ist,
+        }
+
+    def release_priority_inflight(self, instrument_key: str) -> None:
+        """Clear in-flight guard once a priority trigger finishes evaluation."""
+        self._inflight_priority_keys.discard(instrument_key)
+
+    async def evaluate_priority_trigger(
+        self,
+        underlying: Instrument,
+        trigger: dict[str, Any],
+        *,
+        banned_symbols: set[str] | frozenset[str] | None = None,
+        fno_enabled: bool | None = None,
+        on_signal: Callable[[Signal], Awaitable[None]] | None = None,
+    ) -> Signal | None:
+        """Evaluate a queued breakout trigger at high priority using unchanged F&O strategy logic."""
+        key = underlying.instrument_key
+        first_triggered_at: datetime = to_ist(trigger["first_triggered_at"])
+        candle_closed_at: datetime = to_ist(trigger["candle_closed_at"])
+        today: date = trigger["trading_day"]
+
+        try:
+            with use_request_priority(PRIORITY_HIGH):
+                await self.seed_contracts_cache_from_db(today)
+                if key in self._contracts_cache:
+                    contracts = self._contracts_cache[key]
+                else:
+                    try:
+                        contracts = await self._contracts_fetcher(self._rest_client, key)
+                    except UpstoxAuthenticationError:
+                        logger.error(
+                            "F&O priority eval aborted due to 401 discovering contracts for %s.",
+                            underlying.trading_symbol,
+                        )
+                        raise
+                    except (UpstoxAPIError, DataValidationError) as exc:
+                        logger.warning(
+                            "F&O priority contract fetch failed for %s: %s",
+                            underlying.trading_symbol,
+                            redact_secrets(str(exc)),
+                        )
+                        return None
+                    self._contracts_cache[key] = contracts
+
+                nearest_expiry = self._nearest_expiry_from_contracts(contracts, today)
+                if nearest_expiry is None:
+                    self._set_skip_reason("no_contracts")
+                    return None
+
+                eval_started_at = to_ist(self._clock())
+                latency_meta = {
+                    "source": "priority_event",
+                    "direction": trigger["direction"],
+                    "candle_closed_at": candle_closed_at.isoformat(),
+                    "first_triggered_at": first_triggered_at.isoformat(),
+                    "triggered_at": to_ist(trigger["triggered_at"]).isoformat(),
+                    "evaluated_at": eval_started_at.isoformat(),
+                }
+                sig = await self.scan_underlying(
+                    underlying,
+                    nearest_expiry,
+                    banned_symbols=banned_symbols,
+                    fno_enabled=fno_enabled,
+                    trigger_metadata=latency_meta,
+                )
+                evaluated_at = to_ist(self._clock())
+                trigger_to_eval_s = max(0.0, (evaluated_at - first_triggered_at).total_seconds())
+                candle_to_eval_s = max(0.0, (evaluated_at - candle_closed_at).total_seconds())
+                outcome = f"SIGNAL:{sig.metadata.get('strategy_name')}" if sig is not None else (_current_skip_reason.get() or "none")
+                logger.info(
+                    "FNO trigger evaluated: symbol=%s key=%s outcome=%s first_triggered_at=%s "
+                    "evaluated_at=%s trigger_to_eval_s=%.3f candle_to_eval_s=%.3f.",
+                    underlying.trading_symbol,
+                    key,
+                    outcome,
+                    first_triggered_at.isoformat(),
+                    evaluated_at.isoformat(),
+                    trigger_to_eval_s,
+                    candle_to_eval_s,
+                )
+                if sig is not None and on_signal is not None:
+                    try:
+                        await on_signal(sig)
+                    except Exception as exc:
+                        logger.error(
+                            "F&O priority signal callback failed for %s: %s",
+                            sig.symbol,
+                            redact_secrets(str(exc)),
+                        )
+                return sig
+        finally:
+            self.release_priority_inflight(key)
 
     def _is_within_trading_window(self, current_ist: datetime) -> bool:
         if not is_weekday(current_ist.date()):
@@ -678,28 +965,29 @@ class FNOScanner:
         *,
         banned_symbols: set[str] | frozenset[str] | None = None,
         fno_enabled: bool | None = None,
+        trigger_metadata: dict[str, Any] | None = None,
     ) -> Signal | None:
         """Scan one underlying/expiry, persist IV snapshot, and emit a sized Signal if valid."""
-        self._last_skip_reason = None
+        self._set_skip_reason(None)
         current_ist = to_ist(self._clock())
         trading_day = current_ist.date()
         if not self._is_within_trading_window(current_ist):
-            self._last_skip_reason = "outside_window"
+            self._set_skip_reason("outside_window")
             return None
         if self._is_banned(underlying, banned_symbols=banned_symbols, fno_enabled=fno_enabled):
-            self._last_skip_reason = "banned"
+            self._set_skip_reason("banned")
             return None
         if await self._risk_manager.should_suppress_signal(Section.FNO):
-            self._last_skip_reason = "daily_loss_locked"
+            self._set_skip_reason("daily_loss_locked")
             return None
 
         symbol_upper = underlying.trading_symbol.strip().upper()
         daily_control = await self._repo.get_daily_control(trading_day)
         if daily_control.get("mute_all"):
-            self._last_skip_reason = "mute_all"
+            self._set_skip_reason("mute_all")
             return None
         if await self._repo.is_symbol_muted(trading_day, Section.FNO.value, symbol_upper):
-            self._last_skip_reason = "symbol_muted"
+            self._set_skip_reason("symbol_muted")
             return None
 
         if self._rest_client is None and self._chain_fetcher is get_option_chain:
@@ -710,7 +998,7 @@ class FNOScanner:
         if self._market_context_provider is not None:
             spot = _positive_float(ctx.get("spot"))
             if spot is None:
-                self._last_skip_reason = "stale_or_missing_spot"
+                self._set_skip_reason("stale_or_missing_spot")
                 return None
         else:
             spot = None
@@ -719,7 +1007,7 @@ class FNOScanner:
             self._rest_client, underlying.instrument_key, expiry_date.isoformat()
         )
         if not option_chain:
-            self._last_skip_reason = "empty_option_chain"
+            self._set_skip_reason("empty_option_chain")
             return None
 
         # Read live futures quote right when evaluating this underlying.
@@ -728,7 +1016,7 @@ class FNOScanner:
         if spot is None:
             spot = _positive_float(fut_state.get("spot") or fut_state.get("ltp"))
         if spot is None:
-            self._last_skip_reason = "stale_or_missing_spot"
+            self._set_skip_reason("stale_or_missing_spot")
             return None
 
         lot_size = int(ctx.get("lot_size") or underlying.lot_size)
@@ -737,7 +1025,7 @@ class FNOScanner:
                 lot_size = int(opt["lot_size"])
                 break
         if lot_size <= 0:
-            self._last_skip_reason = "invalid_lot_size"
+            self._set_skip_reason("invalid_lot_size")
             return None
 
         pcr = self.calculate_pcr(option_chain)
@@ -792,19 +1080,19 @@ class FNOScanner:
                     "Skipping breakout signal for %s: India VIX is unavailable.",
                     symbol_upper,
                 )
-                self._last_skip_reason = "missing_vix_breakout_blocked"
+                self._set_skip_reason("missing_vix_breakout_blocked")
             else:
-                self._last_skip_reason = "regime_none"
+                self._set_skip_reason("regime_none")
             return None
 
         strategy = self.select_strategy(regime, market_data)
         if strategy is None:
-            self._last_skip_reason = "no_strategy"
+            self._set_skip_reason("no_strategy")
             return None
 
         legs = self.build_option_legs(strategy, option_chain, lot_size)
         if not legs:
-            self._last_skip_reason = "no_valid_legs"
+            self._set_skip_reason("no_valid_legs")
             return None
 
         max_loss_per_lot = calculate_defined_strategy_max_loss(legs, spot, lot_size)
@@ -815,13 +1103,13 @@ class FNOScanner:
                 strategy["name"],
                 max_loss_per_lot,
             )
-            self._last_skip_reason = "invalid_max_loss"
+            self._set_skip_reason("invalid_max_loss")
             return None
 
         total_qty = calculate_option_quantity(max_loss_per_lot, self._settings.fno_max_lot_risk_inr, lot_size)
         lots = total_qty // lot_size
         if lots <= 0:
-            self._last_skip_reason = "zero_lots"
+            self._set_skip_reason("zero_lots")
             return None
 
         scaled_legs = [{**leg, "quantity": lots * lot_size} for leg in legs]
@@ -845,8 +1133,17 @@ class FNOScanner:
         )
 
         alert_key = f"{trading_day.isoformat()}:{Section.FNO.value}:{symbol_upper}:{expiry_date.isoformat()}:{strategy['name']}"
+        latency_info = (
+            {**trigger_metadata, "evaluated_at": to_ist(self._clock()).isoformat()}
+            if trigger_metadata is not None
+            else {
+                "source": "sweep",
+                "evaluated_at": to_ist(self._clock()).isoformat(),
+            }
+        )
         metadata: dict[str, Any] = {
             "alert_key": alert_key,
+            "latency": latency_info,
             "regime": regime,
             "regime_reasons": regime_reasons,
             "strategy_name": strategy["name"],
@@ -898,7 +1195,7 @@ class FNOScanner:
 
         persisted, created = await self._repo.insert_signal_if_new(signal)
         if not created:
-            self._last_skip_reason = "duplicate_signal"
+            self._set_skip_reason("duplicate_signal")
             return None
         return persisted
 
@@ -910,16 +1207,14 @@ class FNOScanner:
         fno_enabled: bool | None = None,
         on_signal: Callable[[Signal], Awaitable[None]] | None = None,
     ) -> list[Signal]:
-        """Discover actual expiry dates (cached per day) and scan all underlyings."""
-        started = time_mod.monotonic()
+        """Discover actual expiry dates (DB/day-cached) and sweep all optionable underlyings."""
         current_ist = to_ist(self._clock())
         if not self._is_within_trading_window(current_ist):
             return []
 
         today = current_ist.date()
-        if self._contracts_cache_day != today:
-            self._contracts_cache_day = today
-            self._contracts_cache.clear()
+        self._ensure_day_state(today)
+        await self.seed_contracts_cache_from_db(today)
 
         signals: list[Signal] = []
         scanned = 0
@@ -931,88 +1226,83 @@ class FNOScanner:
             skipped += 1
             skipped_by_reason[reason] = skipped_by_reason.get(reason, 0) + 1
 
-        for underlying in underlyings:
-            if not underlying.active:
-                _skip("inactive")
-                continue
-            if self._is_banned(underlying, banned_symbols=banned_symbols, fno_enabled=fno_enabled):
-                _skip("banned")
-                continue
+        with use_request_priority(PRIORITY_NORMAL):
+            for underlying in underlyings:
+                if not underlying.active:
+                    _skip("inactive")
+                    continue
+                if self._is_banned(underlying, banned_symbols=banned_symbols, fno_enabled=fno_enabled):
+                    _skip("banned")
+                    continue
 
-            if underlying.instrument_key in self._contracts_cache:
-                contracts = self._contracts_cache[underlying.instrument_key]
-            else:
+                if underlying.instrument_key in self._contracts_cache:
+                    contracts = self._contracts_cache[underlying.instrument_key]
+                else:
+                    try:
+                        contracts = await self._contracts_fetcher(self._rest_client, underlying.instrument_key)
+                    except UpstoxAuthenticationError:
+                        logger.error(
+                            "F&O poll aborted due to Upstox authentication error (401) discovering contracts for %s.",
+                            underlying.trading_symbol,
+                        )
+                        raise
+                    except (UpstoxAPIError, DataValidationError) as exc:
+                        logger.warning(
+                            "Contract discovery failed for %s: %s",
+                            underlying.trading_symbol,
+                            redact_secrets(str(exc)),
+                        )
+                        _skip("contract_fetch_failed")
+                        continue
+                    self._contracts_cache[underlying.instrument_key] = contracts
+
+                nearest_expiry = self._nearest_expiry_from_contracts(contracts, today)
+                if nearest_expiry is None:
+                    _skip("no_contracts")
+                    continue
+
                 try:
-                    contracts = await self._contracts_fetcher(self._rest_client, underlying.instrument_key)
+                    sig = await self.scan_underlying(
+                        underlying,
+                        nearest_expiry,
+                        banned_symbols=banned_symbols,
+                        fno_enabled=fno_enabled,
+                    )
                 except UpstoxAuthenticationError:
                     logger.error(
-                        "F&O poll aborted due to Upstox authentication error (401) discovering contracts for %s.",
+                        "F&O poll aborted due to Upstox authentication error (401) scanning %s.",
                         underlying.trading_symbol,
                     )
                     raise
                 except (UpstoxAPIError, DataValidationError) as exc:
                     logger.warning(
-                        "Contract discovery failed for %s: %s",
+                        "F&O scan failed for %s; skipping underlying: %s",
                         underlying.trading_symbol,
                         redact_secrets(str(exc)),
                     )
-                    _skip("contract_fetch_failed")
+                    _skip("scan_failed")
                     continue
-                self._contracts_cache[underlying.instrument_key] = contracts
 
-            expiries = sorted(
-                {
-                    date.fromisoformat(c["expiry"])
-                    for c in contracts
-                    if c.get("expiry") and date.fromisoformat(c["expiry"]) >= today
-                }
-            )
-            if not expiries:
-                _skip("no_contracts")
-                continue
+                scanned += 1
+                skip_reason = _current_skip_reason.get()
+                if sig is not None:
+                    signals.append(sig)
+                    if on_signal is not None:
+                        try:
+                            await on_signal(sig)
+                        except Exception as exc:
+                            logger.error(
+                                "F&O signal alert callback failed for %s: %s",
+                                sig.symbol,
+                                redact_secrets(str(exc)),
+                            )
+                elif skip_reason is not None:
+                    skipped_by_reason[skip_reason] = skipped_by_reason.get(skip_reason, 0) + 1
+                    skipped += 1
 
-            nearest_expiry = expiries[0]
-            try:
-                sig = await self.scan_underlying(
-                    underlying,
-                    nearest_expiry,
-                    banned_symbols=banned_symbols,
-                    fno_enabled=fno_enabled,
-                )
-            except UpstoxAuthenticationError:
-                logger.error(
-                    "F&O poll aborted due to Upstox authentication error (401) scanning %s.",
-                    underlying.trading_symbol,
-                )
-                raise
-            except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning(
-                    "F&O scan failed for %s; skipping underlying: %s",
-                    underlying.trading_symbol,
-                    redact_secrets(str(exc)),
-                )
-                _skip("scan_failed")
-                continue
-
-            scanned += 1
-            if sig is not None:
-                signals.append(sig)
-                if on_signal is not None:
-                    try:
-                        await on_signal(sig)
-                    except Exception as exc:
-                        logger.error(
-                            "F&O signal alert callback failed for %s: %s",
-                            sig.symbol,
-                            redact_secrets(str(exc)),
-                        )
-            elif self._last_skip_reason is not None:
-                skipped_by_reason[self._last_skip_reason] = (
-                    skipped_by_reason.get(self._last_skip_reason, 0) + 1
-                )
-                skipped += 1
-
-        duration_seconds = time_mod.monotonic() - started
+        duration_seconds = max(0.0, (to_ist(self._clock()) - current_ist).total_seconds())
+        target_interval = int(self._settings.fno_poll_interval_seconds)
+        est_revisit_seconds = max(duration_seconds, float(target_interval))
         sorted_reasons = dict(sorted(skipped_by_reason.items()))
         self.last_poll_summary = {
             "trading_day": today.isoformat(),
@@ -1021,14 +1311,19 @@ class FNOScanner:
             "skipped_by_reason": sorted_reasons,
             "signals": len(signals),
             "duration_seconds": round(duration_seconds, 3),
+            "target_interval_seconds": target_interval,
+            "estimated_revisit_seconds": round(est_revisit_seconds, 3),
         }
         logger.info(
-            "F&O poll summary (%s): scanned=%d, skipped=%d, signals=%d, duration=%.2fs, skipped_by_reason=%s.",
+            "F&O poll summary (%s): scanned=%d, skipped=%d, signals=%d, duration=%.2fs, "
+            "target_interval=%ds, estimated_revisit=%.2fs, skipped_by_reason=%s.",
             today.isoformat(),
             scanned,
             skipped,
             len(signals),
             duration_seconds,
+            target_interval,
+            est_revisit_seconds,
             sorted_reasons,
         )
         return signals

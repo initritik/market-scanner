@@ -116,6 +116,10 @@ def test_valid_configuration_and_defaults() -> None:
 
     # F&O defaults
     assert settings.fno_poll_interval_seconds == 300
+    assert settings.fno_breakout_cooldown_seconds == 180
+    assert settings.fno_vix_cache_seconds == 60.0
+    assert settings.fno_priority_queue_size == 500
+    assert settings.fno_contract_warmup_time == time(9, 14)
     assert settings.fno_bid_ask_spread_limit_pct == 0.015
     assert settings.fno_min_option_volume == 500
     assert settings.fno_pcr_bullish == 1.25
@@ -235,6 +239,10 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("CHARGES_EQUITY_STT_PCT", "abc"),
         ("CHARGES_GST_PCT", "NaN"),
         ("CHARGES_OPTION_NSE_TRANSACTION_PCT", "-0.01"),
+        ("FNO_BREAKOUT_COOLDOWN_SECONDS", "-1"),
+        ("FNO_VIX_CACHE_SECONDS", "0"),
+        ("FNO_PRIORITY_QUEUE_SIZE", "0"),
+        ("FNO_CONTRACT_WARMUP_TIME", "09:20"),
     ],
 )
 def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:

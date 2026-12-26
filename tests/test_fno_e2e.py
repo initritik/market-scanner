@@ -377,10 +377,13 @@ async def test_fno_poll_e2e_breakouts_high_iv_filters_caching_and_summary(
         assert summary1["skipped_by_reason"]["scan_failed"] == 1
         assert any("F&O poll summary" in rec.message and "signals=2" in rec.message for rec in caplog.records)
 
-        # Cycle 2: VIX jumps to 18.0 -> HIGH_IV credit spread emitted; contract lists MUST be cached.
+        # Cycle 2 (61s later so 60s VIX cache refreshes): VIX jumps to 18.0 -> HIGH_IV credit spread emitted; contract lists MUST be cached.
         contract_calls.clear()
+        poll_time = poll_time + timedelta(seconds=61)
         vix_state["value"] = 18.0
         signals2 = await ctx.scheduler._fno_poll_job()
+        assert ctx.drain_pipeline is not None
+        await ctx.drain_pipeline()
 
         assert contract_calls == []
         high_iv_sigs = [s for s in signals2 if s.symbol == "HIGHIV"]
@@ -609,7 +612,8 @@ async def test_fno_bid_ask_sizing_and_zero_max_loss_skipped(
         assert sigs1 == []
         assert ctx.fno_scanner.last_poll_summary["skipped_by_reason"]["zero_lots"] == 1  # type: ignore[index]
 
-        # Cycle 2 (high VIX): ZEROLOSS skipped without crashing; OKCREDIT emits valid spread
+        # Cycle 2 (61s later so 60s VIX cache refreshes): ZEROLOSS skipped without crashing; OKCREDIT emits valid spread
+        poll_time = poll_time + timedelta(seconds=61)
         vix_state["value"] = 18.0
         with caplog.at_level(logging.WARNING):
             sigs2 = await ctx.scheduler._fno_poll_job()

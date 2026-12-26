@@ -178,6 +178,10 @@ class Settings:
 
     # F&O
     fno_poll_interval_seconds: int = 300
+    fno_breakout_cooldown_seconds: int = 180
+    fno_vix_cache_seconds: float = 60.0
+    fno_priority_queue_size: int = 500
+    fno_contract_warmup_time: time = time(9, 14)
     fno_bid_ask_spread_limit_pct: float = 0.015
     fno_min_option_volume: int = 500
     fno_pcr_bullish: float = 1.25
@@ -260,6 +264,14 @@ class Settings:
         # Poll interval and runtime timing checks
         if self.fno_poll_interval_seconds <= 0:
             raise ConfigurationError("fno_poll_interval_seconds must be greater than zero.")
+        if self.fno_breakout_cooldown_seconds < 0:
+            raise ConfigurationError("fno_breakout_cooldown_seconds cannot be negative.")
+        if not math.isfinite(self.fno_vix_cache_seconds) or self.fno_vix_cache_seconds <= 0:
+            raise ConfigurationError("fno_vix_cache_seconds must be a positive finite number.")
+        if self.fno_priority_queue_size < 1:
+            raise ConfigurationError("fno_priority_queue_size must be greater than zero.")
+        if self.fno_contract_warmup_time >= time(9, 20):
+            raise ConfigurationError("fno_contract_warmup_time must be earlier than 09:20 IST.")
         if not math.isfinite(self.api_min_interval_seconds) or self.api_min_interval_seconds <= 0:
             raise ConfigurationError("api_min_interval_seconds must be a positive finite number.")
         if self.api_timeout_seconds <= 0:
@@ -477,6 +489,10 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         swing_max_holding_sessions=_parse_int(env, "SWING_MAX_HOLDING_SESSIONS", 15),
         # F&O
         fno_poll_interval_seconds=_parse_int(env, "FNO_POLL_INTERVAL_SECONDS", 300),
+        fno_breakout_cooldown_seconds=_parse_int(env, "FNO_BREAKOUT_COOLDOWN_SECONDS", 180),
+        fno_vix_cache_seconds=_parse_float(env, "FNO_VIX_CACHE_SECONDS", 60.0),
+        fno_priority_queue_size=_parse_int(env, "FNO_PRIORITY_QUEUE_SIZE", 500),
+        fno_contract_warmup_time=_parse_time(env, "FNO_CONTRACT_WARMUP_TIME", time(9, 14)),
         fno_bid_ask_spread_limit_pct=_parse_float(env, "FNO_BID_ASK_SPREAD_LIMIT_PCT", 0.015),
         fno_min_option_volume=_parse_int(env, "FNO_MIN_OPTION_VOLUME", 500),
         fno_pcr_bullish=_parse_float(env, "FNO_PCR_BULLISH", 1.25),

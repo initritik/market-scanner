@@ -27,6 +27,7 @@ from storage.repositories import ScannerRepository
 logger = logging.getLogger(__name__)
 
 IST_ZONE = ZoneInfo("Asia/Kolkata")
+_FNO_POLL_START_TIME = time(9, 20)
 _FNO_POLL_STOP_TIME = time(15, 0)
 
 
@@ -58,7 +59,9 @@ class ScannerScheduler:
         ban_retry_job: Callable[[], Awaitable[Any]] | None = None,
         start_stream_job: Callable[[], Awaitable[None]] | None = None,
         stop_stream_job: Callable[[], Awaitable[None]] | None = None,
+        fno_contract_warmup_job: Callable[[], Awaitable[Any]] | None = None,
         fno_poll_job: Callable[[], Awaitable[list[Signal]]] | None = None,
+        fno_candle_handler: Callable[[Candle], Awaitable[None]] | None = None,
         swing_gap_job: Callable[[], Awaitable[None]] | None = None,
         swing_scan_job: Callable[[], Awaitable[list[Signal]]] | None = None,
         readiness_check_job: Callable[[], Awaitable[Any]] | None = None,
@@ -80,7 +83,9 @@ class ScannerScheduler:
         self._ban_retry_job = ban_retry_job
         self._start_stream_job = start_stream_job
         self._stop_stream_job = stop_stream_job
+        self._fno_contract_warmup_job = fno_contract_warmup_job
         self._fno_poll_job = fno_poll_job
+        self._fno_candle_handler = fno_candle_handler
         self._swing_gap_job = swing_gap_job
         self._swing_scan_job = swing_scan_job
         self._readiness_check_job = readiness_check_job
@@ -133,6 +138,12 @@ class ScannerScheduler:
             ),
             ("FNO_BAN_RETRY_0910", 9, 10, self._run_ban_retry_0910),
             ("READINESS_CHECK", 9, 12, self._run_readiness_check),
+            (
+                "FNO_CONTRACT_WARMUP",
+                self._settings.fno_contract_warmup_time.hour,
+                self._settings.fno_contract_warmup_time.minute,
+                self._run_fno_contract_warmup,
+            ),
             ("START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
             ("SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
             ("MIS_SQUAREOFF_REMINDER", 15, 5, self._run_squareoff_reminder),
@@ -274,8 +285,8 @@ class ScannerScheduler:
     # ------------------------------------------------------------------
 
     async def on_completed_candle(self, candle: Candle) -> Signal | None:
-        """Dispatch completed 1m candles to IntradayScanner when alert time is in window."""
-        if candle.interval != "1m" or self._intraday_candle_handler is None:
+        """Dispatch completed 1m candles to F&O breakout trigger and IntradayScanner."""
+        if candle.interval != "1m":
             return None
         ts_ist = to_ist(candle.timestamp)
         if not is_weekday(ts_ist.date()):
@@ -287,6 +298,16 @@ class ScannerScheduler:
         if alert_ts.date() != ts_ist.date():
             return None
         alert_time = alert_ts.timetz().replace(tzinfo=None)
+
+        # Event-driven F&O breakout check runs across full 09:20-15:00 IST (incl. midday & indices).
+        if self._fno_candle_handler is not None and _FNO_POLL_START_TIME <= alert_time <= _FNO_POLL_STOP_TIME:
+            try:
+                await self._fno_candle_handler(candle)
+            except Exception as exc:
+                logger.exception("F&O candle handler failed: %s", redact_secrets(str(exc)))
+
+        if self._intraday_candle_handler is None:
+            return None
         if alert_time < self._settings.intraday_start or alert_time > self._settings.intraday_end:
             return None
 
@@ -313,10 +334,10 @@ class ScannerScheduler:
     async def _fno_polling_loop(self) -> None:
         interval = max(180, min(300, int(self._settings.fno_poll_interval_seconds)))
         while True:
-            current_ist = to_ist(self._clock())
-            if not is_weekday(current_ist.date()):
+            cycle_start = to_ist(self._clock())
+            if not is_weekday(cycle_start.date()):
                 return
-            current_time = current_ist.timetz().replace(tzinfo=None)
+            current_time = cycle_start.timetz().replace(tzinfo=None)
             if current_time >= _FNO_POLL_STOP_TIME:
                 logger.info("Stopping F&O polling loop at %s IST.", current_time.strftime("%H:%M"))
                 return
@@ -328,7 +349,20 @@ class ScannerScheduler:
                     except Exception as exc:
                         logger.exception("F&O polling cycle failed: %s", redact_secrets(str(exc)))
 
-            await self._sleep(interval)
+            # Measure cadence from cycle START rather than sleeping a full interval after cycle end.
+            cycle_end = to_ist(self._clock())
+            elapsed = max(0.0, (cycle_end - cycle_start).total_seconds())
+            remaining = max(0.0, interval - elapsed)
+            logger.info(
+                "F&O sweep cadence: elapsed=%.2fs, target_interval=%ds, sleep_remaining=%.2fs.",
+                elapsed,
+                interval,
+                remaining,
+            )
+            if remaining > 0:
+                await self._sleep(remaining)
+            else:
+                await asyncio.sleep(0)
 
     # ------------------------------------------------------------------
     # Scheduled Job Wrappers
@@ -372,6 +406,11 @@ class ScannerScheduler:
             self._start_stream_job,
             retry_statuses=retry,
         )
+
+    async def _run_fno_contract_warmup(self) -> Any:
+        if self._fno_contract_warmup_job is None:
+            return None
+        return await self.run_job_with_guard("FNO_CONTRACT_WARMUP", self._fno_contract_warmup_job)
 
     async def _run_start_fno_polling(self, *, allow_restart: bool = False) -> Any:
         async def _launch() -> None:
