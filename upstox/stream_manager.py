@@ -91,6 +91,10 @@ def normalize_feed_message(message: Any) -> list[Tick]:
         atp: float | None = None
         vtt: int | None = None
         oi: int | None = None
+        bid_price: float | None = None
+        ask_price: float | None = None
+        bid_qty: int | None = None
+        ask_qty: int | None = None
         ltpc: dict[str, Any] | None = None
 
         full_feed = feed_entry.get("fullFeed") or feed_entry.get("full_feed")
@@ -102,6 +106,15 @@ def normalize_feed_message(message: Any) -> list[Tick]:
                 atp = _parse_positive_float(market_ff.get("atp"))
                 vtt = _parse_non_negative_int(market_ff.get("vtt"))
                 oi = _parse_non_negative_int(market_ff.get("oi"))
+                market_level = market_ff.get("marketLevel") or market_ff.get("market_level")
+                if isinstance(market_level, dict):
+                    quotes_list = market_level.get("bidAskQuote") or market_level.get("bid_ask_quote")
+                    if isinstance(quotes_list, list) and quotes_list and isinstance(quotes_list[0], dict):
+                        top_q = quotes_list[0]
+                        bid_price = _parse_positive_float(top_q.get("bidP") or top_q.get("bid_price"))
+                        ask_price = _parse_positive_float(top_q.get("askP") or top_q.get("ask_price"))
+                        bid_qty = _parse_non_negative_int(top_q.get("bidQ") or top_q.get("bid_qty"))
+                        ask_qty = _parse_non_negative_int(top_q.get("askQ") or top_q.get("ask_qty"))
             elif isinstance(index_ff, dict):
                 ltpc = index_ff.get("ltpc") if isinstance(index_ff.get("ltpc"), dict) else None
         else:
@@ -136,6 +149,10 @@ def normalize_feed_message(message: Any) -> list[Tick]:
                     vtt=vtt,
                     oi=oi,
                     previous_close=previous_close,
+                    bid_price=bid_price,
+                    ask_price=ask_price,
+                    bid_qty=bid_qty,
+                    ask_qty=ask_qty,
                 )
             )
         except (DataValidationError, ValueError) as exc:

@@ -33,6 +33,7 @@ from jobs.recovery import run_startup_recovery
 from jobs.scheduler import ScannerScheduler
 from risk.portfolio import PortfolioRiskManager
 from risk.ranking import build_top_opportunities_report
+from scanners.expiry import ExpiryManager, ExpiryRepository
 from scanners.fno import FNOScanner
 from scanners.intraday import IntradayScanner
 from scanners.swing import SwingScanner
@@ -150,6 +151,7 @@ class ApplicationContext:
     swing_scanner: SwingScanner
     fno_scanner: FNOScanner
     grader: SignalGrader
+    expiry_manager: ExpiryManager | None = None
     eval_queue: asyncio.Queue[Candle] | None = None
     fno_priority_queue: asyncio.Queue[tuple[Instrument, dict[str, Any]]] | None = None
     alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] | None = None
@@ -1731,6 +1733,22 @@ async def build_application(settings: Settings) -> ApplicationContext:
     scheduler.configure()
     scheduler_ref["scheduler"] = scheduler
 
+    expiry_repo = ExpiryRepository(database)
+    expiry_manager = ExpiryManager(
+        settings,
+        expiry_repo,
+        repository,
+        aggregator,
+        rest_client=upstox_client,
+        stream_manager=stream_manager,
+        india_vix_provider=_fetch_fno_india_vix,
+        send_recommendation=telegram_bot.send_expiry_recommendation,
+        send_status=telegram_bot.send_expiry_status,
+        send_alert=telegram_bot.send_notification,
+        clock=lambda: scheduler._clock(),
+    )
+    telegram_bot._expiry_manager = expiry_manager
+
     return ApplicationContext(
         settings=settings,
         database=database,
@@ -1744,6 +1762,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         swing_scanner=swing_scanner,
         fno_scanner=fno_scanner,
         grader=grader,
+        expiry_manager=expiry_manager,
         eval_queue=eval_queue,
         fno_priority_queue=fno_priority_queue,
         alert_queue=alert_queue,
@@ -1767,6 +1786,12 @@ async def _shutdown_application(
         await ctx.scheduler.shutdown()
     except Exception as exc:
         logger.error("Error shutting down scheduler: %s", redact_secrets(str(exc)))
+
+    if ctx.expiry_manager is not None:
+        try:
+            await ctx.expiry_manager.stop()
+        except Exception as exc:
+            logger.error("Error stopping expiry manager: %s", redact_secrets(str(exc)))
 
     # 4. Disconnect MarketDataStreamerV3 and stop pipeline workers.
     try:
@@ -1851,6 +1876,8 @@ async def run_application(
         ctx = await builder(resolved_settings)
         await ctx.telegram_bot.start()
         ctx.scheduler.start()
+        if ctx.expiry_manager is not None:
+            ctx.expiry_manager.start()
         if ctx.recover_on_startup is not None:
             await ctx.recover_on_startup()
             state_path = _process_state_path(resolved_settings)

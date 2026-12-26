@@ -127,6 +127,27 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.fno_high_iv_vix_threshold == 15.0
     assert settings.fno_iv_rank_threshold == 70.0
 
+    # Expiry-day defaults (isolated; disabled by default, loss limits NOT invented)
+    assert settings.expiry_alerts_enabled is False
+    assert settings.expiry_shadow_mode is False
+    assert settings.expiry_max_loss_per_trade_inr is None
+    assert settings.expiry_max_loss_per_day_inr is None
+    assert settings.expiry_scan_start == time(9, 30)
+    assert settings.expiry_scan_end == time(14, 45)
+    assert settings.expiry_force_exit_time == time(15, 10)
+    assert settings.expiry_outcome_cutoff_time == time(15, 15)
+    assert settings.expiry_scan_interval_seconds == 900
+    assert settings.expiry_status_interval_seconds == 120
+    assert settings.expiry_chain_refresh_seconds == 60
+    assert settings.expiry_max_data_age_seconds == 30
+    assert settings.expiry_spread_limit_pct == 0.015
+    assert settings.expiry_min_option_volume == 500
+    assert settings.expiry_min_option_oi == 10_000
+    assert settings.expiry_min_top_book_lots == 3
+    assert settings.expiry_min_net_rr == 1.5
+    assert settings.expiry_valid_until_minutes == 10
+    assert settings.expiry_leg_stop_pct == 0.30
+
     # Runtime defaults
     assert settings.stream_start_time == time(9, 10)
     assert settings.market_open == time(9, 15)
@@ -243,11 +264,53 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("FNO_VIX_CACHE_SECONDS", "0"),
         ("FNO_PRIORITY_QUEUE_SIZE", "0"),
         ("FNO_CONTRACT_WARMUP_TIME", "09:20"),
+        ("EXPIRY_MAX_LOSS_PER_TRADE_INR", "0"),
+        ("EXPIRY_MAX_LOSS_PER_DAY_INR", "-500"),
+        ("EXPIRY_SCAN_INTERVAL_SECONDS", "0"),
+        ("EXPIRY_STATUS_INTERVAL_SECONDS", "0"),
+        ("EXPIRY_CHAIN_REFRESH_SECONDS", "0"),
+        ("EXPIRY_MAX_DATA_AGE_SECONDS", "0"),
+        ("EXPIRY_SPREAD_LIMIT_PCT", "0"),
+        ("EXPIRY_MIN_NET_RR", "0"),
+        ("EXPIRY_MIN_TOP_BOOK_LOTS", "0"),
+        ("EXPIRY_LEG_STOP_PCT", "1.0"),
+        ("EXPIRY_SCAN_START", "14:50"),
+        ("EXPIRY_SCAN_END", "15:15"),
     ],
 )
 def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:
     with pytest.raises(ConfigurationError):
         load_settings(_valid_env(**{env_key: bad_value}))
+
+
+def test_expiry_alerts_require_explicit_loss_limits_and_ordering() -> None:
+    with pytest.raises(ConfigurationError, match="EXPIRY_MAX_LOSS_PER_TRADE_INR"):
+        load_settings(_valid_env(EXPIRY_ALERTS_ENABLED="true"))
+
+    with pytest.raises(ConfigurationError, match="EXPIRY_MAX_LOSS_PER_DAY_INR"):
+        load_settings(_valid_env(EXPIRY_ALERTS_ENABLED="true", EXPIRY_MAX_LOSS_PER_TRADE_INR="2000"))
+
+    with pytest.raises(ConfigurationError, match="expiry_max_loss_per_day_inr"):
+        load_settings(
+            _valid_env(
+                EXPIRY_ALERTS_ENABLED="true",
+                EXPIRY_MAX_LOSS_PER_TRADE_INR="3000",
+                EXPIRY_MAX_LOSS_PER_DAY_INR="2000",
+            )
+        )
+
+    valid = load_settings(
+        _valid_env(
+            EXPIRY_ALERTS_ENABLED="true",
+            EXPIRY_SHADOW_MODE="false",
+            EXPIRY_MAX_LOSS_PER_TRADE_INR="2000",
+            EXPIRY_MAX_LOSS_PER_DAY_INR="4000",
+        )
+    )
+    assert valid.expiry_alerts_enabled is True
+    assert valid.expiry_shadow_mode is False
+    assert valid.expiry_max_loss_per_trade_inr == 2000.0
+    assert valid.expiry_max_loss_per_day_inr == 4000.0
 
 
 def test_intraday_min_stop_pct_zero_allowed() -> None:

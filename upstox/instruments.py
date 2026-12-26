@@ -20,10 +20,16 @@ from common.models import Instrument
 logger = logging.getLogger(__name__)
 
 NSE_BOD_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
+BSE_BOD_URL = "https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz"
+SENSEX_INDEX_KEY = "BSE_INDEX|SENSEX"
 _ALLOWED_SEGMENTS: dict[str, frozenset[str]] = {
     "NSE_EQ": frozenset({"EQ"}),
     "NSE_INDEX": frozenset({"INDEX"}),
     "NSE_FO": frozenset({"FUT", "CE", "PE"}),
+}
+_ALLOWED_BSE_SENSEX_SEGMENTS: dict[str, frozenset[str]] = {
+    "BSE_INDEX": frozenset({"INDEX"}),
+    "BSE_FO": frozenset({"CE", "PE"}),
 }
 _INACTIVE_STATUSES = frozenset({"INACTIVE", "SUSPENDED", "DELISTED", "EXPIRED"})
 
@@ -279,3 +285,135 @@ def select_nearest_futures(instruments: list[Instrument], as_of: date) -> list[I
         best_by_underlying.values(),
         key=lambda item: (item.underlying_symbol or item.underlying_key or "", item.expiry_date or as_of, item.instrument_key),
     )
+
+
+async def download_bse_bod_file(
+    destination: Path,
+    *,
+    url: str = BSE_BOD_URL,
+    transport: httpx.AsyncBaseTransport | None = None,
+    timeout_seconds: float = 30.0,
+) -> Path:
+    """Download and validate the gzip-compressed Upstox BSE BOD instrument master."""
+    return await download_nse_bod_file(
+        destination,
+        url=url,
+        transport=transport,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _parse_bse_sensex_record(record: Any, as_of: date) -> Instrument | None:
+    if not isinstance(record, dict):
+        raise DataValidationError("BSE instrument record must be an object.")
+
+    segment = str(record.get("segment") or "").strip().upper()
+    if segment not in _ALLOWED_BSE_SENSEX_SEGMENTS:
+        return None
+    instrument_type = str(record.get("instrument_type") or "").strip().upper()
+    if instrument_type not in _ALLOWED_BSE_SENSEX_SEGMENTS[segment]:
+        return None
+
+    instrument_key = record.get("instrument_key")
+    if not isinstance(instrument_key, str) or not instrument_key.strip():
+        raise DataValidationError("Missing required instrument_key.")
+    instrument_key = instrument_key.strip()
+
+    raw_underlying_symbol = record.get("underlying_symbol")
+    underlying_symbol = (
+        raw_underlying_symbol.strip().upper()
+        if isinstance(raw_underlying_symbol, str) and raw_underlying_symbol.strip()
+        else None
+    )
+    raw_underlying_key = record.get("underlying_key")
+    underlying_key = (
+        raw_underlying_key.strip()
+        if isinstance(raw_underlying_key, str) and raw_underlying_key.strip()
+        else None
+    )
+
+    # Strictly restrict BSE ingestion to SENSEX index and SENSEX options only.
+    if segment == "BSE_INDEX":
+        if instrument_key != SENSEX_INDEX_KEY:
+            return None
+    else:
+        if underlying_key != SENSEX_INDEX_KEY and underlying_symbol != "SENSEX":
+            return None
+
+    trading_symbol = record.get("trading_symbol")
+    if not isinstance(trading_symbol, str) or not trading_symbol.strip():
+        raise DataValidationError(f"Missing trading_symbol for {instrument_key}.")
+    raw_name = record.get("name")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else trading_symbol.strip()
+
+    expiry_date: date | None = None
+    if segment == "BSE_FO":
+        raw_expiry = record.get("expiry")
+        if raw_expiry is None or isinstance(raw_expiry, bool):
+            raise DataValidationError(f"Missing expiry for BSE option {instrument_key}.")
+        expiry_date = parse_exchange_timestamp(raw_expiry).date()
+        if expiry_date < as_of:
+            return None
+
+    raw_lot_size = record.get("lot_size")
+    if raw_lot_size is None:
+        lot_size = 1
+    else:
+        parsed_lot = _parse_optional_non_negative_int(raw_lot_size)
+        if parsed_lot is None or parsed_lot < 1:
+            raise DataValidationError(f"Invalid lot_size for {instrument_key}.")
+        lot_size = parsed_lot
+
+    tick_size = _parse_tick_size_rupees(record.get("tick_size"))
+    freeze_quantity = _parse_optional_non_negative_int(record.get("freeze_quantity"))
+    active = True
+    if record.get("active") is False:
+        active = False
+    if str(record.get("status") or "").strip().upper() in _INACTIVE_STATUSES:
+        active = False
+
+    return Instrument(
+        instrument_key=instrument_key,
+        segment=segment,
+        instrument_type=instrument_type,
+        exchange="BSE",
+        trading_symbol=trading_symbol.strip(),
+        name=name,
+        isin=None,
+        underlying_symbol="SENSEX" if segment == "BSE_FO" else underlying_symbol,
+        underlying_key=SENSEX_INDEX_KEY if segment == "BSE_FO" else underlying_key,
+        expiry_date=expiry_date,
+        lot_size=lot_size,
+        tick_size=tick_size,
+        sector=None,
+        sector_index_key=None,
+        active=active,
+        freeze_quantity=freeze_quantity,
+    )
+
+
+def parse_bse_sensex_bod_file(path: Path, *, as_of: date | None = None) -> list[Instrument]:
+    """Parse Upstox BSE.json.gz keeping strictly BSE_INDEX|SENSEX and its unexpired CE/PE options."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise DataValidationError(f"BSE instrument master file does not exist: {file_path}.")
+    records = _decode_gzip_json_list(file_path.read_bytes(), str(file_path))
+    effective_date = as_of or current_trading_date()
+
+    parsed_by_key: dict[str, Instrument] = {}
+    skipped_malformed = 0
+    for idx, record in enumerate(records):
+        try:
+            inst = _parse_bse_sensex_record(record, effective_date)
+        except (DataValidationError, KeyError, TypeError, ValueError) as exc:
+            skipped_malformed += 1
+            logger.warning("Skipping malformed BSE BOD record at index %d: %s", idx, exc)
+            continue
+        if inst is None:
+            continue
+        if inst.instrument_key not in parsed_by_key:
+            parsed_by_key[inst.instrument_key] = inst
+
+    if skipped_malformed:
+        logger.warning("Skipped %d malformed records while parsing %s.", skipped_malformed, file_path.name)
+    return list(parsed_by_key.values())

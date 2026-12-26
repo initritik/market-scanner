@@ -140,9 +140,15 @@ def _normalize_chain_leg(
         lot_size = _require_positive_int(leg, "lot_size", context)
 
     market_data = _extract_section_fields(leg, "market_data", _MARKET_DATA_FIELDS, context)
+    raw_md = leg["market_data"]
+    for opt_field in ("bid_qty", "ask_qty", "close_price"):
+        if opt_field in raw_md:
+            market_data[opt_field] = _validate_optional_number(
+                raw_md[opt_field], f"{context}.market_data.{opt_field}"
+            )
     option_greeks = _extract_section_fields(leg, "option_greeks", _GREEK_FIELDS, context)
 
-    return {
+    normalized_leg: dict[str, Any] = {
         "instrument_key": instrument_key,
         "trading_symbol": trading_symbol,
         "expiry": expiry,
@@ -152,6 +158,15 @@ def _normalize_chain_leg(
         "market_data": market_data,
         "option_greeks": option_greeks,
     }
+    if "underlying_spot_price" in strike_row:
+        normalized_leg["underlying_spot_price"] = _validate_optional_number(
+            strike_row["underlying_spot_price"], f"option_chain[{index}].underlying_spot_price"
+        )
+    if "pcr" in strike_row:
+        normalized_leg["pcr"] = _validate_optional_number(
+            strike_row["pcr"], f"option_chain[{index}].pcr"
+        )
+    return normalized_leg
 
 
 async def get_option_contracts(

@@ -625,12 +625,33 @@ async def run_premarket(
         if discovered_options:
             instrument_count += await repository.upsert_instruments(list(discovered_options.values()))
 
+        # Optional BSE SENSEX-only BOD ingestion for the isolated expiry-day module.
+        bse_sensex_keys: set[str] = set()
+        if settings.expiry_alerts_enabled or settings.expiry_shadow_mode:
+            from upstox.instruments import SENSEX_INDEX_KEY, download_bse_bod_file, parse_bse_sensex_bod_file
+
+            try:
+                bse_dest = effective_cache / "BSE.json.gz"
+                bse_path = await download_bse_bod_file(bse_dest, transport=transport)
+                bse_sensex = parse_bse_sensex_bod_file(bse_path, as_of=effective_date)
+                if bse_sensex:
+                    await repository.upsert_instruments(bse_sensex)
+                    bse_sensex_keys = {inst.instrument_key for inst in bse_sensex}
+                    logger.info("Ingested %d BSE SENSEX instrument(s) for isolated expiry module.", len(bse_sensex))
+            except (UpstoxAPIError, DataValidationError) as exc:
+                failed_option_underlyings.add(SENSEX_INDEX_KEY)
+                existing_sensex_idx = await repository.get_instrument(SENSEX_INDEX_KEY)
+                if existing_sensex_idx is not None and existing_sensex_idx.active:
+                    bse_sensex_keys.add(SENSEX_INDEX_KEY)
+                logger.warning("BSE SENSEX BOD ingestion failed (NSE premarket unaffected): %s", exc)
+
         # Reconcile active flags only after BOD, Nifty 50, and universe ingestion succeeded.
         keep_keys = {
             *(inst.instrument_key for inst in universe["index_instruments"]),
             *(inst.instrument_key for inst in universe["equity_instruments"]),
             *(inst.instrument_key for inst in universe["nearest_futures"]),
             *discovered_options.keys(),
+            *bse_sensex_keys,
         }
         protected_keys = await repository.get_open_trade_instrument_keys(include_underlyings=True)
         deactivated_count = await repository.deactivate_instruments(

@@ -95,7 +95,12 @@ class _InstrumentState:
     bars_1m: deque[Candle]
     bars_15m: deque[Candle]
     latest_price: float | None = None
+    latest_atp: float | None = None
     latest_oi: int | None = None
+    latest_bid_price: float | None = None
+    latest_ask_price: float | None = None
+    latest_bid_qty: int | None = None
+    latest_ask_qty: int | None = None
     previous_close: float | None = None
     last_timestamp: datetime | None = None
     last_vtt: int | None = None
@@ -290,10 +295,20 @@ class CandleAggregator:
         vtt_for_bar = tick.vtt if (tick.vtt is not None and not state.vtt_reset_seen) else None
 
         state.latest_price = tick.ltp
+        if tick.atp is not None:
+            state.latest_atp = tick.atp
         if tick.oi is not None:
             state.latest_oi = tick.oi
         if tick.previous_close is not None:
             state.previous_close = tick.previous_close
+        if tick.bid_price is not None:
+            state.latest_bid_price = tick.bid_price
+        if tick.ask_price is not None:
+            state.latest_ask_price = tick.ask_price
+        if tick.bid_qty is not None:
+            state.latest_bid_qty = tick.bid_qty
+        if tick.ask_qty is not None:
+            state.latest_ask_qty = tick.ask_qty
         state.last_timestamp = ts_ist
         state.last_trade_date = tick_date
 
@@ -500,8 +515,13 @@ class CandleAggregator:
             return None
         return {
             "ltp": state.latest_price,
+            "atp": state.latest_atp,
             "previous_close": state.previous_close,
             "oi": state.latest_oi,
+            "bid_price": state.latest_bid_price,
+            "ask_price": state.latest_ask_price,
+            "bid_qty": state.latest_bid_qty,
+            "ask_qty": state.latest_ask_qty,
             "timestamp": state.last_timestamp,
             "trade_date": state.last_trade_date,
         }

@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -247,6 +247,122 @@ async def _migrate_v7(conn: aiosqlite.Connection) -> None:
     )
 
 
+async def _migrate_v8(conn: aiosqlite.Connection) -> None:
+    """Add isolated expiry-day tables (never shares alert_key, signals_log, or daily loss lock)."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS expiry_recommendations (
+            id TEXT PRIMARY KEY,
+            trading_day TEXT NOT NULL,
+            index_symbol TEXT NOT NULL,
+            index_key TEXT NOT NULL,
+            expiry_date TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            valid_until TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            strategy_name TEXT,
+            direction TEXT,
+            checks_passed INTEGER NOT NULL,
+            checks_total INTEGER NOT NULL,
+            checks_json TEXT NOT NULL,
+            legs_json TEXT NOT NULL DEFAULT '[]',
+            inputs_json TEXT NOT NULL,
+            basket_json TEXT NOT NULL DEFAULT '{}',
+            shadow_mode INTEGER NOT NULL DEFAULT 0,
+            sent_to_telegram INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'ACTIVE',
+            outcome_15m_json TEXT,
+            outcome_30m_json TEXT,
+            outcome_60m_json TEXT,
+            outcome_1515_json TEXT,
+            alert_key TEXT UNIQUE
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS expiry_oi_snapshots (
+            trading_day TEXT NOT NULL,
+            index_symbol TEXT NOT NULL,
+            expiry_date TEXT NOT NULL,
+            captured_at TEXT NOT NULL,
+            spot REAL NOT NULL,
+            pcr REAL,
+            atm_iv REAL,
+            atm_straddle REAL,
+            india_vix REAL,
+            max_pain REAL,
+            call_wall REAL,
+            put_wall REAL,
+            atm_oi_total REAL,
+            PRIMARY KEY (trading_day, index_symbol, captured_at)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS expiry_sessions (
+            trading_day TEXT PRIMARY KEY,
+            recommendations_stopped INTEGER NOT NULL DEFAULT 0,
+            stopped_reason TEXT,
+            daily_realized_pnl_inr REAL NOT NULL DEFAULT 0.0,
+            updated_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS expiry_positions (
+            id TEXT PRIMARY KEY,
+            recommendation_id TEXT REFERENCES expiry_recommendations(id) ON DELETE SET NULL,
+            trading_day TEXT NOT NULL,
+            index_symbol TEXT NOT NULL,
+            index_key TEXT NOT NULL,
+            expiry_date TEXT NOT NULL,
+            exchange TEXT NOT NULL,
+            strategy_name TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            entry_spot REAL,
+            planned_legs_json TEXT NOT NULL,
+            entry_range_json TEXT,
+            basket_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            realized_pnl REAL NOT NULL DEFAULT 0.0,
+            last_status_sent_at TEXT,
+            last_immediate_key TEXT,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS expiry_position_legs (
+            id TEXT PRIMARY KEY,
+            position_id TEXT NOT NULL REFERENCES expiry_positions(id) ON DELETE CASCADE,
+            leg_number INTEGER NOT NULL,
+            instrument_key TEXT NOT NULL,
+            trading_symbol TEXT NOT NULL,
+            exchange TEXT NOT NULL,
+            option_type TEXT NOT NULL,
+            side TEXT NOT NULL,
+            strike_price REAL NOT NULL,
+            expiry_date TEXT NOT NULL,
+            lot_size INTEGER NOT NULL,
+            planned_lots INTEGER NOT NULL,
+            taken_lots INTEGER NOT NULL,
+            entry_price REAL NOT NULL,
+            stop_price REAL,
+            min_target_price REAL,
+            target_price REAL,
+            trailed_to_min_target INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'OPEN',
+            exit_price REAL,
+            realized_pnl REAL NOT NULL DEFAULT 0.0,
+            closed_at TEXT,
+            UNIQUE (position_id, leg_number)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_expiry_recs_day_idx ON expiry_recommendations(trading_day, index_symbol)",
+        "CREATE INDEX IF NOT EXISTS idx_expiry_pos_status ON expiry_positions(status, trading_day)",
+        "CREATE INDEX IF NOT EXISTS idx_expiry_legs_pos_status ON expiry_position_legs(position_id, status)",
+    )
+    for stmt in statements:
+        await conn.execute(stmt)
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -255,6 +371,7 @@ MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]],
     (5, _migrate_v5),
     (6, _migrate_v6),
     (7, _migrate_v7),
+    (8, _migrate_v8),
 )
 
 

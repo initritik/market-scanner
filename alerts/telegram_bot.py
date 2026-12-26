@@ -67,6 +67,8 @@ logger = logging.getLogger(__name__)
 
 _AWAITING_FILL = 1
 _PENDING_SIGNAL_KEY = "pending_signal_id"
+_AWAITING_EXPIRY_FILL = 2
+_PENDING_EXPIRY_REC_KEY = "pending_expiry_rec_id"
 
 
 def parse_equity_fill(text: str) -> tuple[float, int]:
@@ -210,6 +212,7 @@ class ScannerTelegramBot:
         stream_manager: StreamManager | None = None,
         status_provider: Callable[[], dict[str, Any]] | None = None,
         price_provider: Callable[[str], float | None] | None = None,
+        expiry_manager: Any | None = None,
         application: Application | None = None,
         trading_day_provider: Callable[[], date] = current_trading_date,
         clock: Callable[[], datetime] = now_ist,
@@ -223,6 +226,7 @@ class ScannerTelegramBot:
         self._stream_manager = stream_manager
         self._status_provider = status_provider
         self._price_provider = price_provider
+        self._expiry_manager = expiry_manager
         self._trading_day_provider = trading_day_provider
         self._clock = clock
         self._sleep = sleep
@@ -255,7 +259,25 @@ class ScannerTelegramBot:
             per_message=False,
         )
 
+        expiry_conv_handler = ConversationHandler(
+            entry_points=[CallbackQueryHandler(self._handle_expiry_take_callback, pattern=r"^XTAKE:")],
+            states={
+                _AWAITING_EXPIRY_FILL: [
+                    MessageHandler(filters.TEXT & ~filters.COMMAND, self._handle_expiry_fill_submission)
+                ],
+                ConversationHandler.TIMEOUT: [
+                    MessageHandler(filters.ALL, self._handle_conversation_timeout),
+                    CallbackQueryHandler(self._handle_conversation_timeout),
+                ],
+            },
+            fallbacks=[CommandHandler("cancel", self._handle_cancel)],
+            conversation_timeout=self._conversation_timeout_seconds,
+            per_message=False,
+        )
+
         self._app.add_handler(conv_handler)
+        self._app.add_handler(expiry_conv_handler)
+        self._app.add_handler(CallbackQueryHandler(self._handle_expiry_leg_toggle, pattern=r"^XLEG:"))
         self._app.add_handler(CallbackQueryHandler(self._handle_mute_callback, pattern=r"^MUTE:"))
         self._app.add_handler(CallbackQueryHandler(self._handle_invalid_callback))
 
@@ -268,6 +290,10 @@ class ScannerTelegramBot:
         self._app.add_handler(CommandHandler("mute_all", self._cmd_mute_all))
         self._app.add_handler(CommandHandler("unmute_all", self._cmd_unmute_all))
         self._app.add_handler(CommandHandler("close_trade", self._cmd_close_trade))
+        self._app.add_handler(CommandHandler("expiry_add", self._cmd_expiry_add))
+        self._app.add_handler(CommandHandler("expiry_exit", self._cmd_expiry_exit))
+        self._app.add_handler(CommandHandler("expiry_stop", self._cmd_expiry_stop))
+        self._app.add_handler(CommandHandler("expiry_status", self._cmd_expiry_status))
 
     def _is_authorized(self, update: Update) -> bool:
         chat = update.effective_chat
@@ -418,6 +444,24 @@ class ScannerTelegramBot:
     async def send_top_opportunities(self, report: dict[str, Any]) -> bool:
         """Send the formatted 15-minute TOP OPPORTUNITIES (projected) digest."""
         return await self._send_html(format_top_opportunities(report))
+
+    async def send_expiry_recommendation(self, rec: dict[str, Any], selected_legs: set[int] | None = None) -> bool:
+        """Send an expiry-day recommendation with per-leg XLEG:/XTAKE: buttons."""
+        from scanners.expiry.formatter import build_expiry_keyboard, format_expiry_recommendation
+
+        text = format_expiry_recommendation(rec)
+        markup = (
+            build_expiry_keyboard(rec["id"], rec.get("legs") or [], selected_legs=selected_legs)
+            if rec.get("decision") == "TRADE"
+            else None
+        )
+        return await self._send_html(text, reply_markup=markup)
+
+    async def send_expiry_status(self, snapshot: dict[str, Any]) -> bool:
+        """Send an expiry-day 2-minute or immediate monitoring status message."""
+        from scanners.expiry.formatter import format_expiry_status
+
+        return await self._send_html(format_expiry_status(snapshot))
 
     async def notify_trade_action(self, action: dict[str, Any]) -> None:
         """Deliver deduplicated advisory trade/risk recommendations (no auto-execution)."""
@@ -654,6 +698,7 @@ class ScannerTelegramBot:
             return ConversationHandler.END
         if context.user_data is not None:
             context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+            context.user_data.pop(_PENDING_EXPIRY_REC_KEY, None)
         await self._safe_reply(update, "Fill confirmation cancelled.")
         return ConversationHandler.END
 
@@ -662,6 +707,7 @@ class ScannerTelegramBot:
     ) -> int:
         if context.user_data is not None:
             context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+            context.user_data.pop(_PENDING_EXPIRY_REC_KEY, None)
         if self._is_authorized(update):
             await self._send_html("⌛ Fill confirmation timed out. Tap the button again if needed.")
         return ConversationHandler.END
@@ -894,3 +940,188 @@ class ScannerTelegramBot:
         if locked:
             lines.append("🚨 <b>Daily drawdown lockout active</b> — new Intraday/F&amp;O signals suppressed today.")
         await self._safe_reply(update, "\n".join(lines))
+
+    # ------------------------------------------------------------------
+    # Isolated Expiry-Day Callbacks (XLEG: / XTAKE:) & Commands
+    # ------------------------------------------------------------------
+
+    async def _handle_expiry_leg_toggle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from scanners.expiry.formatter import build_expiry_keyboard
+
+        query = update.callback_query
+        if query is None:
+            return
+        if not self._is_authorized(update):
+            await query.answer("Unauthorized.", show_alert=True)
+            return
+        if self._expiry_manager is None:
+            await query.answer("Expiry module not enabled.", show_alert=True)
+            return
+
+        parts = (query.data or "").split(":")
+        if len(parts) != 3 or not parts[1].strip() or not parts[2].isdigit():
+            await query.answer("Invalid leg toggle.", show_alert=True)
+            return
+        rec_id, leg_no = parts[1].strip(), int(parts[2])
+        rec, err = await self._expiry_manager.validate_rec_for_take(rec_id, now_dt=to_ist(self._clock()))
+        if err is not None or rec is None:
+            await query.answer(err or "Unavailable.", show_alert=True)
+            return
+
+        self._expiry_manager.get_selected_legs(rec_id, rec)
+        selected = self._expiry_manager.toggle_leg(rec_id, leg_no)
+        await query.answer(f"Leg {leg_no} {'selected' if leg_no in selected else 'deselected'}.")
+        markup = build_expiry_keyboard(rec_id, rec.get("legs") or [], selected_legs=selected)
+        edit_fn = getattr(query, "edit_message_reply_markup", None)
+        if callable(edit_fn) and markup is not None:
+            try:
+                await edit_fn(reply_markup=markup)
+            except TelegramError:
+                pass
+
+    async def _handle_expiry_take_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        query = update.callback_query
+        if query is None:
+            return ConversationHandler.END
+        if not self._is_authorized(update):
+            await query.answer("Unauthorized.", show_alert=True)
+            return ConversationHandler.END
+        if self._expiry_manager is None:
+            await query.answer("Expiry module not enabled.", show_alert=True)
+            return ConversationHandler.END
+
+        parts = (query.data or "").split(":", 1)
+        if len(parts) != 2 or not parts[1].strip():
+            await query.answer("Invalid callback data.", show_alert=True)
+            return ConversationHandler.END
+        rec_id = parts[1].strip()
+        rec, err = await self._expiry_manager.validate_rec_for_take(rec_id, now_dt=to_ist(self._clock()))
+        if err is not None or rec is None:
+            await query.answer(err or "Unavailable.", show_alert=True)
+            return ConversationHandler.END
+
+        selected = self._expiry_manager.get_selected_legs(rec_id, rec)
+        if not selected:
+            await query.answer("Toggle at least one leg first.", show_alert=True)
+            return ConversationHandler.END
+
+        assert context.user_data is not None
+        context.user_data[_PENDING_EXPIRY_REC_KEY] = rec_id
+        await query.answer("Enter actual fill price and lots.")
+        example = ", ".join(f"{n}=112.5x2" for n in sorted(selected))
+        await self._send_html(
+            f"Enter actual fills for <b>{html.escape(rec['index_symbol'])}</b> selected leg(s) "
+            f"{html.escape(str(sorted(selected)))}:\n"
+            f"<code>{html.escape(example)}</code>\nSend /cancel to abort."
+        )
+        return _AWAITING_EXPIRY_FILL
+
+    async def _handle_expiry_fill_submission(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        if not self._is_authorized(update):
+            return ConversationHandler.END
+        assert context.user_data is not None
+        rec_id = context.user_data.get(_PENDING_EXPIRY_REC_KEY)
+        if not rec_id or self._expiry_manager is None:
+            await self._safe_reply(update, "No pending expiry fill confirmation found.")
+            return ConversationHandler.END
+
+        raw_text = (update.effective_message.text if update.effective_message else "") or ""
+        try:
+            pos = await self._expiry_manager.mark_taken(rec_id, raw_text, now_dt=to_ist(self._clock()))
+        except DataValidationError as exc:
+            await self._safe_reply(
+                update,
+                f"Invalid expiry fill: {html.escape(str(exc))}\nRetry (e.g. <code>1=112.5x2, 2=40x2</code>) or /cancel.",
+            )
+            return _AWAITING_EXPIRY_FILL
+
+        context.user_data.pop(_PENDING_EXPIRY_REC_KEY, None)
+        leg_lines = [
+            f"• L{l.leg_number} {html.escape(l.side)} {html.escape(l.trading_symbol)}: "
+            f"{l.taken_lots} lot(s) @ ₹{l.entry_price:,.2f} (MinTgt ₹{float(l.min_target_price or 0):,.2f})"
+            for l in pos.legs
+        ]
+        await self._safe_reply(
+            update,
+            "\n".join(
+                [
+                    f"✅ Tracking expiry position <b>{html.escape(pos.id)}</b> ({html.escape(pos.index_symbol)}). "
+                    "15-minute recommendations stopped for today.",
+                    *leg_lines,
+                    "<i>Tracking only — no order has been placed.</i>",
+                ]
+            ),
+        )
+        return ConversationHandler.END
+
+    async def _cmd_expiry_add(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        if self._expiry_manager is None:
+            await self._safe_reply(update, "Expiry module not enabled.")
+            return
+        args = context.args or []
+        if len(args) != 3:
+            await self._safe_reply(update, "Usage: <code>/expiry_add &lt;leg&gt; &lt;price&gt; &lt;lots&gt;</code>")
+            return
+        try:
+            leg = await self._expiry_manager.add_lots(
+                int(args[0]), float(args[1]), int(args[2]), now_dt=to_ist(self._clock())
+            )
+        except (ValueError, DataValidationError) as exc:
+            await self._safe_reply(update, f"Could not add lots: {html.escape(str(exc))}")
+            return
+        await self._safe_reply(
+            update,
+            f"✅ Updated L{leg.leg_number} {html.escape(leg.trading_symbol)}: "
+            f"{leg.taken_lots} lot(s) @ avg ₹{leg.entry_price:,.2f} (MinTgt ₹{float(leg.min_target_price or 0):,.2f}).",
+        )
+
+    async def _cmd_expiry_exit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        if self._expiry_manager is None:
+            await self._safe_reply(update, "Expiry module not enabled.")
+            return
+        args = context.args or []
+        if len(args) != 2:
+            await self._safe_reply(update, "Usage: <code>/expiry_exit &lt;leg&gt; &lt;price&gt;</code>")
+            return
+        try:
+            res = await self._expiry_manager.exit_leg(
+                int(args[0]), float(args[1]), now_dt=to_ist(self._clock())
+            )
+        except (ValueError, DataValidationError) as exc:
+            await self._safe_reply(update, f"Could not exit leg: {html.escape(str(exc))}")
+            return
+        closed_note = " (position closed)" if res["position_closed"] else ""
+        await self._safe_reply(
+            update,
+            f"✅ Closed L{res['leg_number']} <b>{html.escape(res['trading_symbol'])}</b>{closed_note}\n"
+            f"Gross P&amp;L: ₹{res['gross_pnl']:,.2f} | Charges: ₹{res['total_charges']:,.2f} | "
+            f"<b>Net P&amp;L: ₹{res['net_pnl']:,.2f}</b>",
+        )
+
+    async def _cmd_expiry_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        if self._expiry_manager is None:
+            await self._safe_reply(update, "Expiry module not enabled.")
+            return
+        await self._expiry_manager.stop_recommendations(self._trading_day_provider())
+        await self._safe_reply(update, "🛑 Expiry-day recommendations stopped for today.")
+
+    async def _cmd_expiry_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from scanners.expiry.formatter import format_expiry_status
+
+        if not self._is_authorized(update):
+            return
+        if self._expiry_manager is None:
+            await self._safe_reply(update, "Expiry module not enabled.")
+            return
+        snaps = await self._expiry_manager.get_status_snapshots(now_dt=to_ist(self._clock()))
+        if not snaps:
+            await self._safe_reply(update, "No open expiry positions today.")
+            return
+        for snap in snaps:
+            await self._safe_reply(update, format_expiry_status(snap))

@@ -64,6 +64,19 @@ def _parse_float(environ: Mapping[str, str], key: str, default: float) -> float:
     return value
 
 
+def _parse_optional_float(environ: Mapping[str, str], key: str) -> float | None:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"Invalid float value for {key}.") from exc
+    if not math.isfinite(value):
+        raise ConfigurationError(f"{key} must be a finite number.")
+    return value
+
+
 def _parse_int(environ: Mapping[str, str], key: str, default: int) -> int:
     raw = environ.get(key)
     if raw is None or not raw.strip():
@@ -188,6 +201,28 @@ class Settings:
     fno_pcr_bearish: float = 0.75
     fno_high_iv_vix_threshold: float = 15.0
     fno_iv_rank_threshold: float = 70.0
+
+    # Expiry-day module (isolated; disabled by default)
+    # EXPIRY_MAX_LOSS_* intentionally have NO invented default — required when EXPIRY_ALERTS_ENABLED=true.
+    expiry_alerts_enabled: bool = False
+    expiry_shadow_mode: bool = False
+    expiry_max_loss_per_trade_inr: float | None = None
+    expiry_max_loss_per_day_inr: float | None = None
+    expiry_scan_start: time = time(9, 30)
+    expiry_scan_end: time = time(14, 45)
+    expiry_force_exit_time: time = time(15, 10)
+    expiry_outcome_cutoff_time: time = time(15, 15)
+    expiry_scan_interval_seconds: int = 900
+    expiry_status_interval_seconds: int = 120
+    expiry_chain_refresh_seconds: int = 60
+    expiry_max_data_age_seconds: int = 30
+    expiry_spread_limit_pct: float = 0.015
+    expiry_min_option_volume: int = 500
+    expiry_min_option_oi: int = 10_000
+    expiry_min_top_book_lots: int = 3
+    expiry_min_net_rr: float = 1.5
+    expiry_valid_until_minutes: int = 10
+    expiry_leg_stop_pct: float = 0.30
 
     # Runtime
     timezone: str = IST_TIMEZONE_NAME
@@ -394,6 +429,53 @@ class Settings:
         if not math.isfinite(self.fno_iv_rank_threshold) or not (0 < self.fno_iv_rank_threshold <= 100):
             raise ConfigurationError("fno_iv_rank_threshold must be within (0, 100].")
 
+        # Expiry-day module validation
+        for opt_loss_field in ("expiry_max_loss_per_trade_inr", "expiry_max_loss_per_day_inr"):
+            val = getattr(self, opt_loss_field)
+            if val is not None and (isinstance(val, bool) or not math.isfinite(val) or val <= 0):
+                raise ConfigurationError(f"{opt_loss_field} must be a positive finite number when provided.")
+        if self.expiry_alerts_enabled:
+            if self.expiry_max_loss_per_trade_inr is None:
+                raise ConfigurationError(
+                    "EXPIRY_MAX_LOSS_PER_TRADE_INR must be set when EXPIRY_ALERTS_ENABLED=true."
+                )
+            if self.expiry_max_loss_per_day_inr is None:
+                raise ConfigurationError(
+                    "EXPIRY_MAX_LOSS_PER_DAY_INR must be set when EXPIRY_ALERTS_ENABLED=true."
+                )
+        if (
+            self.expiry_max_loss_per_trade_inr is not None
+            and self.expiry_max_loss_per_day_inr is not None
+            and self.expiry_max_loss_per_day_inr < self.expiry_max_loss_per_trade_inr
+        ):
+            raise ConfigurationError(
+                "expiry_max_loss_per_day_inr must be >= expiry_max_loss_per_trade_inr."
+            )
+        if self.expiry_scan_start >= self.expiry_scan_end:
+            raise ConfigurationError("expiry_scan_start must be earlier than expiry_scan_end.")
+        if self.expiry_scan_end >= self.expiry_force_exit_time:
+            raise ConfigurationError("expiry_scan_end must be earlier than expiry_force_exit_time.")
+        if self.expiry_force_exit_time > self.expiry_outcome_cutoff_time:
+            raise ConfigurationError("expiry_force_exit_time must not be later than expiry_outcome_cutoff_time.")
+        for pos_int_field in (
+            "expiry_scan_interval_seconds",
+            "expiry_status_interval_seconds",
+            "expiry_chain_refresh_seconds",
+            "expiry_max_data_age_seconds",
+            "expiry_min_top_book_lots",
+            "expiry_valid_until_minutes",
+        ):
+            if getattr(self, pos_int_field) <= 0:
+                raise ConfigurationError(f"{pos_int_field} must be greater than zero.")
+        if self.expiry_min_option_volume < 0 or self.expiry_min_option_oi < 0:
+            raise ConfigurationError("expiry_min_option_volume and expiry_min_option_oi cannot be negative.")
+        if not math.isfinite(self.expiry_spread_limit_pct) or self.expiry_spread_limit_pct <= 0:
+            raise ConfigurationError("expiry_spread_limit_pct must be a positive finite number.")
+        if not math.isfinite(self.expiry_min_net_rr) or self.expiry_min_net_rr <= 0:
+            raise ConfigurationError("expiry_min_net_rr must be a positive finite number.")
+        if not math.isfinite(self.expiry_leg_stop_pct) or not (0.0 < self.expiry_leg_stop_pct < 1.0):
+            raise ConfigurationError("expiry_leg_stop_pct must be within (0, 1).")
+
         # Log level normalization & validation
         normalized_level = self.log_level.strip().upper() if isinstance(self.log_level, str) else ""
         if normalized_level not in VALID_LOG_LEVELS:
@@ -499,6 +581,26 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         fno_pcr_bearish=_parse_float(env, "FNO_PCR_BEARISH", 0.75),
         fno_high_iv_vix_threshold=_parse_float(env, "FNO_HIGH_IV_VIX_THRESHOLD", 15.0),
         fno_iv_rank_threshold=_parse_float(env, "FNO_IV_RANK_THRESHOLD", 70.0),
+        # Expiry-day module
+        expiry_alerts_enabled=_parse_bool(env, "EXPIRY_ALERTS_ENABLED", False),
+        expiry_shadow_mode=_parse_bool(env, "EXPIRY_SHADOW_MODE", False),
+        expiry_max_loss_per_trade_inr=_parse_optional_float(env, "EXPIRY_MAX_LOSS_PER_TRADE_INR"),
+        expiry_max_loss_per_day_inr=_parse_optional_float(env, "EXPIRY_MAX_LOSS_PER_DAY_INR"),
+        expiry_scan_start=_parse_time(env, "EXPIRY_SCAN_START", time(9, 30)),
+        expiry_scan_end=_parse_time(env, "EXPIRY_SCAN_END", time(14, 45)),
+        expiry_force_exit_time=_parse_time(env, "EXPIRY_FORCE_EXIT_TIME", time(15, 10)),
+        expiry_outcome_cutoff_time=_parse_time(env, "EXPIRY_OUTCOME_CUTOFF_TIME", time(15, 15)),
+        expiry_scan_interval_seconds=_parse_int(env, "EXPIRY_SCAN_INTERVAL_SECONDS", 900),
+        expiry_status_interval_seconds=_parse_int(env, "EXPIRY_STATUS_INTERVAL_SECONDS", 120),
+        expiry_chain_refresh_seconds=_parse_int(env, "EXPIRY_CHAIN_REFRESH_SECONDS", 60),
+        expiry_max_data_age_seconds=_parse_int(env, "EXPIRY_MAX_DATA_AGE_SECONDS", 30),
+        expiry_spread_limit_pct=_parse_float(env, "EXPIRY_SPREAD_LIMIT_PCT", 0.015),
+        expiry_min_option_volume=_parse_int(env, "EXPIRY_MIN_OPTION_VOLUME", 500),
+        expiry_min_option_oi=_parse_int(env, "EXPIRY_MIN_OPTION_OI", 10_000),
+        expiry_min_top_book_lots=_parse_int(env, "EXPIRY_MIN_TOP_BOOK_LOTS", 3),
+        expiry_min_net_rr=_parse_float(env, "EXPIRY_MIN_NET_RR", 1.5),
+        expiry_valid_until_minutes=_parse_int(env, "EXPIRY_VALID_UNTIL_MINUTES", 10),
+        expiry_leg_stop_pct=_parse_float(env, "EXPIRY_LEG_STOP_PCT", 0.30),
         # Runtime
         timezone=raw_timezone,
         stream_start_time=_parse_time(env, "STREAM_START_TIME", time(9, 10)),

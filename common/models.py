@@ -246,6 +246,10 @@ class Tick:
     oi: int | None = None
     previous_close: float | None = None
     volume_delta: int | None = None
+    bid_price: float | None = None
+    ask_price: float | None = None
+    bid_qty: int | None = None
+    ask_qty: int | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str("instrument_key", self.instrument_key)
@@ -255,9 +259,13 @@ class Tick:
         object.__setattr__(
             self, "previous_close", _validate_positive_price("previous_close", self.previous_close, allow_none=True)
         )
+        object.__setattr__(self, "bid_price", _validate_positive_price("bid_price", self.bid_price, allow_none=True))
+        object.__setattr__(self, "ask_price", _validate_positive_price("ask_price", self.ask_price, allow_none=True))
         _validate_int("vtt", self.vtt, minimum=0, allow_none=True)
         _validate_int("oi", self.oi, minimum=0, allow_none=True)
         _validate_int("volume_delta", self.volume_delta, minimum=0, allow_none=True)
+        _validate_int("bid_qty", self.bid_qty, minimum=0, allow_none=True)
+        _validate_int("ask_qty", self.ask_qty, minimum=0, allow_none=True)
 
 
 @dataclass(frozen=True, slots=True)
