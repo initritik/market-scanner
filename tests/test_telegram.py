@@ -20,7 +20,7 @@ from alerts.telegram_bot import (
 )
 from common.clock import IST
 from common.errors import DataValidationError
-from common.models import Direction, Section, Signal, SignalStatus, TradeStatus
+from common.models import Direction, Instrument, Section, Signal, SignalStatus, TradeStatus
 from config import Settings, load_settings
 from risk.portfolio import PortfolioRiskManager
 from storage.db import Database
@@ -287,6 +287,10 @@ async def test_take_equity_and_fno_conversations_and_mute(tmp_path: Path) -> Non
         assert (await repo.get_signal_by_id("sig-eq-1")).status == SignalStatus.TAKEN
         trades = await repo.get_active_trades(section="INTRADAY")
         assert len(trades) == 1 and trades[0].entry_price == 1702.5 and trades[0].quantity == 40
+        fill_reply = good_fill.effective_message.reply_text.call_args.kwargs["text"]
+        assert "Minimum Target (no-loss after charges, projected):" in fill_reply
+        assert "SELL at or above" in fill_reply
+        assert "exclude slippage" in fill_reply.lower()
 
         # Duplicate TAKE click rejected cleanly
         assert (
@@ -338,7 +342,7 @@ async def test_commands_and_close_trade_drawdown_lock(tmp_path: Path) -> None:
         await bot._handle_fill_submission(_fake_update(text="1000 10"), ctx)
         trade = (await repo.get_active_trades())[0]
 
-        for handler in (bot._cmd_start, bot._cmd_status, bot._cmd_positions, bot._cmd_pnl, bot._cmd_watchlist):
+        for handler in (bot._cmd_start, bot._cmd_status, bot._cmd_positions, bot._cmd_pnl, bot._cmd_watchlist, bot._cmd_top):
             upd = _fake_update()
             await handler(upd, _fake_context())
             upd.effective_message.reply_text.assert_awaited_once()
@@ -358,13 +362,102 @@ async def test_commands_and_close_trade_drawdown_lock(tmp_path: Path) -> None:
         await bot._cmd_unmute_all(unmute_upd, _fake_context())
         assert (await repo.get_daily_control(trading_day))["mute_all"] is False
 
-        # /close_trade with loss exceeding DAILY_MAX_LOSS_INR locks daily risk
+        # /close_trade with loss exceeding DAILY_MAX_LOSS_INR locks daily risk (stores NET realized P&L)
         close_upd = _fake_update()
         await bot._cmd_close_trade(close_upd, _fake_context([trade.id, "650"]))
         closed = await repo.get_trade_by_id(trade.id)
         assert closed is not None and closed.status == TradeStatus.CLOSED
-        assert closed.realized_pnl == pytest.approx(-3500.0)
+        assert closed.realized_pnl == pytest.approx(-3508.38)
         assert (await repo.get_daily_control(trading_day))["daily_loss_locked"] is True
+        close_text = close_upd.effective_message.reply_text.call_args.kwargs["text"]
+        for expected_label in (
+            "Gross P&amp;L:",
+            "Brokerage:",
+            "STT:",
+            "Transaction:",
+            "SEBI:",
+            "IPFT:",
+            "Stamp Duty:",
+            "GST (18%):",
+            "Total Charges:",
+            "Net Realized P&amp;L: -₹3,508.38",
+        ):
+            assert expected_label in close_text
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_fill_recomputes_min_target_from_user_fill_and_fno_close_stores_net(tmp_path: Path) -> None:
+    db = Database(tmp_path / "tg_charges.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    app = _FakeApp()
+    settings = _settings()
+    trading_day = date(2026, 12, 21)
+    bot = ScannerTelegramBot(
+        settings,
+        repo,
+        PortfolioRiskManager(repo, settings, trading_day_provider=lambda: trading_day),
+        price_provider=lambda key: 1000.0 if key == "NSE_EQ|RELIANCE" else None,
+        application=app,  # type: ignore[arg-type]
+        trading_day_provider=lambda: trading_day,
+        clock=lambda: datetime(2026, 12, 21, 10, 0, tzinfo=IST),
+    )
+    try:
+        # Store equity instrument with custom tick_size=0.05
+        await repo.upsert_instruments(
+            [
+                Instrument(
+                    instrument_key="NSE_EQ|RELIANCE",
+                    segment="NSE_EQ",
+                    instrument_type="EQ",
+                    exchange="NSE",
+                    trading_symbol="RELIANCE",
+                    name="RELIANCE",
+                    lot_size=1,
+                    tick_size=0.05,
+                )
+            ]
+        )
+        # Signal suggests 10 shares @ 1700, but user fills 100 shares @ 1000.00 -> min target MUST be 1000.85!
+        eq_sig = _equity_signal("sig-user-fill", "RELIANCE", "Energy")
+        await repo.insert_signal_if_new(eq_sig)
+        ctx = _fake_context()
+        await bot._handle_take_callback(_fake_update(callback_data="TAKE:sig-user-fill"), ctx)
+        fill_upd = _fake_update(text="1000.00 100")
+        await bot._handle_fill_submission(fill_upd, ctx)
+        reply = fill_upd.effective_message.reply_text.call_args.kwargs["text"]
+        assert "₹1,000.85" in reply
+        assert "SELL at or above" in reply
+        assert "charges ₹82.71" in reply
+        assert "net ₹+2.29" in reply
+
+        # F&O close_trade computes itemised basket charges (NSE + BSE legs) and stores NET realized_pnl.
+        fno_sig = _fno_signal("sig-fno-close")
+        await repo.insert_signal_if_new(fno_sig)
+        fno_ctx = _fake_context()
+        await bot._handle_take_callback(_fake_update(callback_data="TAKE:sig-fno-close"), fno_ctx)
+        await bot._handle_fill_submission(
+            _fake_update(text="NSE_FO|P23500=15.0:50;NSE_FO|P23800=55.0:50"),
+            fno_ctx,
+        )
+        fno_trade = (await repo.get_active_trades(section="FNO"))[0]
+        close_upd = _fake_update()
+        # Buy leg 15->10 (-250), Sell leg 55->40 (+750) => gross = +500
+        await bot._cmd_close_trade(
+            close_upd,
+            _fake_context([fno_trade.id, "NSE_FO|P23500=10.0;NSE_FO|P23800=40.0"]),
+        )
+        closed_fno = await repo.get_trade_by_id(fno_trade.id)
+        assert closed_fno is not None and closed_fno.status == TradeStatus.CLOSED
+        # Net MUST be strictly less than gross (+500) after 4 option orders (₹80 brokerage + statutory + GST)
+        assert closed_fno.realized_pnl < 405.0
+        assert closed_fno.realized_pnl > 395.0
+        fno_reply = close_upd.effective_message.reply_text.call_args.kwargs["text"]
+        assert "Gross P&amp;L: ₹500.00" in fno_reply
+        assert "Brokerage: ₹80.00" in fno_reply
+        assert "Net Realized P&amp;L:" in fno_reply
     finally:
         await db.close()
 

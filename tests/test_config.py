@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from datetime import date, datetime, time, timezone
+from decimal import Decimal
 from logging.handlers import WatchedFileHandler
 from pathlib import Path
 
@@ -89,6 +90,19 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.intraday_squareoff_time == time(15, 15)
     assert settings.intraday_slippage_bps_per_side == 5.0
     assert settings.intraday_charges_bps_round_trip == 10.0
+    assert settings.intraday_min_net_profit_inr == Decimal("0")
+    assert settings.charges_equity_brokerage_pct == Decimal("0.03")
+    assert settings.charges_equity_brokerage_cap_inr == Decimal("20")
+    assert settings.charges_equity_stt_pct == Decimal("0.025")
+    assert settings.charges_equity_transaction_pct == Decimal("0.00307")
+    assert settings.charges_sebi_per_crore_inr == Decimal("10")
+    assert settings.charges_ipft_per_crore_inr == Decimal("0.01")
+    assert settings.charges_stamp_duty_pct == Decimal("0.003")
+    assert settings.charges_gst_pct == Decimal("18")
+    assert settings.charges_option_brokerage_inr == Decimal("20")
+    assert settings.charges_option_stt_pct == Decimal("0.15")
+    assert settings.charges_option_nse_transaction_pct == Decimal("0.03553")
+    assert settings.charges_option_bse_transaction_pct == Decimal("0.0325")
     assert settings.midday_start == time(11, 30)
     assert settings.midday_end == time(13, 30)
 
@@ -216,6 +230,11 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("STREAM_QUEUE_SIZE", "0"),
         ("EVAL_QUEUE_SIZE", "0"),
         ("ALERT_QUEUE_SIZE", "0"),
+        ("INTRADAY_MIN_NET_PROFIT_INR", "-1"),
+        ("CHARGES_EQUITY_BROKERAGE_PCT", "-0.01"),
+        ("CHARGES_EQUITY_STT_PCT", "abc"),
+        ("CHARGES_GST_PCT", "NaN"),
+        ("CHARGES_OPTION_NSE_TRANSACTION_PCT", "-0.01"),
     ],
 )
 def test_non_positive_risk_values_rejected(env_key: str, bad_value: str) -> None:

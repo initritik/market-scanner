@@ -55,6 +55,7 @@ async def test_initialize_creates_tables_indexes_and_user_version(tmp_path: Path
             "fno_ban_status",
             "intraday_volume_baselines",
             "intraday_breakouts",
+            "top_opportunities_seen",
             "job_runs",
         }
 
@@ -304,7 +305,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 6
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 7
 
         col_rows = await db.fetch_all("PRAGMA table_info(daily_baselines);")
         columns = {str(r["name"]) for r in col_rows}
@@ -324,7 +325,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
         # Re-initializing is idempotent
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 6
+        assert version_row2 is not None and int(version_row2[0]) == 7
     finally:
         await db.close()
 
@@ -354,7 +355,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 6
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 7
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='fno_ban_status';"
@@ -369,7 +370,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
 
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 6
+        assert version_row2 is not None and int(version_row2[0]) == 7
     finally:
         await db.close()
 
@@ -406,7 +407,7 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 6
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 7
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_volume_baselines';"
@@ -424,9 +425,59 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
         )
         assert bo_table is not None
 
+        top_table = await db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='top_opportunities_seen';"
+        )
+        assert top_table is not None
+
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 6
+        assert version_row2 is not None and int(version_row2[0]) == 7
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_migrate_v6_adds_top_opportunities_seen_preserving_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_v6.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for stmt in _V1_STATEMENTS:
+            conn.execute(stmt)
+        conn.execute("ALTER TABLE daily_baselines ADD COLUMN rvol_baseline_volume REAL;")
+        conn.execute(
+            "CREATE TABLE fno_ban_status (trading_day TEXT PRIMARY KEY, fetched_ok INTEGER NOT NULL, banned_symbols_json TEXT NOT NULL DEFAULT '[]', error_message TEXT, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE intraday_volume_baselines (instrument_key TEXT NOT NULL, trade_date TEXT NOT NULL, cumulative_volume_json TEXT NOT NULL, sessions_used INTEGER NOT NULL, is_complete INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (instrument_key, trade_date))"
+        )
+        conn.execute("ALTER TABLE signals_log ADD COLUMN alert_sent_at TEXT;")
+        conn.execute(
+            "CREATE TABLE intraday_breakouts (trading_day TEXT NOT NULL, instrument_key TEXT NOT NULL, direction TEXT NOT NULL, first_breakout_at TEXT NOT NULL, PRIMARY KEY (trading_day, instrument_key, direction))"
+        )
+        conn.execute(
+            "INSERT INTO intraday_breakouts (trading_day, instrument_key, direction, first_breakout_at) VALUES (?, ?, ?, ?)",
+            ("2026-12-21", "NSE_EQ|KEEP", "BULLISH", "2026-12-21T09:34:00+05:30"),
+        )
+        conn.execute("PRAGMA user_version = 6;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        v = await db.fetch_one("PRAGMA user_version;")
+        assert v is not None and int(v[0]) == SCHEMA_VERSION == 7
+        tbl = await db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='top_opportunities_seen';"
+        )
+        assert tbl is not None
+        bo = await db.fetch_one(
+            "SELECT first_breakout_at FROM intraday_breakouts WHERE instrument_key = ?",
+            ("NSE_EQ|KEEP",),
+        )
+        assert bo is not None and bo["first_breakout_at"] == "2026-12-21T09:34:00+05:30"
     finally:
         await db.close()
 

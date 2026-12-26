@@ -215,7 +215,14 @@ async def test_worse_of_fill_unsent_excluded_watchlist_and_swing_not_triggered(t
     settings = _settings(
         tmp_path,
         INTRADAY_SLIPPAGE_BPS_PER_SIDE="0.0",
-        INTRADAY_CHARGES_BPS_ROUND_TRIP="0.0",
+        CHARGES_EQUITY_BROKERAGE_PCT="0",
+        CHARGES_EQUITY_BROKERAGE_CAP_INR="0",
+        CHARGES_EQUITY_STT_PCT="0",
+        CHARGES_EQUITY_TRANSACTION_PCT="0",
+        CHARGES_SEBI_PER_CRORE_INR="0",
+        CHARGES_IPFT_PER_CRORE_INR="0",
+        CHARGES_STAMP_DUTY_PCT="0",
+        CHARGES_GST_PCT="0",
     )
     try:
         # 1. Worse-of fill: trigger 100, SL 98 (1R=2), TGT 104; bar opens at 101 -> fill=101, gross_r=(104-101)/2 = 1.5R.

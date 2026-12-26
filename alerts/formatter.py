@@ -4,13 +4,26 @@ from __future__ import annotations
 
 import html
 import math
+import re
+from decimal import Decimal
 from typing import Any
 
 from common.clock import parse_exchange_timestamp, to_ist
 from common.models import ActiveTrade, Direction, Signal
+from risk.charges import (
+    ChargesBreakdown,
+    ChargesRates,
+    calculate_equity_intraday_charges,
+    calculate_min_target,
+    round_inr,
+)
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 _UNAVAILABLE = "N/A"
+_HTML_TOKEN_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?>|&[a-zA-Z0-9#]+;")
+_OPEN_TAG_NAME_RE = re.compile(r"^<([a-zA-Z][a-zA-Z0-9-]*)")
+_CLOSE_TAG_NAME_RE = re.compile(r"^</([a-zA-Z][a-zA-Z0-9-]*)\s*>$")
+_VOID_TAGS = frozenset({"br", "hr"})
 
 
 def _esc(value: Any) -> str:
@@ -23,12 +36,11 @@ def _esc(value: Any) -> str:
 
 
 def _is_finite(value: Any) -> bool:
-    return (
-        value is not None
-        and not isinstance(value, bool)
-        and isinstance(value, (int, float))
-        and math.isfinite(float(value))
-    )
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    return isinstance(value, (int, float)) and math.isfinite(float(value))
 
 
 def _group_indian_integer(num: int) -> str:
@@ -127,11 +139,91 @@ def split_telegram_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LEN
     return chunks
 
 
+def _closing_tags(stack: list[str]) -> str:
+    return "".join(f"</{tag}>" for tag in reversed(stack))
+
+
+def _update_tag_stack(stack: list[str], token: str) -> None:
+    if not token.startswith("<"):
+        return
+    if token.endswith("/>"):
+        return
+    close_match = _CLOSE_TAG_NAME_RE.match(token)
+    if close_match:
+        name = close_match.group(1).lower()
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx] == name:
+                del stack[idx:]
+                break
+        return
+    open_match = _OPEN_TAG_NAME_RE.match(token)
+    if open_match:
+        name = open_match.group(1).lower()
+        if name not in _VOID_TAGS:
+            stack.append(name)
+
+
+def _tokenize_html_segment(text: str) -> list[str]:
+    """Split text into indivisible HTML tags, entities, and plain characters."""
+    tokens: list[str] = []
+    pos = 0
+    for match in _HTML_TOKEN_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            tokens.extend(list(text[pos:start]))
+        tokens.append(match.group(0))
+        pos = end
+    if pos < len(text):
+        tokens.extend(list(text[pos:]))
+    return tokens
+
+
 def _clamp_for_single_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> str:
+    """Truncate HTML text within ``max_length`` without splitting tags/entities or leaving tags open."""
     if len(text) <= max_length:
         return text
     suffix = "\n<i>…(truncated; split with split_telegram_message for full output)</i>"
-    return text[: max_length - len(suffix)] + suffix
+    if max_length <= len(suffix):
+        return suffix[:max_length]
+
+    budget = max_length - len(suffix)
+    # First try fitting whole lines (cleanest break, avoids cutting mid-line markup).
+    lines = text.split("\n")
+    kept_lines: list[str] = []
+    stack: list[str] = []
+    used = 0
+    for line in lines:
+        sep_len = 1 if kept_lines else 0
+        line_stack = list(stack)
+        for tok in _tokenize_html_segment(line):
+            if tok.startswith("<"):
+                _update_tag_stack(line_stack, tok)
+        closing_len = len(_closing_tags(line_stack))
+        if used + sep_len + len(line) + closing_len <= budget:
+            kept_lines.append(line)
+            used += sep_len + len(line)
+            stack = line_stack
+        else:
+            break
+
+    if kept_lines:
+        return "\n".join(kept_lines) + _closing_tags(stack) + suffix
+
+    # Single oversized line: walk indivisible HTML tokens/entities so no tag/entity is split.
+    kept_tokens: list[str] = []
+    stack = []
+    used = 0
+    for tok in _tokenize_html_segment(text):
+        next_stack = list(stack)
+        if tok.startswith("<"):
+            _update_tag_stack(next_stack, tok)
+        closing_len = len(_closing_tags(next_stack))
+        if used + len(tok) + closing_len > budget:
+            break
+        kept_tokens.append(tok)
+        used += len(tok)
+        stack = next_stack
+    return "".join(kept_tokens) + _closing_tags(stack) + suffix
 
 
 def _fmt_hhmm_ist(value: Any) -> str:
@@ -146,7 +238,36 @@ def _fmt_hhmm_ist(value: Any) -> str:
     return _UNAVAILABLE
 
 
-def format_intraday_alert(signal: Signal) -> str:
+def format_charges_breakdown(
+    breakdown: ChargesBreakdown,
+    *,
+    product_note: str | None = None,
+) -> list[str]:
+    """Format an itemised charges breakdown in Telegram HTML."""
+    lines = [
+        f"Gross P&amp;L: {_fmt_inr(round_inr(breakdown.gross_pnl))}",
+        "<b>Charges:</b>",
+        f"  Brokerage: {_fmt_inr(round_inr(breakdown.brokerage))}",
+        f"  STT: {_fmt_inr(round_inr(breakdown.stt))}",
+        f"  Transaction: {_fmt_inr(round_inr(breakdown.transaction_charges))}",
+        f"  SEBI: {_fmt_inr(round_inr(breakdown.sebi_charges))}",
+        f"  IPFT: {_fmt_inr(round_inr(breakdown.ipft_charges))}",
+        f"  Stamp Duty: {_fmt_inr(round_inr(breakdown.stamp_duty))}",
+        f"  GST (18%): {_fmt_inr(round_inr(breakdown.gst))}",
+        f"  <b>Total Charges: {_fmt_inr(round_inr(breakdown.total_charges))}</b>",
+        f"<b>Net Realized P&amp;L: {_fmt_inr(round_inr(breakdown.net_pnl))}</b>",
+    ]
+    if product_note:
+        lines.append(f"<i>{_esc(product_note)}</i>")
+    return lines
+
+
+def format_intraday_alert(
+    signal: Signal,
+    *,
+    charges_config: ChargesRates | None = None,
+    min_net_profit: Decimal | float | int | str = Decimal("0"),
+) -> str:
     """Format an Intraday signal into a Telegram HTML alert."""
     meta = signal.metadata
     is_bullish = signal.direction == Direction.BULLISH
@@ -157,11 +278,10 @@ def format_intraday_alert(signal: Signal) -> str:
     breakout_time_str = _fmt_hhmm_ist(meta.get("breakout_time"))
 
     sector_conc = meta.get("sector_concentration")
-    sector_name = (
-        sector_conc.get("sector")
-        if isinstance(sector_conc, dict) and sector_conc.get("sector")
-        else meta.get("sector_alignment")
-    )
+    nifty_sector_name = meta.get("nifty_sector_name")
+    if not nifty_sector_name and isinstance(sector_conc, dict) and sector_conc.get("sector"):
+        nifty_sector_name = sector_conc.get("sector")
+    sector_status = meta.get("sector_alignment")
 
     position_value: float | None = None
     if _is_finite(signal.entry_price) and _is_finite(signal.suggested_qty):
@@ -175,6 +295,60 @@ def format_intraday_alert(signal: Signal) -> str:
     ):
         risk_amount = abs(float(signal.entry_price) - float(signal.stop_loss)) * int(signal.suggested_qty)
 
+    # Read projected economics from metadata, or compute on the fly if missing (e.g., legacy signals).
+    min_target_val = meta.get("min_target")
+    proj_net_profit = meta.get("projected_net_profit_at_target")
+    proj_target_charges = meta.get("projected_charges_at_target")
+    proj_net_loss = meta.get("projected_net_loss_at_stop")
+
+    if (
+        _is_finite(signal.entry_price)
+        and _is_finite(signal.suggested_qty)
+        and int(signal.suggested_qty) > 0
+        and (
+            min_target_val is None
+            or proj_net_profit is None
+            or proj_target_charges is None
+            or proj_net_loss is None
+        )
+    ):
+        tick_raw = meta.get("tick_size")
+        tick_size = float(tick_raw) if (_is_finite(tick_raw) and float(tick_raw) > 0) else 0.05
+        if min_target_val is None:
+            try:
+                mt_res = calculate_min_target(
+                    signal.direction,
+                    signal.entry_price,
+                    int(signal.suggested_qty),
+                    tick_size=tick_size,
+                    min_net_profit=min_net_profit,
+                    rates=charges_config,
+                )
+                min_target_val = mt_res.min_target
+            except Exception:
+                min_target_val = None
+        if (proj_net_profit is None or proj_target_charges is None) and _is_finite(signal.target_1):
+            tgt_bd = calculate_equity_intraday_charges(
+                signal.direction,
+                signal.entry_price,
+                float(signal.target_1),
+                int(signal.suggested_qty),
+                rates=charges_config,
+            )
+            proj_net_profit = round_inr(tgt_bd.net_pnl)
+            proj_target_charges = round_inr(tgt_bd.total_charges)
+        if proj_net_loss is None and _is_finite(signal.stop_loss):
+            sl_bd = calculate_equity_intraday_charges(
+                signal.direction,
+                signal.entry_price,
+                float(signal.stop_loss),
+                int(signal.suggested_qty),
+                rates=charges_config,
+            )
+            proj_net_loss = round_inr(-sl_bd.net_pnl)
+
+    min_target_action = "SELL at or above" if is_bullish else "BUY BACK at or below"
+
     futures_oi = meta.get("futures_oi")
     futures_oi_change = meta.get("futures_oi_change")
     # Omit "Futures OI: N/A" when OI change is known (e.g., older signals or callers supplying only oi_change).
@@ -185,14 +359,18 @@ def format_intraday_alert(signal: Signal) -> str:
 
     lines = [
         f"{icon} <b>{label}: {_esc(signal.symbol)}</b> (Score: {_fmt_score(signal.score)})",
-        f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)} | Sector: {_esc(sector_name)}",
+        f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)}",
+        f"<b>Nifty Sector: {_esc(nifty_sector_name)} ({_esc(sector_status)})</b>",
         "",
         f"Current Price: {_fmt_inr(meta.get('current_price'))} ({dist_r_str} from entry)",
-        f"Entry Trigger: <b>{_fmt_inr(signal.entry_price)}</b>",
+        f"<b>Entry Trigger: {_fmt_inr(signal.entry_price)}</b>",
         f"VWAP / ATP: {_fmt_inr(meta.get('atp'))}",
-        f"Stop-Loss: {_fmt_inr(signal.stop_loss)}",
-        f"Target (1:2): {_fmt_inr(signal.target_1)}",
-        f"RVOL: {_fmt_num(meta.get('rvol'), 2, 'x')}",
+        f"<b>Stop-Loss: {_fmt_inr(signal.stop_loss)}</b>",
+        f"<b>Minimum Target (no-loss after charges, projected): {_fmt_inr(min_target_val)}  [{min_target_action}]</b>",
+        f"<b>Target (1:2): {_fmt_inr(signal.target_1)}</b>",
+        f"<b>Net profit at Target (projected): {_fmt_inr(proj_net_profit)} (charges {_fmt_inr(proj_target_charges)})</b>",
+        f"Net loss at Stop-Loss (projected): {_fmt_inr(proj_net_loss)} (including charges)",
+        f"<b>RVOL: {_fmt_num(meta.get('rvol'), 2, 'x')}</b>",
     ]
     if show_futures_oi_line:
         lines.append(f"Futures OI: {_fmt_int(futures_oi)}")
@@ -211,8 +389,67 @@ def format_intraday_alert(signal: Signal) -> str:
     lines.extend(
         [
             "",
-            "<i>Manual execution on Kite. Verify margin requirements on Kite. No order has been placed.</i>",
+            "<i>Manual execution on Kite. Verify margin requirements on Kite. Charges exclude slippage. No order has been placed.</i>",
         ]
+    )
+    return _clamp_for_single_message("\n".join(lines))
+
+
+def format_top_opportunities(report: dict[str, Any]) -> str:
+    """Format up to 3 still-valid intraday signals ranked by projected net profit."""
+    items = report.get("items") or []
+    trading_day = report.get("trading_day")
+    header = f"<b>TOP OPPORTUNITIES (projected)</b> — {_esc(trading_day)}"
+    if not items:
+        return _clamp_for_single_message(
+            "\n".join(
+                [
+                    header,
+                    "",
+                    "No still-valid intraday opportunities right now.",
+                    "",
+                    "<i>Manual execution on Kite. Charges exclude slippage. No order has been placed.</i>",
+                ]
+            )
+        )
+
+    lines = [header, ""]
+    for idx, item in enumerate(items, start=1):
+        net_rr = item.get("net_rr")
+        rr_str = f"1:{float(net_rr):.2f}" if _is_finite(net_rr) else _UNAVAILABLE
+        price_note = " (alert price)" if item.get("price_source") == "alert" else ""
+        lines.append(
+            f"<b>{idx}. {_esc(item.get('symbol'))} ({_esc(item.get('direction'))})</b> | "
+            f"Score: {_fmt_score(item.get('score'))} | RVOL: {_fmt_num(item.get('rvol'), 2, 'x')}"
+        )
+        lines.append(
+            f"   Price: {_fmt_inr(item.get('current_price'))}{price_note} | "
+            f"Entry: {_fmt_inr(item.get('entry_price'))} | "
+            f"SL: {_fmt_inr(item.get('stop_loss'))} ({_fmt_num(item.get('stop_pct'), 2, '%')}) | "
+            f"Target: {_fmt_inr(item.get('target_1'))} ({_fmt_num(item.get('target_distance_pct'), 2, '%')})"
+        )
+        lines.append(
+            f"   Net profit at Target (projected): {_fmt_inr(item.get('net_profit_at_target'))} "
+            f"(charges {_fmt_inr(item.get('target_charges'))})"
+        )
+        lines.append(
+            f"   Net loss at Stop-Loss (projected): {_fmt_inr(item.get('net_loss_at_stop'))} (including charges) | "
+            f"Net R:R: {rr_str}"
+        )
+        hist = item.get("historical_score_stats")
+        if isinstance(hist, dict):
+            lines.append(
+                f"   History ({_esc(item.get('score_bucket'))}, n={_fmt_int(hist.get('sample_size'))} triggered): "
+                f"Target-hit rate {_fmt_num(hist.get('target_hit_rate_pct'), 1, '%')} | "
+                f"Avg net R {_fmt_signed_num(hist.get('avg_net_r'), 2, 'R')}"
+            )
+        lines.append("")
+
+    lines.append(
+        "<i>Sorted by projected net profit at target (ties: |score|, RVOL). "
+        "With the position-value cap, stops tighter than 1% are capped by position size, "
+        "so this ranking favours wider stops whose targets are farther away. "
+        "Projected figures exclude slippage. Manual execution on Kite; no order has been placed.</i>"
     )
     return _clamp_for_single_message("\n".join(lines))
 

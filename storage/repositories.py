@@ -1517,3 +1517,53 @@ class ScannerRepository:
             (str(row["instrument_key"]), str(row["direction"])): _parse_aware_timestamp(str(row["first_breakout_at"]))
             for row in rows
         }
+
+    async def get_graded_intraday_signals(self) -> list[Signal]:
+        """Return all delivered, non-invalidated intraday signals with a graded outcome."""
+        rows = await self._db.fetch_all(
+            """
+            SELECT * FROM signals_log
+            WHERE section = ?
+              AND alert_sent_at IS NOT NULL
+              AND graded_outcome IS NOT NULL
+              AND status NOT IN (?, ?)
+            ORDER BY trading_day ASC, timestamp ASC, rowid ASC
+            """,
+            (
+                Section.INTRADAY.value,
+                SignalStatus.GAP_INVALIDATED.value,
+                SignalStatus.INVALIDATED.value,
+            ),
+        )
+        return [_row_to_signal(row) for row in rows]
+
+    async def get_seen_top_opportunity_ids(self, trading_day: date) -> set[str]:
+        """Return signal IDs already recorded as seen by the 15m top-opportunities digest."""
+        rows = await self._db.fetch_all(
+            "SELECT signal_id FROM top_opportunities_seen WHERE trading_day = ?",
+            (trading_day.isoformat(),),
+        )
+        return {str(row["signal_id"]) for row in rows}
+
+    async def mark_top_opportunities_seen(
+        self,
+        trading_day: date,
+        signal_ids: Sequence[str],
+        seen_at: datetime,
+    ) -> None:
+        """Persist signal IDs processed by the 15m top-opportunities digest (idempotent)."""
+        if not signal_ids:
+            return
+        day_iso = trading_day.isoformat()
+        seen_iso = _format_aware_timestamp(seen_at)
+        async with self._db.transaction() as conn:
+            for sid in signal_ids:
+                if not isinstance(sid, str) or not sid.strip():
+                    continue
+                await conn.execute(
+                    """
+                    INSERT OR IGNORE INTO top_opportunities_seen (trading_day, signal_id, seen_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (day_iso, sid.strip(), seen_iso),
+                )

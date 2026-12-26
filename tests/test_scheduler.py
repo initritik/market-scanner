@@ -56,7 +56,7 @@ async def test_scheduler_registers_all_ist_mon_fri_jobs(tmp_path: Path) -> None:
             "DAILY_DATABASE_BACKUP": (15, 55),
             "FINAL_DATABASE_CHECKPOINT": (16, 25),
         }
-        assert set(jobs.keys()) == set(expected.keys())
+        assert set(jobs.keys()) == set(expected.keys()) | {"TOP_OPPORTUNITIES_DIGEST"}
 
         for job_id, (hh, mm) in expected.items():
             job = jobs[job_id]
@@ -68,6 +68,15 @@ async def test_scheduler_registers_all_ist_mon_fri_jobs(tmp_path: Path) -> None:
             assert fields["day_of_week"] == "mon-fri"
             assert fields["hour"] == str(hh)
             assert fields["minute"] == str(mm)
+
+        top_job = jobs["TOP_OPPORTUNITIES_DIGEST"]
+        assert top_job.max_instances == 1
+        assert top_job.coalesce is True
+        assert top_job.trigger.timezone == ZoneInfo("Asia/Kolkata")
+        top_fields = {f.name: str(f) for f in top_job.trigger.fields}
+        assert top_fields["day_of_week"] == "mon-fri"
+        assert top_fields["hour"] == "9-14"
+        assert top_fields["minute"] == "0,15,30,45"
     finally:
         await scheduler.shutdown()
         await db.close()
@@ -206,6 +215,35 @@ async def test_squareoff_grading_intraday_event_and_fno_auto_stop(tmp_path: Path
 
         # 16:25 final WAL checkpoint
         await scheduler._run_final_checkpoint()
+    finally:
+        await scheduler.shutdown()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_top_opportunities_digest_window_gating(tmp_path: Path) -> None:
+    db = Database(tmp_path / "sched_top.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    now_ref = [datetime(2026, 12, 21, 9, 30, tzinfo=IST)]
+    ran_times: list[str] = []
+
+    async def top_job() -> None:
+        ran_times.append(now_ref[0].strftime("%H:%M"))
+
+    scheduler = ScannerScheduler(
+        _settings(),
+        db,
+        repo,
+        top_opportunities_job=top_job,
+        clock=lambda: now_ref[0],
+    )
+    try:
+        for hh, mm in ((9, 30), (9, 45), (11, 30), (11, 45), (13, 30), (13, 45), (14, 45), (15, 0)):
+            now_ref[0] = datetime(2026, 12, 21, hh, mm, tzinfo=IST)
+            await scheduler._run_top_opportunities()
+        # 09:30 (<09:31), 11:45 & 13:30 (midday pause), 15:00 (>14:45) are skipped; 11:30 runs for 11:15..11:29.
+        assert ran_times == ["09:45", "11:30", "13:45", "14:45"]
     finally:
         await scheduler.shutdown()
         await db.close()

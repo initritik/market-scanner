@@ -133,7 +133,15 @@ async def test_stream_manager_callbacks_subscriptions_and_thread_safety() -> Non
         return s
 
     async def fast_sleep(delay: float) -> None:
-        await asyncio.sleep(0)
+        # Yield briefly instead of busy-spinning sleep(0) so heartbeat does not starve thread callbacks.
+        await asyncio.sleep(0.005)
+
+    async def _wait_until(predicate: Any, timeout: float = 2.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError("Timed out waiting for stream condition.")
+            await asyncio.sleep(0.005)
 
     manager = StreamManager(
         _settings(),
@@ -152,9 +160,9 @@ async def test_stream_manager_callbacks_subscriptions_and_thread_safety() -> Non
     assert streamer.auto_reconnect_calls == [False]
     assert manager.is_intraday_safe() is False
 
-    # Emit open + active trade subscription (still no ticks -> not intraday safe)
+    # Emit open + wait for both connected flag AND async thread-pool subscribe completion.
     streamer.emit("open")
-    await asyncio.sleep(0.02)
+    await _wait_until(lambda: manager.is_connected() and bool(streamer.subscribe_calls))
     assert manager.is_connected() is True
     assert manager.is_intraday_safe() is False
     assert streamer.subscribe_calls[-1][1] == "full"
@@ -181,7 +189,7 @@ async def test_stream_manager_callbacks_subscriptions_and_thread_safety() -> Non
     t = threading.Thread(target=lambda: streamer.emit("message", msg))
     t.start()
     t.join()
-    await asyncio.sleep(0.03)
+    await _wait_until(lambda: agg.get_latest_price("NSE_EQ|HDFCBANK") is not None)
 
     assert agg.get_latest_price("NSE_EQ|HDFCBANK") == pytest.approx(1755.0)
     assert manager.get_last_tick_timestamp() == current_time

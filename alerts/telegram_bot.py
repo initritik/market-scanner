@@ -25,6 +25,7 @@ from telegram.ext import (
 )
 
 from alerts.formatter import (
+    format_charges_breakdown,
     format_daily_summary,
     format_fno_alert,
     format_intraday_alert,
@@ -32,6 +33,7 @@ from alerts.formatter import (
     format_squareoff_reminder,
     format_status,
     format_swing_alert,
+    format_top_opportunities,
     split_telegram_message,
 )
 from common.clock import current_trading_date, now_ist, to_ist
@@ -47,7 +49,17 @@ from common.models import (
     TradeStatus,
 )
 from config import Settings
+from risk.charges import (
+    OptionLegRoundTrip,
+    calculate_equity_intraday_charges,
+    calculate_min_target,
+    calculate_option_basket_charges,
+    charges_rates_from_settings,
+    infer_exchange_from_instrument_key,
+    round_inr,
+)
 from risk.portfolio import PortfolioRiskManager
+from risk.ranking import build_top_opportunities_report
 from storage.repositories import ScannerRepository
 from upstox.stream_manager import StreamManager
 
@@ -197,6 +209,7 @@ class ScannerTelegramBot:
         *,
         stream_manager: StreamManager | None = None,
         status_provider: Callable[[], dict[str, Any]] | None = None,
+        price_provider: Callable[[str], float | None] | None = None,
         application: Application | None = None,
         trading_day_provider: Callable[[], date] = current_trading_date,
         clock: Callable[[], datetime] = now_ist,
@@ -209,6 +222,7 @@ class ScannerTelegramBot:
         self._risk_manager = risk_manager
         self._stream_manager = stream_manager
         self._status_provider = status_provider
+        self._price_provider = price_provider
         self._trading_day_provider = trading_day_provider
         self._clock = clock
         self._sleep = sleep
@@ -250,6 +264,7 @@ class ScannerTelegramBot:
         self._app.add_handler(CommandHandler("positions", self._cmd_positions))
         self._app.add_handler(CommandHandler("pnl", self._cmd_pnl))
         self._app.add_handler(CommandHandler("watchlist", self._cmd_watchlist))
+        self._app.add_handler(CommandHandler("top", self._cmd_top))
         self._app.add_handler(CommandHandler("mute_all", self._cmd_mute_all))
         self._app.add_handler(CommandHandler("unmute_all", self._cmd_unmute_all))
         self._app.add_handler(CommandHandler("close_trade", self._cmd_close_trade))
@@ -360,7 +375,11 @@ class ScannerTelegramBot:
             if not _check_fresh():
                 return False
             is_fresh = _check_fresh
-            text = format_intraday_alert(signal)
+            text = format_intraday_alert(
+                signal,
+                charges_config=charges_rates_from_settings(self._settings),
+                min_net_profit=self._settings.intraday_min_net_profit_inr,
+            )
         elif signal.section == Section.SWING:
             text = format_swing_alert(signal)
         else:
@@ -395,6 +414,10 @@ class ScannerTelegramBot:
     async def send_squareoff_reminder(self, trades: list[ActiveTrade]) -> None:
         """Send the formatted intraday square-off reminder."""
         await self._send_html(format_squareoff_reminder(trades))
+
+    async def send_top_opportunities(self, report: dict[str, Any]) -> bool:
+        """Send the formatted 15-minute TOP OPPORTUNITIES (projected) digest."""
+        return await self._send_html(format_top_opportunities(report))
 
     async def notify_trade_action(self, action: dict[str, Any]) -> None:
         """Deliver deduplicated advisory trade/risk recommendations (no auto-execution)."""
@@ -587,9 +610,42 @@ class ScannerTelegramBot:
             f"<b>{html.escape(trade.symbol)}</b> ({trade.section.value} / {trade.product}) | "
             f"Entry ₹{avg_entry:,.2f} | Qty {total_qty}."
         )
+        if not trade_legs:
+            inst = await self._repo.get_instrument(signal.instrument_key)
+            tick_size = (
+                inst.tick_size
+                if (inst is not None and inst.tick_size is not None and inst.tick_size > 0)
+                else (
+                    float(signal.metadata["tick_size"])
+                    if isinstance(signal.metadata.get("tick_size"), (int, float))
+                    and signal.metadata["tick_size"] > 0
+                    else 0.05
+                )
+            )
+            action_label = "SELL at or above" if signal.direction == Direction.BULLISH else "BUY BACK at or below"
+            try:
+                mt_res = calculate_min_target(
+                    signal.direction,
+                    avg_entry,
+                    total_qty,
+                    tick_size=tick_size,
+                    min_net_profit=self._settings.intraday_min_net_profit_inr,
+                    rates=charges_rates_from_settings(self._settings),
+                )
+                confirmation += (
+                    f"\n<b>Minimum Target (no-loss after charges, projected): "
+                    f"₹{float(mt_res.min_target):,.2f}  [{action_label}]</b> "
+                    f"(charges ₹{float(round_inr(mt_res.breakdown.total_charges)):,.2f}, "
+                    f"net ₹{float(round_inr(mt_res.breakdown.net_pnl)):+,.2f})"
+                )
+            except DataValidationError as exc:
+                logger.warning("Could not recompute min_target for fill %s: %s", trade.id, exc)
+                confirmation += f"\nMinimum Target: N/A ({html.escape(str(exc))})"
         if conc_warning_msg:
             confirmation += f"\n⚠️ {html.escape(conc_warning_msg)}"
-        confirmation += "\n<i>Tracking only — no order has been placed or modified.</i>"
+        if product == "CNC":
+            confirmation += "\n<i>Note: Minimum Target uses the configured intraday MIS charges schedule.</i>"
+        confirmation += "\n<i>Charges exclude slippage. Tracking only — no order has been placed or modified.</i>"
         await self._safe_reply(update, confirmation)
         return ConversationHandler.END
 
@@ -620,7 +676,7 @@ class ScannerTelegramBot:
         await self._safe_reply(
             update,
             "<b>market-scanner bot active</b>\n"
-            "Commands: /status, /positions, /pnl, /watchlist, /mute_all, /unmute_all, /close_trade\n"
+            "Commands: /status, /positions, /pnl, /watchlist, /top, /mute_all, /unmute_all, /close_trade\n"
             "<i>Manual execution on Kite only — no broker orders are placed automatically.</i>",
         )
 
@@ -715,6 +771,19 @@ class ScannerTelegramBot:
             )
         await self._safe_reply(update, "\n".join(lines))
 
+    async def _cmd_top(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update):
+            return
+        report = await build_top_opportunities_report(
+            trading_day=self._trading_day_provider(),
+            now_dt=to_ist(self._clock()),
+            settings=self._settings,
+            repository=self._repo,
+            price_provider=self._price_provider,
+            only_if_new=False,
+        )
+        await self._safe_reply(update, format_top_opportunities(report))
+
     async def _cmd_mute_all(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):
             return
@@ -759,18 +828,31 @@ class ScannerTelegramBot:
             await self._safe_reply(update, f"Trade <b>{html.escape(trade_id)}</b> is already closed.")
             return
 
+        rates = charges_rates_from_settings(self._settings)
+        product_note: str | None = None
         try:
             if trade.legs:
                 exit_map = parse_fno_exit_prices(exit_input, trade.legs)
-                realized_pnl = 0.0
+                leg_inputs: list[OptionLegRoundTrip] = []
                 for leg in trade.legs:
                     if leg.entry_price is None:
                         raise DataValidationError(f"Leg {leg.instrument_key} is missing entry_price.")
-                    leg_exit = exit_map[leg.instrument_key]
-                    if leg.side == "BUY":
-                        realized_pnl += (leg_exit - leg.entry_price) * leg.quantity
-                    else:
-                        realized_pnl += (leg.entry_price - leg_exit) * leg.quantity
+                    leg_inst = await self._repo.get_instrument(leg.instrument_key)
+                    exchange = (
+                        leg_inst.exchange
+                        if (leg_inst is not None and leg_inst.exchange.strip().upper() in ("NSE", "BSE"))
+                        else infer_exchange_from_instrument_key(leg.instrument_key)
+                    )
+                    leg_inputs.append(
+                        OptionLegRoundTrip(
+                            side_at_entry=leg.side,
+                            entry_price=leg.entry_price,
+                            exit_price=exit_map[leg.instrument_key],
+                            quantity=leg.quantity,
+                            exchange=exchange,
+                        )
+                    )
+                breakdown = calculate_option_basket_charges(leg_inputs, rates=rates)
                 stored_exit_price: float | None = None
             else:
                 try:
@@ -779,15 +861,21 @@ class ScannerTelegramBot:
                     raise DataValidationError("Exit price must be a positive number.") from exc
                 if not math.isfinite(exit_price) or exit_price <= 0:
                     raise DataValidationError("Exit price must be finite and positive.")
-                if trade.direction == Direction.BULLISH:
-                    realized_pnl = (exit_price - trade.entry_price) * trade.quantity
-                else:
-                    realized_pnl = (trade.entry_price - exit_price) * trade.quantity
+                breakdown = calculate_equity_intraday_charges(
+                    trade.direction,
+                    trade.entry_price,
+                    exit_price,
+                    trade.quantity,
+                    rates=rates,
+                )
                 stored_exit_price = exit_price
+                if trade.product.strip().upper() == "CNC":
+                    product_note = "CNC trade closed using configured intraday MIS charges schedule; verify delivery charges on Kite."
         except DataValidationError as exc:
             await self._safe_reply(update, f"Invalid close input: {html.escape(str(exc))}")
             return
 
+        realized_pnl = float(round_inr(breakdown.net_pnl))
         await self._repo.update_trade(
             trade.id,
             {
@@ -799,10 +887,10 @@ class ScannerTelegramBot:
             },
         )
         locked = await self._risk_manager.is_daily_loss_locked()
-        msg = (
-            f"✅ Closed <b>{html.escape(trade.id)}</b> ({html.escape(trade.symbol)}) | "
-            f"Realized P&amp;L: ₹{realized_pnl:,.2f}."
-        )
+        lines = [
+            f"✅ Closed <b>{html.escape(trade.id)}</b> ({html.escape(trade.symbol)})",
+            *format_charges_breakdown(breakdown, product_note=product_note),
+        ]
         if locked:
-            msg += "\n🚨 <b>Daily drawdown lockout active</b> — new Intraday/F&amp;O signals suppressed today."
-        await self._safe_reply(update, msg)
+            lines.append("🚨 <b>Daily drawdown lockout active</b> — new Intraday/F&amp;O signals suppressed today.")
+        await self._safe_reply(update, "\n".join(lines))

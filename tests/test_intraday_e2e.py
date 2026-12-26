@@ -591,9 +591,9 @@ async def test_intraday_e2e_acutaas_paise_tick_levels_and_min_stop_summary(
             alert_text = send_message.await_args.kwargs["text"]
             assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in alert_text
             assert "Current Price: ₹4,495.00 (+0.18R from entry)" in alert_text
-            assert "Entry Trigger: <b>₹4,492.00</b>" in alert_text
-            assert "Stop-Loss: ₹4,475.60" in alert_text
-            assert "Target (1:2): ₹4,524.80" in alert_text
+            assert "<b>Entry Trigger: ₹4,492.00</b>" in alert_text
+            assert "<b>Stop-Loss: ₹4,475.60</b>" in alert_text
+            assert "<b>Target (1:2): ₹4,524.80</b>" in alert_text
             assert "Kite MIS Quantity: 22" in alert_text
             assert "Position Value: ₹98,824.00" in alert_text
             assert "Futures OI: 1,05,000" in alert_text

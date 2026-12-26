@@ -20,6 +20,7 @@ from common.models import (
 )
 from config import Settings
 from data.aggregator import _align_15m_start
+from risk.charges import ChargesRates, calculate_equity_intraday_charges, charges_rates_from_settings
 from storage.repositories import ScannerRepository
 
 logger = logging.getLogger(__name__)
@@ -57,29 +58,43 @@ def _compute_trade_costs_and_r(
     *,
     fill_price: float | None = None,
     slippage_bps_per_side: float,
-    charges_bps_round_trip: float,
-) -> dict[str, float]:
-    """Compute gross/net R-multiple and rupee P&L using worse-of fill and planned 1R."""
+    charges_rates: ChargesRates | None = None,
+) -> dict[str, Any]:
+    """Compute gross/net R-multiple and rupee P&L using ``risk/charges.py`` plus slippage."""
     actual_entry = planned_entry_price if fill_price is None else fill_price
     risk_per_share = abs(planned_entry_price - stop_loss)
     raw_move = (exit_price - actual_entry) if direction == Direction.BULLISH else (actual_entry - exit_price)
     entry_slip = actual_entry * (slippage_bps_per_side / 10_000.0)
     exit_slip = exit_price * (slippage_bps_per_side / 10_000.0)
     slip_per_share = entry_slip + exit_slip
-    charges_per_share = ((actual_entry + exit_price) * 0.5) * (charges_bps_round_trip / 10_000.0)
+
+    quantity = max(0, int(qty))
+    calc_qty = quantity if quantity > 0 else 1
+    breakdown = calculate_equity_intraday_charges(
+        direction,
+        actual_entry,
+        exit_price,
+        calc_qty,
+        rates=charges_rates,
+    )
+    charges_per_share = float(breakdown.total_charges) / calc_qty
     net_move = raw_move - slip_per_share - charges_per_share
 
     gross_r = (raw_move / risk_per_share) if risk_per_share > 0 else 0.0
     net_r = (net_move / risk_per_share) if risk_per_share > 0 else 0.0
-    quantity = max(0, int(qty))
+    gross_pnl = float(breakdown.gross_pnl) if quantity > 0 else 0.0
+    slippage_inr = slip_per_share * quantity
+    charges_inr = float(breakdown.total_charges) if quantity > 0 else 0.0
+    net_pnl = gross_pnl - slippage_inr - charges_inr
 
     return {
         "gross_r": round(gross_r, 4),
         "net_r": round(net_r, 4),
-        "gross_pnl_inr": round(raw_move * quantity, 2),
-        "slippage_inr": round(slip_per_share * quantity, 2),
-        "charges_inr": round(charges_per_share * quantity, 2),
-        "net_pnl_inr": round(net_move * quantity, 2),
+        "gross_pnl_inr": round(gross_pnl, 2),
+        "slippage_inr": round(slippage_inr, 2),
+        "charges_inr": round(charges_inr, 2),
+        "net_pnl_inr": round(net_pnl, 2),
+        "charges_breakdown": breakdown.to_rounded_dict() if quantity > 0 else None,
     }
 
 
@@ -398,7 +413,7 @@ class SignalGrader:
             "not_triggered": 0,
         }
         slippage_bps = self._settings.intraday_slippage_bps_per_side
-        charges_bps = self._settings.intraday_charges_bps_round_trip
+        charges_rates = charges_rates_from_settings(self._settings)
         today_missing = 0
 
         for sig in ungraded:
@@ -466,7 +481,7 @@ class SignalGrader:
                     sig.suggested_qty,
                     fill_price=fill_price,
                     slippage_bps_per_side=slippage_bps,
-                    charges_bps_round_trip=charges_bps,
+                    charges_rates=charges_rates,
                 )
             else:
                 economics = {
@@ -476,6 +491,7 @@ class SignalGrader:
                     "slippage_inr": 0.0,
                     "charges_inr": 0.0,
                     "net_pnl_inr": 0.0,
+                    "charges_breakdown": None,
                 }
 
             details = {
@@ -491,7 +507,7 @@ class SignalGrader:
                 "exit_price": exit_price,
                 **economics,
                 "slippage_bps_per_side": slippage_bps,
-                "charges_bps_round_trip": charges_bps,
+                "charges_model": "zerodha_equity_intraday",
                 "bar_interval": "1m",
                 "same_candle_conflict": ev["same_candle_conflict"],
                 "resolution": ev["resolution"],

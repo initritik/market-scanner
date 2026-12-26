@@ -13,6 +13,12 @@ from uuid import uuid4
 from common.clock import to_ist
 from common.models import Candle, Direction, Instrument, Section, Signal, SignalStatus
 from config import Settings
+from risk.charges import (
+    calculate_equity_intraday_charges,
+    calculate_min_target,
+    charges_rates_from_settings,
+    round_inr,
+)
 from risk.portfolio import PortfolioRiskManager
 from risk.sizing import calculate_equity_quantity, calculate_target
 from storage.repositories import ScannerRepository
@@ -407,6 +413,44 @@ class IntradayScanner:
             else None
         )
 
+        # Projected charges and minimum break-even target (excludes slippage).
+        rates = charges_rates_from_settings(self._settings)
+        min_target_val: float | None = None
+        min_target_charges: float | None = None
+        min_target_net_pnl: float | None = None
+        try:
+            min_tgt_res = calculate_min_target(
+                direction,
+                entry_price,
+                suggested_qty,
+                tick_size=tick_size,
+                min_net_profit=self._settings.intraday_min_net_profit_inr,
+                rates=rates,
+            )
+            min_target_val = float(min_tgt_res.min_target)
+            min_target_charges = float(round_inr(min_tgt_res.breakdown.total_charges))
+            min_target_net_pnl = float(round_inr(min_tgt_res.breakdown.net_pnl))
+        except Exception as exc:
+            logger.warning(
+                "Could not compute min_target for %s (entry=%.2f, qty=%d): %s",
+                symbol_upper,
+                entry_price,
+                suggested_qty,
+                exc,
+            )
+
+        tgt_bd = calculate_equity_intraday_charges(direction, entry_price, target_1, suggested_qty, rates=rates)
+        sl_bd = calculate_equity_intraday_charges(direction, entry_price, stop_loss, suggested_qty, rates=rates)
+        target_distance_pct = float(
+            (abs(Decimal(str(target_1)) - Decimal(str(entry_price))) / Decimal(str(entry_price)))
+            * Decimal("100")
+        )
+        projected_net_rr: float | None = (
+            round(float(tgt_bd.net_pnl / (-sl_bd.net_pnl)), 2)
+            if sl_bd.net_pnl < Decimal("0") and tgt_bd.net_pnl > Decimal("0")
+            else None
+        )
+
         # One intraday alert per symbol per day.
         alert_key = f"{trading_day.isoformat()}:{Section.INTRADAY.value}:{symbol_upper}"
         metadata: dict[str, Any] = {
@@ -417,6 +461,18 @@ class IntradayScanner:
             "breakout_age_minutes": round(breakout_age_minutes, 2),
             "current_price": live_price,
             "distance_from_entry_r": round(distance_from_entry_r, 4),
+            "tick_size": float(tick_size),
+            "stop_distance_pct": round(stop_distance_pct, 2),
+            "target_distance_pct": round(target_distance_pct, 2),
+            "min_target": min_target_val,
+            "min_target_charges": min_target_charges,
+            "min_target_net_pnl": min_target_net_pnl,
+            "projected_net_profit_at_target": float(round_inr(tgt_bd.net_pnl)),
+            "projected_charges_at_target": float(round_inr(tgt_bd.total_charges)),
+            "projected_net_loss_at_stop": float(round_inr(-sl_bd.net_pnl)),
+            "projected_charges_at_stop": float(round_inr(sl_bd.total_charges)),
+            "projected_net_rr": projected_net_rr,
+            "nifty_sector_name": instrument.sector,
             "orh": orh,
             "orl": orl,
             "pdh": pdh,

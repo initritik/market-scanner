@@ -63,6 +63,7 @@ class ScannerScheduler:
         swing_scan_job: Callable[[], Awaitable[list[Signal]]] | None = None,
         readiness_check_job: Callable[[], Awaitable[Any]] | None = None,
         backup_job: Callable[[], Awaitable[Any]] | None = None,
+        top_opportunities_job: Callable[[], Awaitable[Any]] | None = None,
         intraday_candle_handler: Callable[[Candle], Awaitable[Signal | None]] | None = None,
         grader: SignalGrader | None = None,
         telegram_bot: ScannerTelegramBot | None = None,
@@ -84,6 +85,7 @@ class ScannerScheduler:
         self._swing_scan_job = swing_scan_job
         self._readiness_check_job = readiness_check_job
         self._backup_job = backup_job
+        self._top_opportunities_job = top_opportunities_job
         self._intraday_candle_handler = intraday_candle_handler
         self._alerted_job_failures: set[tuple[str, str]] = set()
         self._grader = grader
@@ -152,6 +154,22 @@ class ScannerScheduler:
                 coalesce=True,
                 misfire_grace_time=self._misfire_grace_time,
             )
+
+        self._scheduler.add_job(
+            self._run_top_opportunities,
+            trigger=CronTrigger(
+                day_of_week="mon-fri",
+                hour="9-14",
+                minute="0,15,30,45",
+                timezone=IST_ZONE,
+            ),
+            id="TOP_OPPORTUNITIES_DIGEST",
+            name="TOP_OPPORTUNITIES_DIGEST",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=self._misfire_grace_time,
+        )
 
         self._configured = True
 
@@ -428,4 +446,22 @@ class ScannerScheduler:
 
         return await self.run_job_with_guard(
             "FINAL_DATABASE_CHECKPOINT", _checkpoint, check_holiday=False
+        )
+
+    async def _run_top_opportunities(self) -> Any:
+        if self._top_opportunities_job is None:
+            return None
+        current_ist = to_ist(self._clock())
+        trading_day = current_ist.date()
+        current_time = current_ist.timetz().replace(tzinfo=None)
+        if current_time < self._settings.intraday_start or current_time > self._settings.intraday_end:
+            return None
+        # Keep 11:30 so signals from 11:15..11:29 are summarized; skip ticks inside midday pause.
+        if self._settings.midday_start < current_time <= self._settings.midday_end:
+            return None
+        slot = current_time.strftime("%H%M")
+        return await self.run_job_with_guard(
+            "TOP_OPPORTUNITIES_DIGEST",
+            self._top_opportunities_job,
+            run_key=f"TOP_OPPORTUNITIES_DIGEST:{trading_day.isoformat()}:{slot}",
         )

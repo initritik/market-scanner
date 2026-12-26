@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -233,6 +233,20 @@ async def _migrate_v6(conn: aiosqlite.Connection) -> None:
     )
 
 
+async def _migrate_v7(conn: aiosqlite.Connection) -> None:
+    """Add top_opportunities_seen table to track signals already surfaced in 15m digests."""
+    await conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS top_opportunities_seen (
+            trading_day TEXT NOT NULL,
+            signal_id TEXT NOT NULL,
+            seen_at TEXT NOT NULL,
+            PRIMARY KEY (trading_day, signal_id)
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -240,6 +254,7 @@ MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]],
     (4, _migrate_v4),
     (5, _migrate_v5),
     (6, _migrate_v6),
+    (7, _migrate_v7),
 )
 
 

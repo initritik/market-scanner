@@ -7,6 +7,7 @@ from datetime import date, datetime
 
 from alerts.formatter import (
     TELEGRAM_MAX_MESSAGE_LENGTH,
+    _clamp_for_single_message,
     format_daily_summary,
     format_fno_alert,
     format_intraday_alert,
@@ -14,6 +15,7 @@ from alerts.formatter import (
     format_squareoff_reminder,
     format_status,
     format_swing_alert,
+    format_top_opportunities,
     split_telegram_message,
 )
 from common.clock import IST
@@ -49,19 +51,131 @@ def test_format_intraday_alert_escaping_and_null_handling() -> None:
 
     assert sig.metadata == before  # formatting never mutates data
     assert "🟢 <b>BULLISH SETUP: M&amp;M</b> (Score: +5/5)" in text
-    assert "Alert Time: 09:45 IST | Breakout Time: N/A | Sector: Nifty Auto" in text
+    assert "Alert Time: 09:45 IST | Breakout Time: N/A\n" in text
+    assert "<b>Nifty Sector: Nifty Auto (N/A)</b>" in text
     assert "Current Price: N/A (N/A from entry)" in text
-    assert "Entry Trigger: <b>₹3,000.50</b>" in text
+    assert "<b>Entry Trigger: ₹3,000.50</b>" in text
     assert "VWAP / ATP: ₹2,990.25" in text
-    assert "Stop-Loss: ₹2,980.00" in text
-    assert "Target (1:2): ₹3,041.50" in text
-    assert "RVOL: 1.85x" in text
+    assert "<b>Stop-Loss: ₹2,980.00</b>" in text
+    assert "<b>Minimum Target (no-loss after charges, projected):" in text
+    assert "[SELL at or above]</b>" in text
+    assert "<b>Target (1:2): ₹3,041.50</b>" in text
+    assert "<b>Net profit at Target (projected):" in text
+    assert "(charges ₹" in text
+    assert "Net loss at Stop-Loss (projected):" in text
+    assert "(including charges)" in text
+    assert "<b>RVOL: 1.85x</b>" in text
     # Null values MUST show N/A, never 0
     assert "Futures OI: N/A" in text
     assert "OI Change: N/A" in text
     assert "Position Value: ₹1,44,024.00" in text
     assert "&lt;limit&gt;" in text
+    assert "Charges exclude slippage." in text
     assert "No order has been placed." in text
+    assert len(text) <= TELEGRAM_MAX_MESSAGE_LENGTH
+
+
+def test_format_intraday_alert_bearish_bold_rows_and_escaping() -> None:
+    sig = Signal(
+        id="sig-intra-bear",
+        timestamp=datetime(2026, 12, 21, 9, 45, tzinfo=IST),
+        trading_day=date(2026, 12, 21),
+        section=Section.INTRADAY,
+        symbol="ONGC",
+        instrument_key="NSE_EQ|ONGC",
+        direction=Direction.BEARISH,
+        timeframe="1m",
+        score=-5,
+        entry_price=1000.0,
+        stop_loss=1010.0,
+        target_1=980.0,
+        target_2=None,
+        suggested_qty=100,
+        metadata={
+            "atp": 1005.0,
+            "rvol": 2.3,
+            "nifty_sector_name": "Nifty Oil & Gas",
+            "sector_alignment": "RED",
+            "tick_size": 0.05,
+        },
+    )
+    text = format_intraday_alert(sig)
+    assert "<b>Nifty Sector: Nifty Oil &amp; Gas (RED)</b>" in text
+    assert "<b>Entry Trigger: ₹1,000.00</b>" in text
+    assert "<b>Stop-Loss: ₹1,010.00</b>" in text
+    assert "<b>Minimum Target (no-loss after charges, projected): ₹999.15  [BUY BACK at or below]</b>" in text
+    assert "<b>Target (1:2): ₹980.00</b>" in text
+    assert "<b>Net profit at Target (projected):" in text
+    assert "<b>RVOL: 2.30x</b>" in text
+    assert "Charges exclude slippage." in text
+
+
+def test_clamp_for_single_message_preserves_valid_html() -> None:
+    # Single oversized bold line with entities must stay <= max_length with balanced tags and intact entities.
+    long_bold = "<b>" + ("A &amp; B " * 600) + "</b>"
+    clamped = _clamp_for_single_message(long_bold, max_length=200)
+    assert len(clamped) <= 200
+    assert clamped.startswith("<b>")
+    assert "</b>" in clamped
+    assert clamped.count("<b>") == clamped.count("</b>")
+    assert clamped.count("<i>") == clamped.count("</i>")
+    # Verify no trailing partial tag or entity fragment before closing tag.
+    prefix_before_close = clamped.split("</b>")[0]
+    assert not prefix_before_close.endswith(("<", "</", "&", "&a", "&am", "&amp"))
+
+    # Multi-line message cuts on line boundary and closes any still-open tags.
+    multiline = "\n".join(["<b>Line 1</b>", "<b>Line 2</b>", "<b>Line 3</b>"])
+    clamped_ml = _clamp_for_single_message(multiline, max_length=100)
+    assert len(clamped_ml) <= 100
+    assert clamped_ml.count("<b>") == clamped_ml.count("</b>")
+    assert clamped_ml.count("<i>") == clamped_ml.count("</i>")
+
+
+def test_format_top_opportunities_language_and_caveats() -> None:
+    empty_text = format_top_opportunities({"trading_day": "2026-12-21", "items": []})
+    assert "TOP OPPORTUNITIES (projected)" in empty_text
+    assert "No still-valid intraday opportunities right now." in empty_text
+
+    text = format_top_opportunities(
+        {
+            "trading_day": "2026-12-21",
+            "items": [
+                {
+                    "symbol": "A&B",
+                    "direction": "BULLISH",
+                    "score": 5,
+                    "score_bucket": "+5",
+                    "rvol": 2.4,
+                    "current_price": 1001.0,
+                    "price_source": "live",
+                    "entry_price": 1000.0,
+                    "stop_loss": 980.0,
+                    "stop_pct": 2.0,
+                    "target_1": 1040.0,
+                    "target_distance_pct": 4.0,
+                    "net_profit_at_target": 1916.5,
+                    "target_charges": 83.5,
+                    "net_loss_at_stop": 1082.0,
+                    "net_rr": 1.77,
+                    "historical_score_stats": {
+                        "sample_size": 105,
+                        "target_hit_rate_pct": 41.9,
+                        "avg_net_r": 0.25,
+                    },
+                }
+            ],
+        }
+    )
+    assert "TOP OPPORTUNITIES (projected)" in text
+    assert "A&amp;B" in text
+    assert "2.00%" in text and "4.00%" in text
+    assert "1:1.77" in text
+    assert "n=105 triggered" in text
+    assert "Target-hit rate 41.9%" in text
+    assert "Avg net R +0.25R" in text
+    assert "best" not in text.lower()
+    assert "most likely" not in text.lower()
+    assert "exclude slippage" in text.lower()
     assert len(text) <= TELEGRAM_MAX_MESSAGE_LENGTH
 
 

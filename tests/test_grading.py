@@ -472,19 +472,22 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
 
         got_sl = await repo.get_signal_by_id("s-sl")
         assert got_sl is not None and got_sl.graded_outcome == GradedOutcome.STOP_LOSS_HIT
-        # Gross -200 INR; slippage = (0.05 + 0.049)*100 = 9.90; charges = 99*100*0.001 = 9.90; net = -219.80
+        # Gross -200 INR; slippage = (0.05 + 0.049)*100 = 9.90; Zerodha charges = 10.50; net = -220.40
         assert got_sl.metadata["grading"]["gross_pnl_inr"] == pytest.approx(-200.0)
         assert got_sl.metadata["grading"]["slippage_inr"] == pytest.approx(9.9)
-        assert got_sl.metadata["grading"]["charges_inr"] == pytest.approx(9.9)
-        assert got_sl.metadata["grading"]["net_pnl_inr"] == pytest.approx(-219.8)
-        assert got_sl.metadata["grading"]["net_r"] == pytest.approx(-1.099)
+        assert got_sl.metadata["grading"]["charges_inr"] == pytest.approx(10.5)
+        assert got_sl.metadata["grading"]["charges_model"] == "zerodha_equity_intraday"
+        assert got_sl.metadata["grading"]["charges_breakdown"]["brokerage"] == pytest.approx(5.94)
+        assert got_sl.metadata["grading"]["net_pnl_inr"] == pytest.approx(-220.4)
+        assert got_sl.metadata["grading"]["net_r"] == pytest.approx(-1.102)
 
         got_tgt = await repo.get_signal_by_id("s-tgt")
         assert got_tgt is not None and got_tgt.graded_outcome == GradedOutcome.TARGET_HIT
-        # Gross +400 INR; slippage = (0.05 + 0.052)*100 = 10.20; charges = 102*100*0.001 = 10.20; net = 379.60
+        # Gross +400 INR; slippage = (0.05 + 0.052)*100 = 10.20; Zerodha charges = 10.88; net = 378.92
         assert got_tgt.metadata["grading"]["gross_pnl_inr"] == pytest.approx(400.0)
-        assert got_tgt.metadata["grading"]["net_pnl_inr"] == pytest.approx(379.6)
-        assert got_tgt.metadata["grading"]["net_r"] == pytest.approx(1.898)
+        assert got_tgt.metadata["grading"]["charges_inr"] == pytest.approx(10.88)
+        assert got_tgt.metadata["grading"]["net_pnl_inr"] == pytest.approx(378.92)
+        assert got_tgt.metadata["grading"]["net_r"] == pytest.approx(1.8946)
 
         got_both = await repo.get_signal_by_id("s-both")
         assert got_both is not None and got_both.graded_outcome == GradedOutcome.STOP_LOSS_HIT

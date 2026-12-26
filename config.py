@@ -7,6 +7,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, time
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 
@@ -83,6 +84,19 @@ def _parse_time(environ: Mapping[str, str], key: str, default: time) -> time:
         raise ConfigurationError(f"Invalid time value for {key}; expected HH:MM.") from exc
 
 
+def _parse_decimal(environ: Mapping[str, str], key: str, default: Decimal) -> Decimal:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise ConfigurationError(f"Invalid decimal value for {key}.") from exc
+    if not value.is_finite():
+        raise ConfigurationError(f"{key} must be a finite number.")
+    return value
+
+
 def _parse_bool(environ: Mapping[str, str], key: str, default: bool) -> bool:
     raw = environ.get(key)
     if raw is None or not raw.strip():
@@ -135,9 +149,24 @@ class Settings:
     intraday_end: time = time(14, 45)
     intraday_squareoff_time: time = time(15, 15)
     intraday_slippage_bps_per_side: float = 5.0
-    intraday_charges_bps_round_trip: float = 10.0
+    intraday_charges_bps_round_trip: float = 10.0  # deprecated; superseded by charges_* fields below
+    intraday_min_net_profit_inr: Decimal = Decimal("0")
     midday_start: time = time(11, 30)
     midday_end: time = time(13, 30)
+
+    # Zerodha charges schedule (percentages as percent points, e.g. 0.025 == 0.025%)
+    charges_equity_brokerage_pct: Decimal = Decimal("0.03")
+    charges_equity_brokerage_cap_inr: Decimal = Decimal("20")
+    charges_equity_stt_pct: Decimal = Decimal("0.025")
+    charges_equity_transaction_pct: Decimal = Decimal("0.00307")
+    charges_sebi_per_crore_inr: Decimal = Decimal("10")
+    charges_ipft_per_crore_inr: Decimal = Decimal("0.01")
+    charges_stamp_duty_pct: Decimal = Decimal("0.003")
+    charges_gst_pct: Decimal = Decimal("18")
+    charges_option_brokerage_inr: Decimal = Decimal("20")
+    charges_option_stt_pct: Decimal = Decimal("0.15")
+    charges_option_nse_transaction_pct: Decimal = Decimal("0.03553")
+    charges_option_bse_transaction_pct: Decimal = Decimal("0.0325")
 
     # Swing
     swing_score_threshold: int = 4
@@ -256,6 +285,31 @@ class Settings:
             or self.intraday_charges_bps_round_trip < 0.0
         ):
             raise ConfigurationError("intraday_charges_bps_round_trip must be a non-negative finite number.")
+        for dec_field in (
+            "intraday_min_net_profit_inr",
+            "charges_equity_brokerage_pct",
+            "charges_equity_brokerage_cap_inr",
+            "charges_equity_stt_pct",
+            "charges_equity_transaction_pct",
+            "charges_sebi_per_crore_inr",
+            "charges_ipft_per_crore_inr",
+            "charges_stamp_duty_pct",
+            "charges_gst_pct",
+            "charges_option_brokerage_inr",
+            "charges_option_stt_pct",
+            "charges_option_nse_transaction_pct",
+            "charges_option_bse_transaction_pct",
+        ):
+            raw_dec = getattr(self, dec_field)
+            if isinstance(raw_dec, bool) or not isinstance(raw_dec, (Decimal, int, float, str)):
+                raise ConfigurationError(f"{dec_field} must be a non-negative finite Decimal.")
+            try:
+                dec_val = raw_dec if isinstance(raw_dec, Decimal) else Decimal(str(raw_dec))
+            except InvalidOperation as exc:
+                raise ConfigurationError(f"Invalid decimal value for {dec_field}.") from exc
+            if not dec_val.is_finite() or dec_val < Decimal("0"):
+                raise ConfigurationError(f"{dec_field} must be a non-negative finite Decimal.")
+            object.__setattr__(self, dec_field, dec_val)
         if self.midday_start >= self.midday_end:
             raise ConfigurationError("midday_start must be earlier than midday_end.")
         if self.stream_start_time >= self.market_open:
@@ -398,8 +452,22 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         intraday_squareoff_time=_parse_time(env, "INTRADAY_SQUAREOFF_TIME", time(15, 15)),
         intraday_slippage_bps_per_side=_parse_float(env, "INTRADAY_SLIPPAGE_BPS_PER_SIDE", 5.0),
         intraday_charges_bps_round_trip=_parse_float(env, "INTRADAY_CHARGES_BPS_ROUND_TRIP", 10.0),
+        intraday_min_net_profit_inr=_parse_decimal(env, "INTRADAY_MIN_NET_PROFIT_INR", Decimal("0")),
         midday_start=_parse_time(env, "MIDDAY_START", time(11, 30)),
         midday_end=_parse_time(env, "MIDDAY_END", time(13, 30)),
+        # Zerodha charges schedule
+        charges_equity_brokerage_pct=_parse_decimal(env, "CHARGES_EQUITY_BROKERAGE_PCT", Decimal("0.03")),
+        charges_equity_brokerage_cap_inr=_parse_decimal(env, "CHARGES_EQUITY_BROKERAGE_CAP_INR", Decimal("20")),
+        charges_equity_stt_pct=_parse_decimal(env, "CHARGES_EQUITY_STT_PCT", Decimal("0.025")),
+        charges_equity_transaction_pct=_parse_decimal(env, "CHARGES_EQUITY_TRANSACTION_PCT", Decimal("0.00307")),
+        charges_sebi_per_crore_inr=_parse_decimal(env, "CHARGES_SEBI_PER_CRORE_INR", Decimal("10")),
+        charges_ipft_per_crore_inr=_parse_decimal(env, "CHARGES_IPFT_PER_CRORE_INR", Decimal("0.01")),
+        charges_stamp_duty_pct=_parse_decimal(env, "CHARGES_STAMP_DUTY_PCT", Decimal("0.003")),
+        charges_gst_pct=_parse_decimal(env, "CHARGES_GST_PCT", Decimal("18")),
+        charges_option_brokerage_inr=_parse_decimal(env, "CHARGES_OPTION_BROKERAGE_INR", Decimal("20")),
+        charges_option_stt_pct=_parse_decimal(env, "CHARGES_OPTION_STT_PCT", Decimal("0.15")),
+        charges_option_nse_transaction_pct=_parse_decimal(env, "CHARGES_OPTION_NSE_TRANSACTION_PCT", Decimal("0.03553")),
+        charges_option_bse_transaction_pct=_parse_decimal(env, "CHARGES_OPTION_BSE_TRANSACTION_PCT", Decimal("0.0325")),
         # Swing
         swing_score_threshold=_parse_int(env, "SWING_SCORE_THRESHOLD", 4),
         swing_atr_multiplier=_parse_float(env, "SWING_ATR_MULTIPLIER", 1.5),

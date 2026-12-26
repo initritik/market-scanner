@@ -32,6 +32,7 @@ from jobs.premarket import (
 from jobs.recovery import run_startup_recovery
 from jobs.scheduler import ScannerScheduler
 from risk.portfolio import PortfolioRiskManager
+from risk.ranking import build_top_opportunities_report
 from scanners.fno import FNOScanner
 from scanners.intraday import IntradayScanner
 from scanners.swing import SwingScanner
@@ -449,6 +450,8 @@ async def build_application(settings: Settings) -> ApplicationContext:
         repository,
         risk_manager,
         status_provider=lambda: dict(runtime_state),
+        price_provider=aggregator.get_latest_price,
+        trading_day_provider=_today,
     )
 
     # 6. Decoupled bounded queues for Stage 2 (eval) and Stage 3 (Telegram alerts).
@@ -1494,6 +1497,22 @@ async def build_application(settings: Settings) -> ApplicationContext:
             on_crash_alert_sent=_record_crash_alert,
         )
 
+    async def _top_opportunities_job() -> dict[str, Any]:
+        if shutting_down:
+            return {"has_new_signals": False, "items": []}
+        now_dt = to_ist(scheduler._clock())
+        report = await build_top_opportunities_report(
+            trading_day=now_dt.date(),
+            now_dt=now_dt,
+            settings=settings,
+            repository=repository,
+            price_provider=aggregator.get_latest_price,
+            only_if_new=True,
+        )
+        if report["has_new_signals"] and report["items"]:
+            await telegram_bot.send_top_opportunities(report)
+        return report
+
     scheduler = ScannerScheduler(
         settings,
         database,
@@ -1507,6 +1526,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         swing_scan_job=_swing_scan_job,
         readiness_check_job=_readiness_check_job,
         backup_job=_daily_backup_job,
+        top_opportunities_job=_top_opportunities_job,
         intraday_candle_handler=_intraday_candle_handler,
         grader=grader,
         telegram_bot=telegram_bot,
