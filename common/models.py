@@ -250,6 +250,7 @@ class Tick:
     ask_price: float | None = None
     bid_qty: int | None = None
     ask_qty: int | None = None
+    received_at: datetime | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str("instrument_key", self.instrument_key)
@@ -266,6 +267,8 @@ class Tick:
         _validate_int("volume_delta", self.volume_delta, minimum=0, allow_none=True)
         _validate_int("bid_qty", self.bid_qty, minimum=0, allow_none=True)
         _validate_int("ask_qty", self.ask_qty, minimum=0, allow_none=True)
+        if self.received_at is not None:
+            _validate_aware_datetime("received_at", self.received_at)
 
 
 @dataclass(frozen=True, slots=True)

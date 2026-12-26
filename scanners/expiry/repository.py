@@ -447,6 +447,7 @@ class ExpiryRepository:
         allowed = {
             "status",
             "realized_pnl",
+            "basket_json",
             "last_status_sent_at",
             "last_immediate_key",
             "closed_at",
@@ -458,6 +459,8 @@ class ExpiryRepository:
                 raise DataValidationError(f"Disallowed expiry_positions column: {k}")
             if isinstance(v, datetime):
                 v = v.isoformat()
+            elif k == "basket_json" and not isinstance(v, str):
+                v = _dumps(v)
             cols.append(f"{k} = ?")
             vals.append(v)
         if not cols:

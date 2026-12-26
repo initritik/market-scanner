@@ -1004,6 +1004,13 @@ class ScannerTelegramBot:
         if not selected:
             await query.answer("Toggle at least one leg first.", show_alert=True)
             return ConversationHandler.END
+        planned_by_no = {int(l["leg_number"]): l for l in (rec.get("legs") or [])}
+        hedge_err = self._expiry_manager.validate_hedge_coverage(
+            [planned_by_no[n] for n in sorted(selected) if n in planned_by_no]
+        )
+        if hedge_err is not None:
+            await query.answer(hedge_err, show_alert=True)
+            return ConversationHandler.END
 
         assert context.user_data is not None
         context.user_data[_PENDING_EXPIRY_REC_KEY] = rec_id
@@ -1061,20 +1068,32 @@ class ScannerTelegramBot:
             await self._safe_reply(update, "Expiry module not enabled.")
             return
         args = context.args or []
-        if len(args) != 3:
-            await self._safe_reply(update, "Usage: <code>/expiry_add &lt;leg&gt; &lt;price&gt; &lt;lots&gt;</code>")
+        if len(args) == 3:
+            idx_sym, leg_arg, price_arg, lots_arg = None, args[0], args[1], args[2]
+        elif len(args) == 4:
+            idx_sym, leg_arg, price_arg, lots_arg = args[0], args[1], args[2], args[3]
+        else:
+            await self._safe_reply(
+                update,
+                "Usage: <code>/expiry_add [NIFTY|SENSEX] &lt;leg&gt; &lt;price&gt; &lt;lots&gt;</code>",
+            )
             return
         try:
             leg = await self._expiry_manager.add_lots(
-                int(args[0]), float(args[1]), int(args[2]), now_dt=to_ist(self._clock())
+                int(leg_arg),
+                float(price_arg),
+                int(lots_arg),
+                index_symbol=idx_sym,
+                now_dt=to_ist(self._clock()),
             )
         except (ValueError, DataValidationError) as exc:
             await self._safe_reply(update, f"Could not add lots: {html.escape(str(exc))}")
             return
+        min_tgt_str = f"₹{float(leg.min_target_price):,.2f}" if leg.min_target_price is not None else "basket-level"
         await self._safe_reply(
             update,
             f"✅ Updated L{leg.leg_number} {html.escape(leg.trading_symbol)}: "
-            f"{leg.taken_lots} lot(s) @ avg ₹{leg.entry_price:,.2f} (MinTgt ₹{float(leg.min_target_price or 0):,.2f}).",
+            f"{leg.taken_lots} lot(s) @ avg ₹{leg.entry_price:,.2f} (MinTgt {min_tgt_str}).",
         )
 
     async def _cmd_expiry_exit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1084,23 +1103,35 @@ class ScannerTelegramBot:
             await self._safe_reply(update, "Expiry module not enabled.")
             return
         args = context.args or []
-        if len(args) != 2:
-            await self._safe_reply(update, "Usage: <code>/expiry_exit &lt;leg&gt; &lt;price&gt;</code>")
+        if len(args) == 2:
+            idx_sym, leg_arg, price_arg = None, args[0], args[1]
+        elif len(args) == 3:
+            idx_sym, leg_arg, price_arg = args[0], args[1], args[2]
+        else:
+            await self._safe_reply(
+                update,
+                "Usage: <code>/expiry_exit [NIFTY|SENSEX] &lt;leg&gt; &lt;price&gt;</code>",
+            )
             return
         try:
             res = await self._expiry_manager.exit_leg(
-                int(args[0]), float(args[1]), now_dt=to_ist(self._clock())
+                int(leg_arg),
+                float(price_arg),
+                index_symbol=idx_sym,
+                now_dt=to_ist(self._clock()),
             )
         except (ValueError, DataValidationError) as exc:
             await self._safe_reply(update, f"Could not exit leg: {html.escape(str(exc))}")
             return
         closed_note = " (position closed)" if res["position_closed"] else ""
-        await self._safe_reply(
-            update,
+        msg = (
             f"✅ Closed L{res['leg_number']} <b>{html.escape(res['trading_symbol'])}</b>{closed_note}\n"
             f"Gross P&amp;L: ₹{res['gross_pnl']:,.2f} | Charges: ₹{res['total_charges']:,.2f} | "
-            f"<b>Net P&amp;L: ₹{res['net_pnl']:,.2f}</b>",
+            f"<b>Net P&amp;L: ₹{res['net_pnl']:,.2f}</b>"
         )
+        if res.get("naked_short_warning"):
+            msg += f"\n\n🚨 <b>{html.escape(str(res['naked_short_warning']))}</b>"
+        await self._safe_reply(update, msg)
 
     async def _cmd_expiry_stop(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update):

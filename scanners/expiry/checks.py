@@ -310,6 +310,126 @@ def _find_nearest_snapshot(
     return best
 
 
+def _project_leg_price(price: float, delta: float, gamma: float, ds: float) -> float:
+    """Project an option leg price for spot move ``ds`` using delta/gamma (clamped >= 0)."""
+    return max(0.0, price + delta * ds + 0.5 * gamma * ds * ds)
+
+
+def compute_spread_basket_economics(
+    *,
+    buy_strike: float,
+    sell_strike: float,
+    buy_entry: float,
+    sell_entry: float,
+    buy_delta: float,
+    sell_delta: float,
+    buy_gamma: float,
+    sell_gamma: float,
+    direction: Direction,
+    quantity: int,
+    exchange: str,
+    spot: float,
+    implied_move: float | None,
+    leg_stop_pct: float,
+    rates: ChargesRates,
+) -> dict[str, Any]:
+    """Compute consistent same-direction delta/gamma basket stop/target/min-target for a vertical debit spread."""
+    width = abs(sell_strike - buy_strike)
+    debit = max(0.05, buy_entry - sell_entry)
+    sign = 1.0 if direction == Direction.BULLISH else -1.0
+    max_move = float(implied_move) if (implied_move is not None and implied_move > 0) else max(1.0, spot * 0.01)
+
+    def _spread_legs_at(ds: float) -> tuple[float, float, float]:
+        b_proj = _project_leg_price(buy_entry, buy_delta, buy_gamma, ds)
+        s_proj = _project_leg_price(sell_entry, sell_delta, sell_gamma, ds)
+        raw_diff = b_proj - s_proj
+        if raw_diff > width:
+            # Cap strictly at vertical spread width keeping short leg coherent.
+            b_proj = s_proj + width
+            diff = width
+        elif raw_diff < 0.0:
+            b_proj = s_proj
+            diff = 0.0
+        else:
+            diff = raw_diff
+        return b_proj, s_proj, diff
+
+    # Favorable move: 75% of implied remaining move (or 1% spot fallback); both legs move in the same direction.
+    ds_fav = sign * max_move * 0.75
+    b_tgt_raw, s_tgt_raw, tgt_val_raw = _spread_legs_at(ds_fav)
+    tgt_val = min(width, max(debit, _round_tick(tgt_val_raw, up=False)))
+    s_tgt = max(0.0, _round_tick(s_tgt_raw, up=False))
+    b_tgt = min(s_tgt + width, max(0.0, _round_tick(s_tgt + tgt_val, up=False)))
+    tgt_val = min(width, max(0.0, b_tgt - s_tgt))
+
+    # Unfavorable move: walk opposite direction until spread drops to (1 - leg_stop_pct) of debit (bounded by max_move).
+    desired_stop_val = max(0.05, debit * (1.0 - leg_stop_pct))
+    steps = 40
+    ds_adv = -sign * max_move
+    b_stop_raw, s_stop_raw, stop_val_raw = _spread_legs_at(ds_adv)
+    for step in range(1, steps + 1):
+        cand_ds = -sign * max_move * (step / steps)
+        cb, cs, cv = _spread_legs_at(cand_ds)
+        if cv <= desired_stop_val:
+            ds_adv, b_stop_raw, s_stop_raw, stop_val_raw = cand_ds, cb, cs, cv
+            break
+    stop_val = min(debit - 0.05, max(0.0, _round_tick(stop_val_raw, up=False))) if debit > 0.05 else 0.0
+    s_stop = max(0.0, _round_tick(s_stop_raw, up=False))
+    b_stop = max(0.0, _round_tick(s_stop + stop_val, up=False))
+    stop_val = max(0.0, b_stop - s_stop)
+
+    target_bd = calculate_option_basket_charges(
+        [
+            OptionLegRoundTrip("BUY", buy_entry, b_tgt, quantity, exchange=exchange),
+            OptionLegRoundTrip("SELL", sell_entry, s_tgt, quantity, exchange=exchange),
+        ],
+        rates=rates,
+    )
+    stop_bd = calculate_option_basket_charges(
+        [
+            OptionLegRoundTrip("BUY", buy_entry, b_stop, quantity, exchange=exchange),
+            OptionLegRoundTrip("SELL", sell_entry, s_stop, quantity, exchange=exchange),
+        ],
+        rates=rates,
+    )
+
+    # Hard cap: net profit at target can NEVER exceed (width - debit) * qty - charges.
+    raw_net_profit_tgt = float(target_bd.net_pnl)
+    hard_cap_profit = (width - debit) * quantity - float(target_bd.total_charges)
+    net_profit_target = round(min(raw_net_profit_tgt, hard_cap_profit), 2)
+    stop_loss_inr = round(max(0.0, float(-stop_bd.net_pnl)), 2)
+
+    # Basket minimum target (no-loss net value per share after ALL charges on both legs).
+    min_tgt_val = _round_tick(debit, up=True)
+    for _ in range(4000):
+        cand_b = sell_entry + min_tgt_val
+        cand_bd = calculate_option_basket_charges(
+            [
+                OptionLegRoundTrip("BUY", buy_entry, cand_b, quantity, exchange=exchange),
+                OptionLegRoundTrip("SELL", sell_entry, sell_entry, quantity, exchange=exchange),
+            ],
+            rates=rates,
+        )
+        if cand_bd.net_pnl >= Decimal("0") or min_tgt_val >= width:
+            break
+        min_tgt_val = round(min_tgt_val + 0.05, 2)
+
+    return {
+        "is_multi_leg": True,
+        "spread_width": round(width, 2),
+        "entry_net_debit": round(debit, 2),
+        "basket_stop_value": round(stop_val, 2),
+        "basket_min_target_value": round(min(width, min_tgt_val), 2),
+        "basket_target_value": round(tgt_val, 2),
+        "net_profit_at_target": net_profit_target,
+        "target_charges": round(float(target_bd.total_charges), 2),
+        "stop_loss_inr": stop_loss_inr,
+        "stop_charges": round(float(stop_bd.total_charges), 2),
+        "assumed_target_spot_move": round(ds_fav, 2),
+        "assumed_stop_spot_move": round(ds_adv, 2),
+    }
+
+
 def _select_candidate_legs(
     option_chain: Sequence[dict[str, Any]],
     *,
@@ -361,8 +481,6 @@ def _select_candidate_legs(
         key=lambda o: abs(abs(float(o["option_greeks"]["delta"])) - 0.50),
     )
     primary_strike = float(primary["strike_price"])
-    primary_ask = float(primary["market_data"]["ask_price"])
-    primary_bid = float(primary["market_data"]["bid_price"])
 
     # Optionally pair with an OTM short hedge to form a defined-risk debit spread (BUY hedge listed first!).
     if direction == Direction.BULLISH:
@@ -395,7 +513,6 @@ def _select_candidate_legs(
     if max_loss_1lot is None or max_loss_1lot <= 0:
         return None, [], {"reason": "invalid_max_loss"}
 
-    # Include round-trip charges in max-loss estimate for 1 lot.
     leg_rt_1lot = [
         OptionLegRoundTrip(
             side_at_entry=side,
@@ -423,29 +540,30 @@ def _select_candidate_legs(
 
     # Order BUY hedge legs first!
     ordered_raw = sorted(chosen_raw, key=lambda pair: (0 if pair[0] == "BUY" else 1, float(pair[1]["strike_price"])))
+    is_multi_leg = len(ordered_raw) >= 2
     leg_plans: list[ExpiryLegPlan] = []
     qty = lots * lot_size
 
-    target_move_multiplier = settings.expiry_min_net_rr + 0.3  # ensures target clears min_net_rr after charges
+    target_move_multiplier = settings.expiry_min_net_rr + 0.3
     for idx, (side, opt) in enumerate(ordered_raw, start=1):
         md = opt["market_data"]
         gk = opt["option_greeks"]
         bid = float(md["bid_price"])
         ask = float(md["ask_price"])
         ref = ask if side == "BUY" else bid
-        stop_dist = max(0.05, ref * settings.expiry_leg_stop_pct)
-        if side == "BUY":
+        if is_multi_leg:
+            # Spreads use BASKET-level stop/target/min-target only (never per-leg!).
+            stop_price = None
+            target_price = None
+            min_tgt = None
+            leg_max_loss = 0.0
+        else:
+            stop_dist = max(0.05, ref * settings.expiry_leg_stop_pct)
             stop_price = max(0.05, _round_tick(ref - stop_dist, up=False))
             target_price = _round_tick(ref + stop_dist * target_move_multiplier, up=True)
-            leg_max_loss = (ref - stop_price) * qty
-            if len(ordered_raw) == 1:
-                leg_max_loss = ref * qty
-        else:
-            stop_price = _round_tick(ref + stop_dist, up=True)
-            target_price = max(0.05, _round_tick(ref - stop_dist * target_move_multiplier, up=False))
-            leg_max_loss = max(0.0, (stop_price - ref) * qty)
+            leg_max_loss = ref * qty
+            min_tgt = calculate_option_min_target(side, ref, qty, exchange=exchange, rates=rates)
 
-        min_tgt = calculate_option_min_target(side, ref, qty, exchange=exchange, rates=rates)
         leg_plans.append(
             ExpiryLegPlan(
                 leg_number=idx,
@@ -478,73 +596,85 @@ def _select_candidate_legs(
             )
         )
 
-    # Basket projected economics using risk/charges.py (exact NSE/BSE option schedule).
-    target_bd = calculate_option_basket_charges(
-        [
-            OptionLegRoundTrip(
-                side_at_entry=lp.side,
-                entry_price=lp.reference_price,
-                exit_price=lp.target_price,
-                quantity=qty,
-                exchange=exchange,
-            )
-            for lp in leg_plans
-        ],
-        rates=rates,
-    )
-    stop_bd = calculate_option_basket_charges(
-        [
-            OptionLegRoundTrip(
-                side_at_entry=lp.side,
-                entry_price=lp.reference_price,
-                exit_price=lp.stop_price,
-                quantity=qty,
-                exchange=exchange,
-            )
-            for lp in leg_plans
-        ],
-        rates=rates,
-    )
-    total_entry_charges = float(target_bd.total_charges)
     spread_cost = sum(
         ((lp.ask_price - lp.bid_price) * qty)
         for lp in leg_plans
         if lp.ask_price is not None and lp.bid_price is not None
     )
-    if len(leg_plans) == 1:
-        net_debit = leg_plans[0].reference_price
-        per_unit_cost = (total_entry_charges / qty) + ((spread_cost / qty) * 0.5)
-        breakeven_spot = (
-            (leg_plans[0].strike_price + net_debit + per_unit_cost)
-            if direction == Direction.BULLISH
-            else (leg_plans[0].strike_price - net_debit - per_unit_cost)
-        )
-        max_loss_inr = float(round(max_loss_1lot * lots + float(stop_bd.total_charges), 2))
-    else:
+
+    if is_multi_leg:
         buy_leg = next(lp for lp in leg_plans if lp.side == "BUY")
         sell_leg = next(lp for lp in leg_plans if lp.side == "SELL")
-        net_debit = max(0.05, buy_leg.reference_price - sell_leg.reference_price)
+        econ = compute_spread_basket_economics(
+            buy_strike=buy_leg.strike_price,
+            sell_strike=sell_leg.strike_price,
+            buy_entry=buy_leg.reference_price,
+            sell_entry=sell_leg.reference_price,
+            buy_delta=buy_leg.delta if buy_leg.delta is not None else (0.5 if direction == Direction.BULLISH else -0.5),
+            sell_delta=sell_leg.delta if sell_leg.delta is not None else (0.25 if direction == Direction.BULLISH else -0.25),
+            buy_gamma=buy_leg.gamma if buy_leg.gamma is not None else 0.0,
+            sell_gamma=sell_leg.gamma if sell_leg.gamma is not None else 0.0,
+            direction=direction,
+            quantity=qty,
+            exchange=exchange,
+            spot=spot,
+            implied_move=implied_move,
+            leg_stop_pct=settings.expiry_leg_stop_pct,
+            rates=rates,
+        )
+        net_debit = econ["entry_net_debit"]
+        total_entry_charges = econ["target_charges"]
         per_unit_cost = (total_entry_charges / qty) + ((spread_cost / qty) * 0.5)
         breakeven_spot = (
             (buy_leg.strike_price + net_debit + per_unit_cost)
             if direction == Direction.BULLISH
             else (buy_leg.strike_price - net_debit - per_unit_cost)
         )
+        net_profit_target = econ["net_profit_at_target"]
+        stop_loss_inr = econ["stop_loss_inr"]
+        max_loss_inr = float(round(max_loss_1lot * lots + econ["stop_charges"], 2))
+        extra_basket = econ
+    else:
+        lp0 = leg_plans[0]
+        assert lp0.target_price is not None and lp0.stop_price is not None
+        target_bd = calculate_option_basket_charges(
+            [OptionLegRoundTrip(lp0.side, lp0.reference_price, lp0.target_price, qty, exchange=exchange)],
+            rates=rates,
+        )
+        stop_bd = calculate_option_basket_charges(
+            [OptionLegRoundTrip(lp0.side, lp0.reference_price, lp0.stop_price, qty, exchange=exchange)],
+            rates=rates,
+        )
+        net_debit = lp0.reference_price
+        total_entry_charges = float(target_bd.total_charges)
+        per_unit_cost = (total_entry_charges / qty) + ((spread_cost / qty) * 0.5)
+        breakeven_spot = (
+            (lp0.strike_price + net_debit + per_unit_cost)
+            if direction == Direction.BULLISH
+            else (lp0.strike_price - net_debit - per_unit_cost)
+        )
+        net_profit_target = float(round(float(target_bd.net_pnl), 2))
+        stop_loss_inr = float(round(max(0.0, float(-stop_bd.net_pnl)), 2))
         max_loss_inr = float(round(max_loss_1lot * lots + float(stop_bd.total_charges), 2))
+        extra_basket = {
+            "is_multi_leg": False,
+            "entry_net_debit": round(net_debit, 2),
+            "basket_stop_value": lp0.stop_price,
+            "basket_min_target_value": lp0.min_target_price,
+            "basket_target_value": lp0.target_price,
+            "target_charges": round(total_entry_charges, 2),
+            "stop_loss_inr": stop_loss_inr,
+        }
 
-    # For debit spread or single long, net profit at target & stop-out net loss give net R:R.
-    net_profit_target = float(round(float(target_bd.net_pnl), 2))
-    stop_loss_inr = float(round(max(0.0, float(-stop_bd.net_pnl)), 2))
     net_rr = (net_profit_target / stop_loss_inr) if stop_loss_inr > 0 else 0.0
     move_needed = abs(breakeven_spot - spot)
 
-    # Cap displayed max_loss at worst of stop-loss or defined-risk expiration max loss.
     basket_summary: dict[str, Any] = {
+        **extra_basket,
         "lots": lots,
         "lot_size": lot_size,
         "quantity": qty,
         "net_profit_at_target": net_profit_target,
-        "target_charges": round(float(target_bd.total_charges), 2),
         "stop_loss_inr": stop_loss_inr,
         "max_loss_inr": max_loss_inr,
         "net_rr": round(net_rr, 2),

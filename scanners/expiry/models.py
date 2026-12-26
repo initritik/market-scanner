@@ -54,10 +54,10 @@ class ExpiryLegPlan:
     limit_price_low: float
     limit_price_high: float
     reference_price: float
-    stop_price: float
-    min_target_price: float
-    target_price: float
-    max_loss_inr: float
+    stop_price: float | None = None
+    min_target_price: float | None = None
+    target_price: float | None = None
+    max_loss_inr: float = 0.0
     delta: float | None = None
     iv: float | None = None
     gamma: float | None = None
@@ -137,6 +137,7 @@ class ExpiryVerdictResult:
     immediate: bool
     exit_order: list[dict[str, Any]] = field(default_factory=list)
     updated_stops: dict[int, float] = field(default_factory=dict)
+    updated_basket_stop: float | None = None
     rule_index: int = 7
 
 

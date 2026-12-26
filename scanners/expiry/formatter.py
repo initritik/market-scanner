@@ -97,6 +97,11 @@ def format_expiry_recommendation(rec: Mapping[str, Any]) -> str:
         )
         lines.append("")
 
+    missing_data = rec.get("missing_data") or inputs.get("missing_data") or []
+    if missing_data:
+        lines.append(f"⚠️ <b>Missing data:</b> {_esc(', '.join(str(m) for m in missing_data))}")
+        lines.append("")
+
     lines.append("<b>Checks:</b>")
     for chk in rec.get("checks") or []:
         icon = "✅" if chk.get("passed") else "❌"
@@ -109,12 +114,27 @@ def format_expiry_recommendation(rec: Mapping[str, Any]) -> str:
         lines.append(f"<b>Strategy:</b> {_esc(rec.get('strategy_name'))} ({_esc(rec.get('direction'))})")
         lines.append("<b>Legs (place BUY hedge legs first):</b>")
         for leg in legs:
+            if basket.get("is_multi_leg"):
+                lines.append(
+                    f"{int(leg['leg_number'])}. <b>{_esc(leg['side'])}</b> {_esc(leg['trading_symbol'])} | "
+                    f"{int(leg['lots'])} lot(s) (lot {int(leg['lot_size'])}) | "
+                    f"Limit {_fmt_num(leg.get('limit_price_low'))}-{_fmt_num(leg.get('limit_price_high'))} | "
+                    f"SL/Tgt: basket-level"
+                )
+            else:
+                lines.append(
+                    f"{int(leg['leg_number'])}. <b>{_esc(leg['side'])}</b> {_esc(leg['trading_symbol'])} | "
+                    f"{int(leg['lots'])} lot(s) (lot {int(leg['lot_size'])}) | "
+                    f"Limit {_fmt_num(leg.get('limit_price_low'))}-{_fmt_num(leg.get('limit_price_high'))} | "
+                    f"SL {_fmt_num(leg.get('stop_price'))} | MinTgt {_fmt_num(leg.get('min_target_price'))} | "
+                    f"Tgt {_fmt_num(leg.get('target_price'))} | MaxLoss {_fmt_inr(leg.get('max_loss_inr'))}"
+                )
+        if basket.get("is_multi_leg"):
             lines.append(
-                f"{int(leg['leg_number'])}. <b>{_esc(leg['side'])}</b> {_esc(leg['trading_symbol'])} | "
-                f"{int(leg['lots'])} lot(s) (lot {int(leg['lot_size'])}) | "
-                f"Limit {_fmt_num(leg.get('limit_price_low'))}-{_fmt_num(leg.get('limit_price_high'))} | "
-                f"SL {_fmt_num(leg.get('stop_price'))} | MinTgt {_fmt_num(leg.get('min_target_price'))} | "
-                f"Tgt {_fmt_num(leg.get('target_price'))} | MaxLoss {_fmt_inr(leg.get('max_loss_inr'))}"
+                f"<b>Basket Stop:</b> {_fmt_num(basket.get('basket_stop_value'))} | "
+                f"<b>Basket Minimum Target:</b> {_fmt_num(basket.get('basket_min_target_value'))} | "
+                f"<b>Basket Target:</b> {_fmt_num(basket.get('basket_target_value'))} "
+                f"(net debit {_fmt_num(basket.get('entry_net_debit'))}, width {_fmt_num(basket.get('spread_width'))})"
             )
         lines.extend(
             [
@@ -161,15 +181,34 @@ def format_expiry_status(snapshot: Mapping[str, Any]) -> str:
         "",
     ]
 
+    is_multi_leg = bool(snapshot.get("is_multi_leg"))
+    if is_multi_leg:
+        lines.append(
+            f"Basket Value: {_fmt_num(snapshot.get('basket_net_value'))} | "
+            f"Basket Stop: {_fmt_num(snapshot.get('basket_stop_value'))} | "
+            f"Basket Minimum Target: {_fmt_num(snapshot.get('basket_min_target_value'))} | "
+            f"Basket Target: {_fmt_num(snapshot.get('basket_target_value'))}"
+        )
+        lines.append("")
+
     for leg in snapshot.get("legs") or []:
         price_note = f" ({_esc(leg.get('price_source'))})" if leg.get("price_source") else ""
-        lines.append(
-            f"L{int(leg['leg_number'])}. <b>{_esc(leg['exit_action'])}</b> {_esc(leg['trading_symbol'])} "
-            f"({int(leg['taken_lots'])}/{int(leg['planned_lots'])} lots) | "
-            f"Entry {_fmt_num(leg.get('entry_price'))} | Now {_fmt_num(leg.get('executable_price'))}{price_note} | "
-            f"SL {_fmt_num(leg.get('stop_price'))} | MinTgt {_fmt_num(leg.get('min_target_price'))} | "
-            f"Net P&amp;L {_fmt_inr(leg.get('net_pnl_now'))}"
-        )
+        if is_multi_leg:
+            lines.append(
+                f"L{int(leg['leg_number'])}. <b>{_esc(leg['exit_action'])}</b> {_esc(leg['trading_symbol'])} "
+                f"({int(leg['taken_lots'])}/{int(leg['planned_lots'])} lots) | "
+                f"Entry {_fmt_num(leg.get('entry_price'))} | Now {_fmt_num(leg.get('executable_price'))}{price_note} | "
+                f"SL/Tgt: basket-level | "
+                f"Net P&amp;L {_fmt_inr(leg.get('net_pnl_now'))}"
+            )
+        else:
+            lines.append(
+                f"L{int(leg['leg_number'])}. <b>{_esc(leg['exit_action'])}</b> {_esc(leg['trading_symbol'])} "
+                f"({int(leg['taken_lots'])}/{int(leg['planned_lots'])} lots) | "
+                f"Entry {_fmt_num(leg.get('entry_price'))} | Now {_fmt_num(leg.get('executable_price'))}{price_note} | "
+                f"SL {_fmt_num(leg.get('stop_price'))} | MinTgt {_fmt_num(leg.get('min_target_price'))} | "
+                f"Net P&amp;L {_fmt_inr(leg.get('net_pnl_now'))}"
+            )
 
     exit_order = snapshot.get("exit_order") or []
     if exit_order:

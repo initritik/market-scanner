@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 from collections.abc import Awaitable, Callable
@@ -411,7 +412,7 @@ class StreamManager:
             await asyncio.to_thread(self._streamer.subscribe, added, _FULL_MODE)
 
     async def unsubscribe_instruments(self, instrument_keys: list[str]) -> None:
-        """Remove keys from subscriptions and unsubscribe if currently connected."""
+        """Release active-trade keys without ever removing base stream subscriptions."""
         target = [
             key.strip()
             for key in dict.fromkeys(instrument_keys)
@@ -420,13 +421,15 @@ class StreamManager:
         if not target:
             return
 
-        present = [k for k in target if k in self._required_keys]
         self._active_trade_keys.difference_update(target)
-        self._base_keys.difference_update(target)
-        self._required_keys.difference_update(target)
+        # Never remove keys that belong to the base stream subscription set (e.g. NIFTY 50).
+        removable = [
+            k for k in target if k in self._required_keys and k not in self._base_keys
+        ]
+        self._required_keys.difference_update(removable)
 
-        if present and self._connected and self._streamer is not None:
-            await asyncio.to_thread(self._streamer.unsubscribe, present)
+        if removable and self._connected and self._streamer is not None:
+            await asyncio.to_thread(self._streamer.unsubscribe, removable)
 
     def is_connected(self) -> bool:
         """Return True when the WebSocket session is currently open."""
@@ -529,13 +532,15 @@ class StreamManager:
                 ticks = normalize_feed_message(payload)
                 if not ticks:
                     continue
-                self._last_tick_ts = self._clock()
+                recv_ts = self._clock()
+                self._last_tick_ts = recv_ts
                 self._feed_stale = False
                 self._stale_warning_sent = False
 
                 emitted_candles: list[Candle] = []
                 for tick in ticks:
-                    emitted_candles.extend(self._aggregator.process_tick(tick))
+                    stamped = tick if tick.received_at is not None else dataclasses.replace(tick, received_at=recv_ts)
+                    emitted_candles.extend(self._aggregator.process_tick(stamped))
 
                 self._dispatch_candles_nonblocking(emitted_candles)
                 continue

@@ -94,6 +94,7 @@ class _InstrumentState:
 
     bars_1m: deque[Candle]
     bars_15m: deque[Candle]
+    full_session_1m: dict[datetime, Candle] = field(default_factory=dict)
     latest_price: float | None = None
     latest_atp: float | None = None
     latest_oi: int | None = None
@@ -101,6 +102,8 @@ class _InstrumentState:
     latest_ask_price: float | None = None
     latest_bid_qty: int | None = None
     latest_ask_qty: int | None = None
+    book_updated_at: datetime | None = None
+    received_at: datetime | None = None
     previous_close: float | None = None
     last_timestamp: datetime | None = None
     last_vtt: int | None = None
@@ -134,6 +137,11 @@ class CandleAggregator:
         self._market_open = market_open
         self._market_close = market_close
         self._states: dict[str, _InstrumentState] = {}
+        self._full_session_1m_keys: set[str] = set()
+
+    def enable_full_session_1m(self, instrument_key: str) -> None:
+        """Retain full-session 1m candles for ``instrument_key`` (used by expiring indices)."""
+        self._full_session_1m_keys.add(instrument_key)
 
     def _get_or_create_state(self, instrument_key: str) -> _InstrumentState:
         state = self._states.get(instrument_key)
@@ -155,6 +163,8 @@ class CandleAggregator:
             return
         candle = bar.to_candle()
         state.bars_1m.append(candle)
+        if candle.instrument_key in self._full_session_1m_keys:
+            state.full_session_1m[candle.timestamp] = candle
         cum_vol = (
             bar.vtt_close
             if (bar.vtt_close is not None and not state.vtt_reset_seen)
@@ -226,6 +236,18 @@ class CandleAggregator:
         if state.last_timestamp is not None and ts_ist < state.last_timestamp:
             return emitted
 
+        # Always update top-of-book fields & arrival timestamps even on duplicate-ltt ticks.
+        recv_ts = to_ist(tick.received_at) if tick.received_at is not None else None
+        has_book_fields = any(
+            v is not None for v in (tick.bid_price, tick.ask_price, tick.bid_qty, tick.ask_qty)
+        )
+        book_changed = (
+            (tick.bid_price is not None and tick.bid_price != state.latest_bid_price)
+            or (tick.ask_price is not None and tick.ask_price != state.latest_ask_price)
+            or (tick.bid_qty is not None and tick.bid_qty != state.latest_bid_qty)
+            or (tick.ask_qty is not None and tick.ask_qty != state.latest_ask_qty)
+        )
+
         # New trading session: finalize prior session bars and reset session-scoped state.
         if state.last_trade_date is not None and tick_date > state.last_trade_date:
             self._finalize_1m(state, emitted)
@@ -237,7 +259,14 @@ class CandleAggregator:
             state.cum_vol_1m.clear()
             state.opening_range = None
             state.latest_oi = None
+            state.latest_bid_price = None
+            state.latest_ask_price = None
+            state.latest_bid_qty = None
+            state.latest_ask_qty = None
+            state.book_updated_at = None
+            state.received_at = None
             state.previous_close = None
+            state.full_session_1m.clear()
 
         # Pre-open ticks (< market_open) must never enter bars or opening range.
         # Record pre-open vtt separately so 09:15 volume delta stays accurate without false resets.
@@ -248,6 +277,20 @@ class CandleAggregator:
             if tick.vtt is not None:
                 state.preopen_vtt = tick.vtt
             return emitted
+
+        # Update book & received_at BEFORE the duplicate-ltt early return (never alters candles/volume).
+        if tick.bid_price is not None:
+            state.latest_bid_price = tick.bid_price
+        if tick.ask_price is not None:
+            state.latest_ask_price = tick.ask_price
+        if tick.bid_qty is not None:
+            state.latest_bid_qty = tick.bid_qty
+        if tick.ask_qty is not None:
+            state.latest_ask_qty = tick.ask_qty
+        if recv_ts is not None:
+            state.received_at = recv_ts
+        if has_book_fields and (book_changed or state.book_updated_at is None or recv_ts is not None):
+            state.book_updated_at = recv_ts or ts_ist
 
         # Determine volume_delta from cumulative vtt differences.
         volume_delta = 0
@@ -301,14 +344,6 @@ class CandleAggregator:
             state.latest_oi = tick.oi
         if tick.previous_close is not None:
             state.previous_close = tick.previous_close
-        if tick.bid_price is not None:
-            state.latest_bid_price = tick.bid_price
-        if tick.ask_price is not None:
-            state.latest_ask_price = tick.ask_price
-        if tick.bid_qty is not None:
-            state.latest_bid_qty = tick.bid_qty
-        if tick.ask_qty is not None:
-            state.latest_ask_qty = tick.ask_qty
         state.last_timestamp = ts_ist
         state.last_trade_date = tick_date
 
@@ -454,6 +489,10 @@ class CandleAggregator:
         state.bars_1m.clear()
         for ts in sorted(merged_bars)[-self._max_1m_bars :]:
             state.bars_1m.append(merged_bars[ts])
+        if instrument_key in self._full_session_1m_keys:
+            merged_full = dict(ordered_map := {b.timestamp: b for b in ordered})
+            merged_full.update(state.full_session_1m)
+            state.full_session_1m = merged_full
 
         # Merge cumulative volumes preserving live entries.
         merged_cum: dict[datetime, int] = dict(seeded_cum_vol)
@@ -522,6 +561,8 @@ class CandleAggregator:
             "ask_price": state.latest_ask_price,
             "bid_qty": state.latest_bid_qty,
             "ask_qty": state.latest_ask_qty,
+            "book_updated_at": state.book_updated_at,
+            "received_at": state.received_at,
             "timestamp": state.last_timestamp,
             "trade_date": state.last_trade_date,
         }
@@ -549,6 +590,19 @@ class CandleAggregator:
             return []
         bars = list(state.bars_1m)
         return bars[-limit:]
+
+    def get_session_1m(self, instrument_key: str, *, trading_day: date | None = None) -> list[Candle]:
+        """Return full-session completed 1m candles for keys enabled via ``enable_full_session_1m``."""
+        state = self._states.get(instrument_key)
+        if state is None:
+            return []
+        if state.full_session_1m:
+            bars = [state.full_session_1m[ts] for ts in sorted(state.full_session_1m)]
+        else:
+            bars = list(state.bars_1m)
+        if trading_day is not None:
+            bars = [b for b in bars if to_ist(b.timestamp).date() == trading_day]
+        return bars
 
     def get_cumulative_volume(
         self,

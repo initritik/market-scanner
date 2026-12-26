@@ -642,9 +642,10 @@ def test_all_seven_verdict_rules_and_exit_order_and_trail() -> None:
     assert [x["action"] for x in r1.exit_order] == ["BUY BACK", "SELL"]  # Short before hedge!
 
     # Rule 2: Stop hit / trade or daily max loss -> EXIT NOW
+    # Single-leg uses leg-level stop; multi-leg spread uses basket-level stop (short leg ordered first!).
     r2_stop = evaluate_expiry_verdict(
         now_ist_dt=dt_mid,
-        legs=[_leg_state(1, exec_price=69.0, stop=70.0), sell_leg],
+        legs=[_leg_state(1, exec_price=69.0, stop=70.0)],
         basket_net_pnl=-500.0,
         realized_pnl_today=0.0,
         basket_target_net_profit=1000.0,
@@ -652,7 +653,19 @@ def test_all_seven_verdict_rules_and_exit_order_and_trail() -> None:
         daily_max_loss_inr=5000.0,
     )
     assert r2_stop.rule_index == 2 and r2_stop.verdict == ExpiryVerdict.EXIT_NOW and r2_stop.immediate is True
-    assert r2_stop.exit_order[0]["side"] == "SELL"  # short leg first
+
+    r2_spread_stop = evaluate_expiry_verdict(
+        now_ist_dt=dt_mid,
+        legs=[_leg_state(1, exec_price=75.0), sell_leg],
+        basket_net_pnl=-500.0,
+        realized_pnl_today=0.0,
+        basket_target_net_profit=1000.0,
+        trade_max_loss_inr=2000.0,
+        daily_max_loss_inr=5000.0,
+        basket_stop_value=42.0,
+    )
+    assert r2_spread_stop.rule_index == 2 and r2_spread_stop.verdict == ExpiryVerdict.EXIT_NOW
+    assert r2_spread_stop.exit_order[0]["side"] == "SELL"  # short leg first
 
     r2_daily = evaluate_expiry_verdict(
         now_ist_dt=dt_mid,
@@ -910,7 +923,8 @@ async def test_take_flow_commands_valid_until_and_restart_recovery(tmp_path: Pat
         expected_bd = calculate_option_round_trip_charges("BUY", 122.75, 130.0, 50, exchange="NSE")
         assert f"₹{float(round_inr(expected_bd.net_pnl)):,.2f}" in exit_text
         assert "Net P&amp;L:" in exit_text
-        assert set(stream.unsubscribed) == {NIFTY_INDEX_KEY, rec["legs"][0]["instrument_key"]}
+        assert set(stream.unsubscribed) == {rec["legs"][0]["instrument_key"]}
+        assert NIFTY_INDEX_KEY not in stream.unsubscribed
         # Confirm expiry loss/PnL NEVER touches PortfolioRiskManager's daily loss lock!
         assert await risk_mgr.is_daily_loss_locked() is False
 
