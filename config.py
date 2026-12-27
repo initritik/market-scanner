@@ -170,6 +170,8 @@ class Settings:
     intraday_max_chase_r: float = 0.3
     intraday_entry_valid_minutes: int = 10
     intraday_max_breakout_age_minutes: int = 5
+    intraday_max_signals_per_day: int = 5
+    intraday_max_signals_per_sector_direction: int = 2
     intraday_grading_retry_days: int = 5
     sector_fallback_to_benchmark: bool = True
     intraday_rvol_lookback_sessions: int = 10
@@ -435,6 +437,10 @@ class Settings:
             raise ConfigurationError("intraday_entry_valid_minutes must be greater than zero.")
         if self.intraday_max_breakout_age_minutes < 0:
             raise ConfigurationError("intraday_max_breakout_age_minutes cannot be negative.")
+        if self.intraday_max_signals_per_day < 1:
+            raise ConfigurationError("intraday_max_signals_per_day must be greater than zero.")
+        if self.intraday_max_signals_per_sector_direction < 1:
+            raise ConfigurationError("intraday_max_signals_per_sector_direction must be greater than zero.")
         if self.intraday_grading_retry_days < 1:
             raise ConfigurationError("intraday_grading_retry_days must be greater than zero.")
         if self.intraday_rvol_lookback_sessions < 1:
@@ -643,6 +649,8 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         intraday_max_chase_r=_parse_float(env, "INTRADAY_MAX_CHASE_R", 0.3),
         intraday_entry_valid_minutes=_parse_int(env, "INTRADAY_ENTRY_VALID_MINUTES", 10),
         intraday_max_breakout_age_minutes=_parse_int(env, "INTRADAY_MAX_BREAKOUT_AGE_MINUTES", 5),
+        intraday_max_signals_per_day=_parse_int(env, "INTRADAY_MAX_SIGNALS_PER_DAY", 5),
+        intraday_max_signals_per_sector_direction=_parse_int(env, "INTRADAY_MAX_SIGNALS_PER_SECTOR_DIRECTION", 2),
         intraday_grading_retry_days=_parse_int(env, "INTRADAY_GRADING_RETRY_DAYS", 5),
         sector_fallback_to_benchmark=_parse_bool(env, "SECTOR_FALLBACK_TO_BENCHMARK", True),
         intraday_rvol_lookback_sessions=_parse_int(env, "INTRADAY_RVOL_LOOKBACK_SESSIONS", 10),

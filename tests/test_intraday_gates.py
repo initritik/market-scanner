@@ -741,3 +741,122 @@ async def test_day_cache_skips_incomplete_baselines_and_clears_after_premarket(
             await ctx._stop_workers()
         await ctx.upstox_client.close()
         await ctx.database.close()
+
+
+@pytest.mark.asyncio
+async def test_phase3_caps_reject_log_candidates_and_allow_opposite_direction(tmp_path: Path) -> None:
+    from common.models import Section, Signal
+
+    db = Database(tmp_path / "caps.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    settings = _settings(INTRADAY_MAX_SIGNALS_PER_DAY="4", INTRADAY_MAX_SIGNALS_PER_SECTOR_DIRECTION="2")
+    scanner = IntradayScanner(settings, repo, PortfolioRiskManager(repo, settings, trading_day_provider=lambda: _DAY))
+    t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+    t0925 = datetime(2026, 12, 21, 9, 25, tzinfo=IST)
+    bull_bl = {"orh": 104.0, "orl": 99.0, "pdh": 105.0, "pdl": 98.0, "cumulative_volume": 6000.0, "tod_rvol_baseline_volume": 3000.0}
+    bull_idx = {"ltp": 24100.0, "open": 24000.0, "previous_close": 24000.0}
+    bull_sec = {"ltp": 52200.0, "open": 52000.0, "previous_close": 52000.0}
+    bull_fut = {"ltp": 107.0, "previous_close": 105.0, "oi": 105_000, "previous_oi": 100_000}
+
+    try:
+        # Swing signal on same day must NEVER count toward Intraday caps.
+        swing_sig = Signal(
+            id="sw-1", timestamp=t0934, trading_day=_DAY, section=Section.SWING,
+            symbol="SWINGCO", instrument_key="NSE_EQ|SWINGCO", direction=Direction.BULLISH,
+            timeframe="1d", score=5, entry_price=100.0, stop_loss=95.0, target_1=110.0, suggested_qty=10,
+            metadata={"nifty_sector_name": "Nifty Bank"},
+        )
+        await repo.insert_signal_if_new(swing_sig)
+
+        async def _eval_bull(sym: str, sector: str, skips: list[str], bar_ts: datetime = t0934):
+            inst = Instrument(f"NSE_EQ|{sym}", "NSE_EQ", "EQ", "NSE", sym, sym, lot_size=1, tick_size=0.05, sector=sector)
+            bar = Candle(inst.instrument_key, bar_ts, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9)
+            low = Candle(inst.instrument_key, t0925, "1m", 104.2, 104.5, 104.0, 104.2, 300)
+            return await scanner.evaluate_completed_candle(
+                inst, bar, bull_bl, bull_idx, bull_sec, bull_fut,
+                recent_1m_bars=[low, bar], current_price=105.2, today_open=104.0, on_skip=skips.append,
+            )
+
+        async def _eval_bear(sym: str, sector: str, skips: list[str]):
+            inst = Instrument(f"NSE_EQ|{sym}", "NSE_EQ", "EQ", "NSE", sym, sym, lot_size=1, tick_size=0.05, sector=sector)
+            bar = Candle(inst.instrument_key, t0934, "1m", 98.2, 98.4, 97.5, 97.8, 500, vwap=98.2)
+            high = Candle(inst.instrument_key, t0925, "1m", 98.5, 98.8, 98.0, 98.5, 300)
+            return await scanner.evaluate_completed_candle(
+                inst, bar, bull_bl,
+                {"ltp": 23900.0, "open": 24000.0, "previous_close": 24000.0},
+                {"ltp": 51800.0, "open": 52000.0, "previous_close": 52000.0},
+                {"ltp": 96.0, "previous_close": 98.0, "oi": 105_000, "previous_oi": 100_000},
+                recent_1m_bars=[high, bar], current_price=97.8, today_open=99.0, on_skip=skips.append,
+            )
+
+        skips: list[str] = []
+        # 2 Nifty Bank BULLISH allowed; 3rd rejected by sector_direction_cap and logged in intraday_candidates.
+        assert await _eval_bull("BANK1", "Nifty Bank", skips) is not None
+        assert await _eval_bull("BANK2", "Nifty Bank", skips) is not None
+        assert await _eval_bull("BANK3", "nifty bank", skips) is None  # case-insensitive
+        assert skips == ["sector_direction_cap"]
+
+        # Duplicate retry of BANK1 on the next minute logs duplicate_alert and does NOT consume another slot or emit skip.
+        assert await _eval_bull("BANK1", "Nifty Bank", skips, bar_ts=t0934 + timedelta(minutes=1)) is None
+        assert skips == ["sector_direction_cap"]
+
+        # Opposite direction (Nifty Bank BEARISH) is ALLOWED (total intraday = 3/4).
+        assert await _eval_bear("BANKBEAR", "Nifty Bank", skips) is not None
+        # Another sector reaches daily cap (total intraday = 4/4).
+        assert await _eval_bull("IT1", "Nifty IT", skips) is not None
+        # 5th signal (new sector) rejected by daily_signal_cap and logged in intraday_candidates.
+        assert await _eval_bull("AUTO1", "Nifty Auto", skips) is None
+        assert skips == ["sector_direction_cap", "daily_signal_cap"]
+
+        intra_sigs = await repo.get_signals(_DAY, section=Section.INTRADAY.value)
+        assert [s.symbol for s in intra_sigs] == ["BANK1", "BANK2", "BANKBEAR", "IT1"]
+
+        cands = await repo.get_intraday_candidates(start_day=_DAY, end_day=_DAY)
+        by_sym_skip = {(c["symbol"], c["skip_reason"]) for c in cands if not c["alerted"]}
+        assert ("BANK3", "sector_direction_cap") in by_sym_skip
+        assert ("AUTO1", "daily_signal_cap") in by_sym_skip
+        assert ("BANK1", "duplicate_alert") in by_sym_skip
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase3_atomic_caps_under_concurrency(tmp_path: Path) -> None:
+    import asyncio
+
+    from common.models import Section, Signal
+
+    db = Database(tmp_path / "caps_atomic.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    t0935 = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+    try:
+        sectors = ["Nifty Bank", "Nifty Bank", "Nifty Bank", "Nifty Bank", "Nifty IT", "Nifty IT", "Nifty IT", "Nifty Auto"]
+        sigs = [
+            Signal(
+                id=f"conc-{i}", timestamp=t0935, trading_day=_DAY, section=Section.INTRADAY,
+                symbol=f"C{i}", instrument_key=f"NSE_EQ|C{i}", direction=Direction.BULLISH,
+                timeframe="1m", score=5, entry_price=100.0, stop_loss=98.0, target_1=104.0, suggested_qty=10,
+                metadata={"alert_key": f"2026-12-21:INTRADAY:C{i}", "nifty_sector_name": sec},
+            )
+            for i, sec in enumerate(sectors)
+        ]
+        results = await asyncio.gather(
+            *(
+                repo.insert_intraday_signal_if_allowed(s, max_per_day=5, max_per_sector_direction=2)
+                for s in sigs
+            )
+        )
+        inserted = [sig for sig, reason in results if sig is not None and reason is None]
+        rejected_reasons = [reason for sig, reason in results if sig is None]
+        assert len(inserted) == 5
+        assert len(rejected_reasons) == 3
+        assert set(rejected_reasons).issubset({"daily_signal_cap", "sector_direction_cap"})
+
+        bank_count = sum(1 for s in inserted if s.metadata["nifty_sector_name"] == "Nifty Bank")
+        it_count = sum(1 for s in inserted if s.metadata["nifty_sector_name"] == "Nifty IT")
+        assert bank_count <= 2
+        assert it_count <= 2
+    finally:
+        await db.close()

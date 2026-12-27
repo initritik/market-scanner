@@ -49,9 +49,32 @@ def _sig(
     direction: Direction = Direction.BULLISH,
     score: int = 4,
     rvol: float | None = 2.0,
+    gates_passed: int = 0,
+    gates_total: int | None = None,
+    relative_strength: float | None = None,
     status: SignalStatus = SignalStatus.GENERATED,
     current_price: float | None = None,
 ) -> Signal:
+    meta: dict[str, object] = {
+        "rvol": rvol,
+        "current_price": entry if current_price is None else current_price,
+    }
+    total = gates_passed if gates_total is None else gates_total
+    if total > 0:
+        gates_map: dict[str, dict[str, object]] = {}
+        start_idx = 0
+        if relative_strength is not None:
+            gates_map["RELATIVE_STRENGTH"] = {
+                "passed": True,
+                "value": relative_strength,
+                "reason": "ok",
+            }
+            start_idx = 1
+        for i in range(start_idx, total):
+            gates_map[f"G{i}"] = {"passed": i < gates_passed, "value": i, "reason": "ok" if i < gates_passed else "fail"}
+        meta["gates"] = gates_map
+    elif relative_strength is not None:
+        meta["relative_strength"] = relative_strength
     return Signal(
         id=sig_id,
         timestamp=datetime(2026, 12, 21, 9, 35, tzinfo=IST),
@@ -67,60 +90,93 @@ def _sig(
         target_1=target,
         suggested_qty=qty,
         status=status,
-        metadata={
-            "rvol": rvol,
-            "current_price": entry if current_price is None else current_price,
-        },
+        metadata=meta,
     )
 
 
-def test_rank_filters_invalid_sorts_by_net_profit_ties_score_rvol_and_caps_at_3() -> None:
+def test_rank_filters_invalid_sorts_by_quality_and_caps_at_3() -> None:
     settings = _settings()
-    # Wider stop (2%) gets full Rs 1000 risk -> ~Rs 1917 net profit at 1:2 target
-    wide = _sig("s-wide", "WIDE", 1000.0, 980.0, 1040.0, 50, score=4, rvol=1.6)
-    # Tighter stop (0.5%) capped at Rs 1,00,000 position (100 shares) -> Rs 500 risk -> ~Rs 917 net profit
-    tight = _sig("s-tight", "TIGHT", 1000.0, 995.0, 1010.0, 100, score=5, rvol=3.5)
-    # Tie on net profit with wide: higher |score| wins (bearish -5 beats bullish +4)
-    wide_tie_score = _sig(
-        "s-tie-score", "TIESCORE", 1000.0, 1020.0, 960.0, 50, direction=Direction.BEARISH, score=-5, rvol=1.5
+    # Tighter stop (lower net profit at target!) MUST STILL rank #1 because |score|=5 > 4!
+    score5_tight = _sig(
+        "s-score5", "TIGHT5", 1000.0, 995.0, 1010.0, 100,
+        score=5, gates_passed=3, gates_total=5, rvol=1.5, relative_strength=0.4,
     )
-    # Tie on net profit AND |score| with wide: higher RVOL wins
-    wide_tie_rvol = _sig("s-tie-rvol", "TIEREVOL", 1000.0, 980.0, 1040.0, 50, score=4, rvol=2.9)
+    # Same |score|=5 (bearish -5), more gates passed (4 vs 3) -> ranks ABOVE score5_tight!
+    score5_more_gates = _sig(
+        "s-gates", "GATES5", 1000.0, 1005.0, 990.0, 100,
+        direction=Direction.BEARISH, score=-5, gates_passed=4, gates_total=5, rvol=1.5, relative_strength=-0.6,
+    )
+    # Same |score|=5, same gates passed=4, higher RVOL (3.2 vs 1.5) -> #1!
+    score5_rvol = _sig(
+        "s-rvol", "RVOL5", 1000.0, 1020.0, 960.0, 50,
+        direction=Direction.BEARISH, score=-5, gates_passed=4, gates_total=5, rvol=3.2, relative_strength=-0.4,
+    )
+    # Tie-breaker #4: relative strength (direction-aligned: bearish -1.8 beats -0.4, bullish +1.5 beats +0.5, missing last)
+    rs_bear_strong = _sig(
+        "s-rs-bs", "RS_BEAR_STRONG", 1000.0, 1020.0, 960.0, 50,
+        direction=Direction.BEARISH, score=-4, gates_passed=3, gates_total=4, rvol=2.0, relative_strength=-1.8,
+    )
+    rs_bull_strong = _sig(
+        "s-rs-ls", "RS_BULL_STRONG", 1000.0, 980.0, 1040.0, 50,
+        direction=Direction.BULLISH, score=4, gates_passed=3, gates_total=4, rvol=2.0, relative_strength=1.5,
+    )
+    rs_bull_weak = _sig(
+        "s-rs-lw", "RS_BULL_WEAK", 1000.0, 980.0, 1040.0, 50,
+        direction=Direction.BULLISH, score=4, gates_passed=3, gates_total=4, rvol=2.0, relative_strength=0.5,
+    )
+    rs_missing = _sig(
+        "s-rs-na", "RS_MISSING", 1000.0, 980.0, 1040.0, 50,
+        direction=Direction.BULLISH, score=4, gates_passed=3, gates_total=4, rvol=2.0, relative_strength=None,
+    )
     # Invalid signals (must be excluded):
-    past_stop = _sig("s-sl", "PASTSL", 1000.0, 980.0, 1040.0, 50)
-    past_tgt = _sig("s-tgt", "PASTTGT", 1000.0, 980.0, 1040.0, 50)
-    chased = _sig("s-ch", "CHASED", 1000.0, 980.0, 1040.0, 50)  # 0.3R = 1006; 1007 is > 0.3R
-    ignored = _sig("s-ig", "IGNORED", 1000.0, 980.0, 1040.0, 50, status=SignalStatus.IGNORED)
+    past_stop = _sig("s-sl", "PASTSL", 1000.0, 980.0, 1040.0, 50, score=5)
+    past_tgt = _sig("s-tgt", "PASTTGT", 1000.0, 980.0, 1040.0, 50, score=5)
+    chased = _sig("s-ch", "CHASED", 1000.0, 980.0, 1040.0, 50, score=5)  # 0.3R = 1006; 1007 is > 0.3R
+    ignored = _sig("s-ig", "IGNORED", 1000.0, 980.0, 1040.0, 50, score=5, status=SignalStatus.IGNORED)
 
     prices = {
-        "NSE_EQ|WIDE": 1002.0,
-        "NSE_EQ|TIGHT": 1000.5,
-        "NSE_EQ|TIESCORE": 998.0,
-        "NSE_EQ|TIEREVOL": 1001.0,
+        "NSE_EQ|TIGHT5": 1000.5,
+        "NSE_EQ|GATES5": 999.5,
+        "NSE_EQ|RVOL5": 998.0,
+        "NSE_EQ|RS_BEAR_STRONG": 998.0,
+        "NSE_EQ|RS_BULL_STRONG": 1001.0,
+        "NSE_EQ|RS_BULL_WEAK": 1001.0,
+        "NSE_EQ|RS_MISSING": 1001.0,
         "NSE_EQ|PASTSL": 980.0,
         "NSE_EQ|PASTTGT": 1040.0,
         "NSE_EQ|CHASED": 1007.0,
         "NSE_EQ|IGNORED": 1001.0,
     }
-    ranked = rank_top_opportunities(
-        [tight, wide, wide_tie_rvol, wide_tie_score, past_stop, past_tgt, chased, ignored],
+    ranked_top3 = rank_top_opportunities(
+        [score5_tight, score5_more_gates, score5_rvol, past_stop, past_tgt, chased, ignored],
         settings=settings,
         price_provider=prices.get,
         limit=3,
     )
-    assert len(ranked) == 3
-    # TIESCORE (bearish STT on 1000 vs bullish on 1040 slightly higher net profit + score 5) is #1;
-    # TIEREVOL beats WIDE on RVOL tie-break; TIGHT drops to #4 (excluded by limit=3).
-    assert [r["symbol"] for r in ranked] == ["TIESCORE", "TIEREVOL", "WIDE"]
-    assert ranked[0]["stop_pct"] == pytest.approx(2.0)
-    assert ranked[0]["target_distance_pct"] == pytest.approx(4.0)
-    assert ranked[0]["net_profit_at_target"] > ranked[1]["net_profit_at_target"]
+    assert [r["symbol"] for r in ranked_top3] == ["RVOL5", "GATES5", "TIGHT5"]
+    assert ranked_top3[0]["gates_passed"] == 4
+    assert ranked_top3[2]["gates_passed"] == 3
 
-    # Confirm rendered message avoids "best" / "most likely" and shows stop % & target dist %
-    msg = format_top_opportunities({"trading_day": _DAY.isoformat(), "items": ranked})
+    # Note: RS tie-break also verifies bearish -1.8 beats bullish +1.5 which beats +0.5 which beats missing.
+    ranked_rs = rank_top_opportunities(
+        [rs_missing, rs_bull_weak, rs_bull_strong, rs_bear_strong],
+        settings=settings,
+        price_provider=prices.get,
+        limit=10,
+    )
+    assert [r["symbol"] for r in ranked_rs] == [
+        "RS_BEAR_STRONG",
+        "RS_BULL_STRONG",
+        "RS_BULL_WEAK",
+        "RS_MISSING",
+    ]
+
+    # Confirm rendered message avoids "best" / "most likely" and reflects new sort order & gates.
+    msg = format_top_opportunities({"trading_day": _DAY.isoformat(), "items": ranked_top3})
     assert "best" not in msg.lower()
     assert "most likely" not in msg.lower()
-    assert "2.00%" in msg and "4.00%" in msg
+    assert "Gates: 4/5" in msg
+    assert "Sorted by |score|, gates passed, RVOL, relative strength" in msg
 
 
 def test_historical_stats_gate_at_100_triggered_signals() -> None:

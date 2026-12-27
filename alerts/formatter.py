@@ -404,6 +404,37 @@ def format_intraday_alert(
         ]
     )
 
+    gates = meta.get("gates")
+    if isinstance(gates, dict) and gates:
+        passed_gates = [
+            _esc(name)
+            for name, info in gates.items()
+            if isinstance(info, dict) and info.get("passed") is True
+        ]
+        failed_gates = [
+            _esc(name)
+            for name, info in gates.items()
+            if isinstance(info, dict) and info.get("passed") is False
+        ]
+        missing_gates = [
+            _esc(name)
+            for name, info in gates.items()
+            if not isinstance(info, dict) or info.get("passed") is None
+        ]
+        lines.append("")
+        lines.append(
+            f"<b>Gates Passed ({len(passed_gates)}):</b> "
+            + (", ".join(passed_gates) if passed_gates else "None")
+        )
+        lines.append(
+            f"<b>Gates Failed ({len(failed_gates)}):</b> "
+            + (", ".join(failed_gates) if failed_gates else "None")
+        )
+        if missing_gates:
+            lines.append(
+                f"<i>Gates N/A ({len(missing_gates)}):</i> " + ", ".join(missing_gates)
+            )
+
     if isinstance(sector_conc, dict) and sector_conc.get("warning") and sector_conc.get("message"):
         lines.extend(["", f"⚠️ {_esc(sector_conc['message'])}"])
 
@@ -439,9 +470,11 @@ def format_top_opportunities(report: dict[str, Any]) -> str:
         net_rr = item.get("net_rr")
         rr_str = f"1:{float(net_rr):.2f}" if _is_finite(net_rr) else _UNAVAILABLE
         price_note = " (alert price)" if item.get("price_source") == "alert" else ""
+        gates_total = int(item.get("gates_total") or 0)
+        gates_part = f" | Gates: {int(item.get('gates_passed') or 0)}/{gates_total}" if gates_total > 0 else ""
         lines.append(
             f"<b>{idx}. {_esc(item.get('symbol'))} ({_esc(item.get('direction'))})</b> | "
-            f"Score: {_fmt_score(item.get('score'))} | RVOL: {_fmt_num(item.get('rvol'), 2, 'x')}"
+            f"Score: {_fmt_score(item.get('score'))}{gates_part} | RVOL: {_fmt_num(item.get('rvol'), 2, 'x')}"
         )
         lines.append(
             f"   Price: {_fmt_inr(item.get('current_price'))}{price_note} | "
@@ -467,9 +500,7 @@ def format_top_opportunities(report: dict[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        "<i>Sorted by projected net profit at target (ties: |score|, RVOL). "
-        "With the position-value cap, stops tighter than 1% are capped by position size, "
-        "so this ranking favours wider stops whose targets are farther away. "
+        "<i>Sorted by |score|, gates passed, RVOL, relative strength (direction-aligned). "
         "Projected figures exclude slippage. Manual execution on Kite; no order has been placed.</i>"
     )
     return _clamp_for_single_message("\n".join(lines))

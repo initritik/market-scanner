@@ -666,6 +666,113 @@ class ScannerRepository:
                 return None, False
             raise
 
+    @staticmethod
+    def _extract_signal_sector(metadata: Mapping[str, Any]) -> str | None:
+        raw = metadata.get("nifty_sector_name")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().casefold()
+        conc = metadata.get("sector_concentration")
+        if isinstance(conc, Mapping):
+            fallback = conc.get("sector")
+            if isinstance(fallback, str) and fallback.strip():
+                return fallback.strip().casefold()
+        return None
+
+    async def insert_intraday_signal_if_allowed(
+        self,
+        signal: Signal,
+        *,
+        max_per_day: int | None = None,
+        max_per_sector_direction: int | None = None,
+    ) -> tuple[Signal | None, str | None]:
+        """Atomically enforce duplicate key, daily cap, and sector+direction cap, then insert.
+
+        Returns ``(signal, None)`` when inserted, or ``(None, reason)`` where ``reason`` is
+        ``"duplicate_alert"``, ``"daily_signal_cap"``, or ``"sector_direction_cap"``.
+        """
+        alert_key = _build_alert_key(signal)
+        trading_day_iso = signal.trading_day.isoformat()
+        timestamp_iso = _format_aware_timestamp(signal.timestamp)
+        alert_sent_iso = _format_aware_timestamp(signal.alert_sent_at) if signal.alert_sent_at is not None else None
+        metadata_json = _serialize_json(signal.metadata, field_name="metadata")
+        sector_norm = self._extract_signal_sector(signal.metadata)
+
+        async with self._db.transaction() as conn:
+            async with conn.execute(
+                "SELECT 1 FROM signals_log WHERE alert_key = ? LIMIT 1",
+                (alert_key,),
+            ) as cursor:
+                if await cursor.fetchone() is not None:
+                    return None, "duplicate_alert"
+
+            if max_per_day is not None and max_per_day > 0:
+                async with conn.execute(
+                    "SELECT COUNT(*) FROM signals_log WHERE trading_day = ? AND section = ?",
+                    (trading_day_iso, Section.INTRADAY.value),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                if row is not None and int(row[0]) >= max_per_day:
+                    return None, "daily_signal_cap"
+
+            if (
+                max_per_sector_direction is not None
+                and max_per_sector_direction > 0
+                and sector_norm is not None
+            ):
+                async with conn.execute(
+                    """
+                    SELECT metadata_json FROM signals_log
+                    WHERE trading_day = ? AND section = ? AND direction = ?
+                    """,
+                    (trading_day_iso, Section.INTRADAY.value, signal.direction.value),
+                ) as cursor:
+                    existing_rows = await cursor.fetchall()
+                same_sector_count = 0
+                for existing in existing_rows:
+                    existing_meta = _deserialize_json_dict(existing["metadata_json"])
+                    if self._extract_signal_sector(existing_meta) == sector_norm:
+                        same_sector_count += 1
+                if same_sector_count >= max_per_sector_direction:
+                    return None, "sector_direction_cap"
+
+            try:
+                await conn.execute(
+                    """
+                    INSERT INTO signals_log (
+                        id, timestamp, trading_day, section, symbol, instrument_key,
+                        direction, score, timeframe, entry_price, stop_loss, target_1,
+                        target_2, suggested_qty, metadata_json, status, graded_outcome,
+                        alert_key, alert_sent_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        signal.id,
+                        timestamp_iso,
+                        trading_day_iso,
+                        signal.section.value,
+                        signal.symbol,
+                        signal.instrument_key,
+                        signal.direction.value,
+                        float(signal.score),
+                        signal.timeframe,
+                        signal.entry_price,
+                        signal.stop_loss,
+                        signal.target_1,
+                        signal.target_2,
+                        signal.suggested_qty,
+                        metadata_json,
+                        signal.status.value,
+                        signal.graded_outcome.value if signal.graded_outcome else None,
+                        alert_key,
+                        alert_sent_iso,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "unique constraint failed: signals_log.alert_key" in str(exc).lower():
+                    return None, "duplicate_alert"
+                raise
+            return signal, None
+
     async def update_signal_status(self, signal_id: int | str, status: str | SignalStatus) -> None:
         """Update the lifecycle status of a persisted signal without deleting history."""
         normalized_status = SignalStatus(_normalize_enum_value(status)).value

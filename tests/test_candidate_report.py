@@ -304,20 +304,29 @@ def test_candidate_report_simulates_confirm_5m_enforce_mode() -> None:
         alert_delay_seconds=3.0,
     )
     c5 = report["confirm_5m_enforce"]
-    assert c5["total_setups"] == 3
-    assert c5["matched_setups"] == 2
+    # Only ALPHA and BETA are normally alertable (GAMMA never passed all 5 core gates).
+    assert c5["total_setups"] == 2
+    assert c5["matched_setups"] == 1
     assert c5["rejected_setups"] == 1
-    assert c5["graded_setups"] == 2
-    # Normal: ALPHA loses (09:31), BETA wins (09:31), GAMMA loses (fallback first row g1 09:35).
-    assert c5["normal"]["wins"] == 1 and c5["normal"]["losses"] == 2
-    # Simulated CONFIRM_5M enforce: ALPHA wins (09:36), GAMMA wins (09:36), BETA rejected (age 11 > 9).
-    assert c5["simulated"]["wins"] == 2 and c5["simulated"]["losses"] == 0
-    # Matched normal (ALPHA + GAMMA at normal rows): both lost.
-    assert c5["matched_normal"]["wins"] == 0 and c5["matched_normal"]["losses"] == 2
+    assert c5["graded_setups"] == 1
+    # Normal (alertable only): ALPHA loses (09:31), BETA wins (09:31).
+    assert c5["normal"]["wins"] == 1 and c5["normal"]["losses"] == 1
+    # Simulated CONFIRM_5M enforce (alertable only): ALPHA wins (09:36), BETA rejected (age 11 > 9).
+    assert c5["simulated"]["wins"] == 1 and c5["simulated"]["losses"] == 0
+    # Matched normal (ALPHA at 09:31): lost.
+    assert c5["matched_normal"]["wins"] == 0 and c5["matched_normal"]["losses"] == 1
     assert c5["delta_net_r"] is not None and c5["delta_net_r"] > 0
     assert c5["timing_delta_net_r"] is not None and c5["timing_delta_net_r"] > 0
+    # GAMMA is accepted ONLY by the simulation and reported separately.
+    sim_only = c5["simulation_only"]
+    assert sim_only["setups"] == 1
+    assert sim_only["graded_setups"] == 1
+    assert sim_only["stats"]["wins"] == 1 and sim_only["stats"]["losses"] == 0
+    assert sim_only["keys"] == [{"trading_day": "2026-12-21", "symbol": "GAMMA", "direction": "BULLISH"}]
 
     text = format_candidate_report(report)
     assert "CONFIRM_5M Enforce Simulation" in text
-    assert "matched=2/3" in text
+    assert "alertable setups only" in text
+    assert "alertable_matched=1/2" in text
     assert "rejected=1" in text
+    assert "Simulation-only (not normally alertable): setups=1" in text

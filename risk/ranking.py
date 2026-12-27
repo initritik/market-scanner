@@ -185,6 +185,26 @@ def _evaluate_candidate(
     target_dist_pct = round((abs(target - entry) / entry) * 100.0, 2)
     rvol = _finite_float(signal.metadata.get("rvol"))
     score_bucket = _score_bucket_label(signal.score)
+    gates = signal.metadata.get("gates")
+    gates_passed = 0
+    gates_total = 0
+    rs_raw: float | None = None
+    if isinstance(gates, dict):
+        for info in gates.values():
+            if not isinstance(info, dict):
+                continue
+            gates_total += 1
+            if info.get("passed") is True:
+                gates_passed += 1
+        rs_entry = gates.get("RELATIVE_STRENGTH")
+        if isinstance(rs_entry, dict):
+            rs_raw = _finite_float(rs_entry.get("value"))
+    if rs_raw is None:
+        rs_raw = _finite_float(signal.metadata.get("relative_strength"))
+    if rs_raw is None:
+        rs_rank = float("-inf")
+    else:
+        rs_rank = rs_raw if signal.direction == Direction.BULLISH else -rs_raw
 
     return {
         "signal": signal,
@@ -203,7 +223,11 @@ def _evaluate_candidate(
         "net_rr": net_rr,
         "score": signal.score,
         "score_bucket": score_bucket,
+        "gates_passed": gates_passed,
+        "gates_total": gates_total,
         "rvol": rvol,
+        "relative_strength": rs_raw,
+        "relative_strength_rank": rs_rank,
         "stop_pct": stop_pct,
         "target_distance_pct": target_dist_pct,
         "position_value": round(entry * signal.suggested_qty, 2),
@@ -220,7 +244,8 @@ def rank_top_opportunities(
 ) -> list[dict[str, Any]]:
     """Filter still-valid intraday signals and return up to ``limit`` ranked entries.
 
-    Sort order: net profit at target (desc), ``abs(score)`` (desc), RVOL (desc).
+    Sort order: ``abs(score)`` (desc), gates passed (desc), RVOL (desc),
+    relative strength aligned to direction (desc).
     """
     candidates: list[dict[str, Any]] = []
     for sig in signals:
@@ -231,9 +256,10 @@ def rank_top_opportunities(
 
     candidates.sort(
         key=lambda item: (
-            item["net_profit_at_target"],
             abs(float(item["score"])),
+            int(item["gates_passed"]),
             item["rvol"] if item["rvol"] is not None else -1.0,
+            item["relative_strength_rank"],
         ),
         reverse=True,
     )

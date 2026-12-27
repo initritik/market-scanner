@@ -22,7 +22,11 @@ from risk.charges import (
 )
 from risk.portfolio import PortfolioRiskManager
 from risk.sizing import calculate_equity_quantity, calculate_target
-from scanners.intraday_gates import evaluate_quality_gates, gate_modes_from_settings
+from scanners.intraday_gates import (
+    check_relative_strength,
+    evaluate_quality_gates,
+    gate_modes_from_settings,
+)
 from storage.repositories import ScannerRepository
 
 logger = logging.getLogger(__name__)
@@ -467,6 +471,14 @@ class IntradayScanner:
         )
         candidate_gates.update(quality_gates)
 
+        _, relative_strength, _ = check_relative_strength(
+            cand_direction,
+            candle.close,
+            resolved_today_open,
+            index_state.get("ltp") if isinstance(index_state, dict) else None,
+            index_state.get("open") if isinstance(index_state, dict) else None,
+            min_diff_pct=self._settings.intraday_rs_min_pct,
+        )
         candidate_features: dict[str, Any] = {
             "orh": orh,
             "orl": orl,
@@ -507,6 +519,7 @@ class IntradayScanner:
             "stop_window_ref": stop_ref_low if cand_direction == Direction.BULLISH else stop_ref_high,
             "vwap_deviation": vwap_deviation,
             "rvol": rvol,
+            "relative_strength": relative_strength,
             "cumulative_volume": cumulative_volume,
             "tod_rvol_baseline_volume": tod_rvol_baseline,
             "futures_oi": fut_oi,
@@ -761,6 +774,7 @@ class IntradayScanner:
             "atp": atp,
             "vwap_deviation": vwap_deviation,
             "rvol": rvol,
+            "relative_strength": relative_strength,
             "cumulative_volume": cumulative_volume,
             "tod_rvol_baseline_volume": tod_rvol_baseline,
             "stop_lookback_minutes": self._settings.intraday_stop_lookback_minutes,
@@ -802,10 +816,26 @@ class IntradayScanner:
             graded_outcome=None,
         )
 
-        # Persist before returning/alerting; duplicate alert_key returns (None, False).
-        persisted, created = await self._repo.insert_signal_if_new(signal)
-        if not created:
-            await _log_candidate(alerted=False, skip_reason="duplicate_alert")
+        # Atomically enforce duplicate alert_key, daily cap, and sector+direction cap.
+        persisted, reject_reason = await self._repo.insert_intraday_signal_if_allowed(
+            signal,
+            max_per_day=self._settings.intraday_max_signals_per_day,
+            max_per_sector_direction=self._settings.intraday_max_signals_per_sector_direction,
+        )
+        if persisted is None:
+            skip_code = reject_reason or "duplicate_alert"
+            if skip_code in ("daily_signal_cap", "sector_direction_cap"):
+                logger.info(
+                    "Skipping intraday %s signal for %s: %s reached (day_cap=%d, sector_dir_cap=%d).",
+                    direction.value,
+                    symbol_upper,
+                    skip_code,
+                    self._settings.intraday_max_signals_per_day,
+                    self._settings.intraday_max_signals_per_sector_direction,
+                )
+            await _log_candidate(alerted=False, skip_reason=skip_code)
+            if on_skip is not None and skip_code != "duplicate_alert":
+                on_skip(skip_code)
             return None
         await _log_candidate(alerted=True, skip_reason=None, signal_id=persisted.id)
         return persisted

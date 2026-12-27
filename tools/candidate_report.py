@@ -218,21 +218,49 @@ def evaluate_candidates_report(
             entries.append((cand, graded_sig))
         return entries, skipped, missing
 
+    groups = _group_setups(candidates)
+    alertable_keys = {
+        key for key, rows in groups.items() if any(_passes_all_core_gates(row) for row in rows)
+    }
     graded_entries, skipped_invalid, missing_data = _grade_rows(setups)
+    alertable_normal_entries = [
+        (cand, sig) for cand, sig in graded_entries if _setup_key(cand) in alertable_keys
+    ]
+    alertable_normal_overall = build_performance_stats(
+        [sig for _, sig in alertable_normal_entries], market_open=settings.market_open
+    )["overall"]
 
     max_c5_age = settings.intraday_confirm_5m_max_breakout_age_minutes
     c5_chosen_map = _select_confirm_5m_enforce_rows(candidates, max_breakout_age_minutes=max_c5_age)
-    c5_entries, c5_skipped_invalid, c5_missing_data = _grade_rows(list(c5_chosen_map.values()))
-    c5_signals = [sig for _, sig in c5_entries]
+    shared_keys = sorted(alertable_keys & set(c5_chosen_map))
+    sim_only_keys = sorted(set(c5_chosen_map) - alertable_keys)
+    rejected_alertable_keys = sorted(alertable_keys - set(c5_chosen_map))
+
+    c5_alertable_entries, c5_skipped_invalid, c5_missing_data = _grade_rows(
+        [c5_chosen_map[k] for k in shared_keys]
+    )
+    c5_signals = [sig for _, sig in c5_alertable_entries]
     c5_overall = build_performance_stats(c5_signals, market_open=settings.market_open)["overall"]
-    matched_normal_signals = [sig for cand, sig in graded_entries if _setup_key(cand) in c5_chosen_map]
-    matched_normal_overall = build_performance_stats(matched_normal_signals, market_open=settings.market_open)["overall"]
+    shared_key_set = set(shared_keys)
+    matched_normal_signals = [
+        sig for cand, sig in alertable_normal_entries if _setup_key(cand) in shared_key_set
+    ]
+    matched_normal_overall = build_performance_stats(
+        matched_normal_signals, market_open=settings.market_open
+    )["overall"]
+
+    sim_only_entries, sim_only_skipped, sim_only_missing = _grade_rows(
+        [c5_chosen_map[k] for k in sim_only_keys]
+    )
+    sim_only_overall = build_performance_stats(
+        [sig for _, sig in sim_only_entries], market_open=settings.market_open
+    )["overall"]
 
     all_signals = [sig for _, sig in graded_entries]
     overall = build_performance_stats(all_signals, market_open=settings.market_open)["overall"]
     c5_delta_net_r: float | None = None
-    if c5_overall["expectancy_net_r"] is not None and overall["expectancy_net_r"] is not None:
-        c5_delta_net_r = round(c5_overall["expectancy_net_r"] - overall["expectancy_net_r"], 4)
+    if c5_overall["expectancy_net_r"] is not None and alertable_normal_overall["expectancy_net_r"] is not None:
+        c5_delta_net_r = round(c5_overall["expectancy_net_r"] - alertable_normal_overall["expectancy_net_r"], 4)
     c5_timing_delta_net_r: float | None = None
     if c5_overall["expectancy_net_r"] is not None and matched_normal_overall["expectancy_net_r"] is not None:
         c5_timing_delta_net_r = round(c5_overall["expectancy_net_r"] - matched_normal_overall["expectancy_net_r"], 4)
@@ -290,18 +318,29 @@ def evaluate_candidates_report(
         "by_gate": by_gate,
         "confirm_5m_enforce": {
             "max_breakout_age_minutes": max_c5_age,
-            "total_setups": len(setups),
-            "matched_setups": len(c5_chosen_map),
-            "rejected_setups": len(setups) - len(c5_chosen_map),
-            "graded_setups": len(c5_entries),
+            "total_setups": len(alertable_keys),
+            "matched_setups": len(shared_keys),
+            "rejected_setups": len(rejected_alertable_keys),
+            "graded_setups": len(c5_alertable_entries),
             "skipped_invalid": c5_skipped_invalid,
             "missing_data": c5_missing_data,
-            "normal": overall,
+            "normal": alertable_normal_overall,
             "simulated": c5_overall,
             "delta_net_r": c5_delta_net_r,
-            "delta_total_net_r": round(c5_overall["total_net_r"] - overall["total_net_r"], 4),
+            "delta_total_net_r": round(c5_overall["total_net_r"] - alertable_normal_overall["total_net_r"], 4),
             "matched_normal": matched_normal_overall,
             "timing_delta_net_r": c5_timing_delta_net_r,
+            "simulation_only": {
+                "setups": len(sim_only_keys),
+                "graded_setups": len(sim_only_entries),
+                "skipped_invalid": sim_only_skipped,
+                "missing_data": sim_only_missing,
+                "stats": sim_only_overall,
+                "keys": [
+                    {"trading_day": d.isoformat(), "symbol": sym, "direction": direc}
+                    for d, sym, direc in sim_only_keys
+                ],
+            },
         },
     }
 
@@ -423,17 +462,25 @@ def format_candidate_report(report: Mapping[str, Any]) -> str:
     if isinstance(c5, Mapping):
         d_str = f"{c5['delta_net_r']:+.4f}R" if c5.get("delta_net_r") is not None else "N/A"
         td_str = f"{c5['timing_delta_net_r']:+.4f}R" if c5.get("timing_delta_net_r") is not None else "N/A"
-        lines.append(f"CONFIRM_5M Enforce Simulation (max_age<={c5['max_breakout_age_minutes']}m):")
+        lines.append(f"CONFIRM_5M Enforce Simulation (max_age<={c5['max_breakout_age_minutes']}m, vs alertable setups only):")
         lines.append(
-            f"  matched={c5['matched_setups']}/{c5['total_setups']} "
+            f"  alertable_matched={c5['matched_setups']}/{c5['total_setups']} "
             f"rejected={c5['rejected_setups']} graded={c5['graded_setups']}"
         )
-        lines.append(f"  Normal (all setups): {_fmt_exp(c5['normal'])} totalNetR={c5['normal']['total_net_r']:+.2f}R")
+        lines.append(f"  Normal (alertable): {_fmt_exp(c5['normal'])} totalNetR={c5['normal']['total_net_r']:+.2f}R")
         lines.append(
-            f"  Simulated (enforce): {_fmt_exp(c5['simulated'])} "
+            f"  Simulated (alertable): {_fmt_exp(c5['simulated'])} "
             f"totalNetR={c5['simulated']['total_net_r']:+.2f}R delta={d_str}"
         )
         lines.append(f"  Normal (matched only): {_fmt_exp(c5['matched_normal'])} timing_delta={td_str}")
+        sim_only = c5.get("simulation_only")
+        if isinstance(sim_only, Mapping):
+            so_stats = sim_only.get("stats") or {}
+            lines.append(
+                f"  Simulation-only (not normally alertable): setups={sim_only.get('setups', 0)} "
+                f"graded={sim_only.get('graded_setups', 0)} {_fmt_exp(so_stats)} "
+                f"totalNetR={so_stats.get('total_net_r', 0.0):+.2f}R"
+            )
     return "\n".join(lines)
 
 

@@ -81,6 +81,8 @@ def test_valid_configuration_and_defaults() -> None:
     assert settings.intraday_min_stop_pct == 0.5
     assert settings.intraday_max_chase_r == 0.3
     assert settings.intraday_max_breakout_age_minutes == 5
+    assert settings.intraday_max_signals_per_day == 5
+    assert settings.intraday_max_signals_per_sector_direction == 2
     assert settings.intraday_grading_retry_days == 5
     assert settings.sector_fallback_to_benchmark is True
     assert settings.intraday_rvol_lookback_sessions == 10
@@ -244,6 +246,10 @@ def test_incorrect_timezone_rejected(bad_tz: str) -> None:
         ("INTRADAY_MIN_STOP_PCT", "100"),
         ("INTRADAY_MIN_STOP_PCT", "105"),
         ("INTRADAY_MAX_CHASE_R", "-0.1"),
+        ("INTRADAY_MAX_SIGNALS_PER_DAY", "0"),
+        ("INTRADAY_MAX_SIGNALS_PER_DAY", "-1"),
+        ("INTRADAY_MAX_SIGNALS_PER_SECTOR_DIRECTION", "0"),
+        ("INTRADAY_MAX_SIGNALS_PER_SECTOR_DIRECTION", "-2"),
         ("INTRADAY_RVOL_LOOKBACK_SESSIONS", "0"),
         ("INTRADAY_STOP_LOOKBACK_MINUTES", "0"),
         ("INTRADAY_START", "15:00"),

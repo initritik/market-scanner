@@ -448,3 +448,53 @@ def test_squareoff_summary_status_and_positions() -> None:
     assert "Feed Age: 1.2s" in status
     assert "Subscribed Instruments: 210" in status
     assert "F&amp;O Ban List: OK (2)" in status
+
+
+def test_format_intraday_alert_shows_passed_failed_and_na_gates() -> None:
+    sig = Signal(
+        id="sig-intra-gates",
+        timestamp=datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        trading_day=date(2026, 12, 21),
+        section=Section.INTRADAY,
+        symbol="TCS",
+        instrument_key="NSE_EQ|TCS",
+        direction=Direction.BULLISH,
+        timeframe="1m",
+        score=5,
+        entry_price=4000.0,
+        stop_loss=3970.0,
+        target_1=4060.0,
+        suggested_qty=25,
+        metadata={
+            "atp": 3990.0,
+            "rvol": 2.1,
+            "gates": {
+                "MARKET_TREND": {"passed": True, "value": 0.4, "reason": "ok", "mode": "shadow"},
+                "DAILY_TREND": {"passed": True, "value": {}, "reason": "ok", "mode": "shadow"},
+                "GAP": {"passed": False, "value": 1.1, "reason": "gap_too_large", "mode": "shadow"},
+                "SPREAD": {"passed": None, "value": None, "reason": "missing_bid_ask", "mode": "shadow"},
+            },
+        },
+    )
+    text = format_intraday_alert(sig)
+    assert "<b>Gates Passed (2):</b> MARKET_TREND, DAILY_TREND" in text
+    assert "<b>Gates Failed (1):</b> GAP" in text
+    assert "<i>Gates N/A (1):</i> SPREAD" in text
+
+    import dataclasses
+
+    sig_all_failed = dataclasses.replace(
+        sig,
+        id="sig-intra-gates-fail",
+        metadata={
+            "atp": 3990.0,
+            "rvol": 2.1,
+            "gates": {
+                "GAP": {"passed": False, "value": 1.1, "reason": "gap", "mode": "shadow"},
+            },
+        },
+    )
+    text_fail = format_intraday_alert(sig_all_failed)
+    assert "<b>Gates Passed (0):</b> None" in text_fail
+    assert "<b>Gates Failed (1):</b> GAP" in text_fail
+    assert "Gates N/A" not in text_fail

@@ -88,6 +88,8 @@ async def test_1500_instruments_close_together_slow_telegram_no_stale_no_drops(
             "FEED_STALE_SECONDS": "2",
             "CANDLE_CLOSE_GRACE_SECONDS": "2.0",
             "INTRADAY_MAX_ALERT_AGE_SECONDS": "60.0",
+            "INTRADAY_MAX_SIGNALS_PER_DAY": "20",
+            "INTRADAY_MAX_SIGNALS_PER_SECTOR_DIRECTION": "20",
             "STREAM_QUEUE_SIZE": "10000",
             "EVAL_QUEUE_SIZE": "10000",
             "ALERT_QUEUE_SIZE": "2000",
