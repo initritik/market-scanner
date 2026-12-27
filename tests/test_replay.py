@@ -206,5 +206,173 @@ async def test_replay_cannot_see_future_bars_and_writes_separate_db(tmp_path: Pa
     assert "LIMITS:" in formatted
     assert "ATP/VWAP" in formatted
     assert "futures_oi_buildup" in formatted
+    assert "SAMPLE TOO SMALL" in formatted
+    assert "Futures OI Availability:" in formatted
+    assert "By Month:" in formatted
+    assert "By Direction:" in formatted
+    assert "By Sector:" in formatted
     assert report_a["limits"] == list(REPLAY_LIMITS)
     assert report_a["overall_stats"]["overall"]["signals"] == 1
+    assert report_a["futures_availability"]["unavailable"] > 0
+    assert report_a["futures_availability"]["available"] == 0
+
+
+@pytest.mark.asyncio
+async def test_replay_baseline_parity_futures_oi_costs_and_metrics(tmp_path: Path) -> None:
+    live_db = tmp_path / "live_unused.db"
+    replay_db = tmp_path / "replay_fut.db"
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "DATABASE_PATH": str(live_db),
+            "INTRADAY_RVOL_LOOKBACK_SESSIONS": "1",
+            "INTRADAY_SLIPPAGE_BPS_PER_SIDE": "5.0",
+            "INTRADAY_MIN_STOP_PCT": "0.5",
+            "INTRADAY_MAX_CHASE_R": "0.3",
+        }
+    )
+
+    nifty = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+    bank = Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank")
+    eq = Instrument(
+        "NSE_EQ|HDFCBANK",
+        "NSE_EQ",
+        "EQ",
+        "NSE",
+        "HDFCBANK",
+        "HDFCBANK",
+        lot_size=1,
+        tick_size=0.05,
+        sector="Nifty Bank",
+        sector_index_key=bank.instrument_key,
+    )
+    fut = Instrument(
+        "NSE_FO|HDFCBANK_FUT",
+        "NSE_FO",
+        "FUT",
+        "NSE",
+        "HDFCBANK26DECFUT",
+        "HDFCBANK",
+        underlying_symbol="HDFCBANK",
+        underlying_key=eq.instrument_key,
+        expiry_date=date(2026, 12, 31),
+        lot_size=550,
+        tick_size=0.05,
+    )
+
+    # Provide 60 historical trading days so atr14, ema20, ema50 are all populated.
+    target_day = date(2026, 12, 21)
+    hist_days: list[date] = []
+    cur = target_day - timedelta(days=1)
+    while len(hist_days) < 60:
+        if cur.weekday() < 5:
+            hist_days.append(cur)
+        cur -= timedelta(days=1)
+    hist_days.reverse()
+    prev_day = hist_days[-1]
+
+    daily_by_key = {
+        nifty.instrument_key: [_bar_1d(nifty.instrument_key, d, 24050.0, 23950.0, 24000.0) for d in hist_days],
+        bank.instrument_key: [_bar_1d(bank.instrument_key, d, 52050.0, 51950.0, 52000.0) for d in hist_days],
+        eq.instrument_key: [
+            _bar_1d(eq.instrument_key, d, 105.0, 99.0, 102.0) for d in hist_days
+        ],
+    }
+    fut_daily = {
+        fut.instrument_key: [
+            Candle(
+                fut.instrument_key,
+                datetime(prev_day.year, prev_day.month, prev_day.day, 15, 30, tzinfo=IST),
+                "1d",
+                open=104.0,
+                high=106.0,
+                low=103.0,
+                close=105.0,
+                volume=50_000,
+                oi_close=100_000,
+            )
+        ]
+    }
+    n_prev, b_prev, e_prev = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, prev_day, breakout=False)
+    n_t, b_t, e_t = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, target_day, breakout=True, future_spike_high=112.0, future_drop_low=105.0)
+    # Keep 09:30..09:33 below PDH (105.0) so breakout happens on the heavy-volume 09:34 bar -> score +5 with futures OI.
+    e_t = [
+        _bar_1m(eq.instrument_key, bar.timestamp, 104.2, 104.8, 103.9, 104.5, bar.volume)
+        if datetime(target_day.year, target_day.month, target_day.day, 9, 30, tzinfo=IST)
+        <= bar.timestamp
+        < datetime(target_day.year, target_day.month, target_day.day, 9, 34, tzinfo=IST)
+        else bar
+        for bar in e_t
+    ]
+    fut_1m: list[Candle] = []
+    ts_cur = datetime(target_day.year, target_day.month, target_day.day, 9, 15, tzinfo=IST)
+    ts_end = datetime(target_day.year, target_day.month, target_day.day, 15, 15, tzinfo=IST)
+    while ts_cur < ts_end:
+        fut_1m.append(Candle(fut.instrument_key, ts_cur, "1m", 106.5, 107.0, 106.0, 106.8, 1000, oi_close=108_000))
+        ts_cur += timedelta(minutes=1)
+
+    report = await replay_days(
+        settings=settings,
+        replay_db_path=replay_db,
+        instruments=[nifty, bank, eq],
+        trading_days=[target_day],
+        daily_bars_by_key=daily_by_key,
+        intraday_1m_by_key={
+            nifty.instrument_key: [*n_prev, *n_t],
+            bank.instrument_key: [*b_prev, *b_t],
+            eq.instrument_key: [*e_prev, *e_t],
+        },
+        futures_instruments=[fut],
+        futures_daily_by_key=fut_daily,
+        futures_1m_by_key={fut.instrument_key: fut_1m},
+        benchmark_key=nifty.instrument_key,
+    )
+
+    assert report["futures_availability"]["available"] > 0
+    assert report["futures_availability"]["unavailable"] == 0
+
+    db = Database(replay_db)
+    await db.initialize()
+    try:
+        repo = ScannerRepository(db)
+        sigs = await repo.get_signals(target_day, section=Section.INTRADAY.value)
+        assert len(sigs) == 1
+        sig = sigs[0]
+        # Futures OI buildup contributed +1 -> score is +5 (not capped at +4).
+        assert sig.score == 5
+        assert sig.metadata["scores"]["futures_oi_buildup"] == 1
+        # Slippage and Zerodha charges applied identically to live grading.
+        grading = sig.metadata["grading"]
+        assert grading["charges_model"] == "zerodha_equity_intraday"
+        assert grading["slippage_bps_per_side"] == pytest.approx(5.0)
+        assert grading["slippage_inr"] > 0
+        assert grading["charges_inr"] > 0
+
+        # Baseline parity: atr14, ema20, ema50 stored and logged on candidate.
+        bl = await repo.get_daily_baseline(eq.instrument_key, target_day)
+        assert bl is not None
+        assert bl["atr14"] is not None
+        assert bl["ema20"] is not None
+        assert bl["ema50"] is not None
+        cands = await repo.get_intraday_candidates()
+        assert cands and cands[0]["features"]["atr14"] == pytest.approx(bl["atr14"])
+        assert cands[0]["features"]["ema20"] == pytest.approx(bl["ema20"])
+        assert cands[0]["features"]["ema50"] == pytest.approx(bl["ema50"])
+    finally:
+        await db.close()
+
+    # Check splits & metrics present in report and formatted output.
+    ov = report["overall_stats"]["overall"]
+    assert ov["sample_too_small"] is True
+    assert "expectancy_net_r" in ov
+    assert "expectancy_ci_95" in ov
+    assert "profit_factor" in ov
+    assert "max_drawdown_r" in ov
+    assert "2026-12" in report["overall_stats"]["by_month"]
+    assert "BULLISH" in report["overall_stats"]["by_direction"]
+    assert "Nifty Bank" in report["overall_stats"]["by_sector"]
+    assert "09:30" in report["overall_stats"]["by_time_bucket"]
+    assert "SAMPLE TOO SMALL" in format_replay_report(report)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -26,6 +27,9 @@ from storage.repositories import ScannerRepository
 logger = logging.getLogger(__name__)
 
 _SKIP_STATUSES = frozenset({SignalStatus.GAP_INVALIDATED, SignalStatus.INVALIDATED})
+MIN_SIGNIFICANT_SAMPLE = 100
+_DEFAULT_BOOTSTRAP_RESAMPLES = 2000
+_DEFAULT_BOOTSTRAP_SEED = 42
 
 
 def _finite_float(value: Any) -> float | None:
@@ -136,6 +140,8 @@ def _evaluate_triggered_bars(
     resolve_unresolved: bool = True,
     unresolved_resolution: str = "squared_off_at_squareoff",
     not_triggered_resolution: str = "not_triggered_at_squareoff",
+    invalidate_before_entry: bool = False,
+    entry_valid_until: datetime | None = None,
 ) -> dict[str, Any]:
     """Evaluate bars requiring entry trigger before checking stop/target.
 
@@ -143,17 +149,75 @@ def _evaluate_triggered_bars(
     when the bar opens already beyond the trigger. Conservative rule: if one bar
     touches both stop and target after entry is reached (including on the trigger
     bar), STOP_LOSS_HIT wins.
+
+    For intraday only (when ``invalidate_before_entry=True`` / ``entry_valid_until``
+    is provided):
+    - If stop trades before entry triggers: ``NOT_TRIGGERED``, ``invalidated_before_entry``.
+      On a bar touching both entry and stop, only opening at/past stop counts as
+      ``invalidated_before_entry``; otherwise conservative stop-first applies.
+    - If entry has not triggered before ``entry_valid_until``: ``NOT_TRIGGERED``,
+      ``entry_expired``.
     """
     triggered = False
     trigger_ts: str | None = None
     fill_price: float | None = None
+    valid_until_ist = to_ist(entry_valid_until) if entry_valid_until is not None else None
 
     for idx, bar in enumerate(bars, start=1):
-        bar_ts_iso = to_ist(bar.timestamp).isoformat()
+        bar_ts_ist = to_ist(bar.timestamp)
+        bar_ts_iso = bar_ts_ist.isoformat()
         if not triggered:
+            if valid_until_ist is not None and bar_ts_ist >= valid_until_ist:
+                return {
+                    "outcome": GradedOutcome.NOT_TRIGGERED,
+                    "outcome_timestamp": bar_ts_iso,
+                    "fill_price": None,
+                    "exit_price": float(bar.close),
+                    "triggered": False,
+                    "trigger_timestamp": None,
+                    "same_candle_conflict": False,
+                    "resolution": "entry_expired",
+                    "bars_evaluated": idx,
+                }
+
             entry_hit = bar.high >= entry_price if direction == Direction.BULLISH else bar.low <= entry_price
-            if not entry_hit:
+            if invalidate_before_entry:
+                if entry_hit:
+                    opened_at_or_past_stop = (
+                        bar.open <= stop_loss if direction == Direction.BULLISH else bar.open >= stop_loss
+                    )
+                    if opened_at_or_past_stop:
+                        return {
+                            "outcome": GradedOutcome.NOT_TRIGGERED,
+                            "outcome_timestamp": bar_ts_iso,
+                            "fill_price": None,
+                            "exit_price": float(bar.close),
+                            "triggered": False,
+                            "trigger_timestamp": None,
+                            "same_candle_conflict": False,
+                            "resolution": "invalidated_before_entry",
+                            "bars_evaluated": idx,
+                        }
+                else:
+                    sl_touched = (
+                        bar.low <= stop_loss if direction == Direction.BULLISH else bar.high >= stop_loss
+                    )
+                    if sl_touched:
+                        return {
+                            "outcome": GradedOutcome.NOT_TRIGGERED,
+                            "outcome_timestamp": bar_ts_iso,
+                            "fill_price": None,
+                            "exit_price": float(bar.close),
+                            "triggered": False,
+                            "trigger_timestamp": None,
+                            "same_candle_conflict": False,
+                            "resolution": "invalidated_before_entry",
+                            "bars_evaluated": idx,
+                        }
+                    continue
+            elif not entry_hit:
                 continue
+
             opening_fill = (
                 max(float(entry_price), float(bar.open))
                 if direction == Direction.BULLISH
@@ -268,9 +332,172 @@ def _evaluate_intraday_bars(
     entry_price: float,
     stop_loss: float,
     target: float,
+    *,
+    invalidate_before_entry: bool = False,
+    entry_valid_until: datetime | None = None,
 ) -> dict[str, Any]:
     """Backward-compatible wrapper for intraday 1m evaluation."""
-    return _evaluate_triggered_bars(direction, bars, entry_price, stop_loss, target)
+    return _evaluate_triggered_bars(
+        direction,
+        bars,
+        entry_price,
+        stop_loss,
+        target,
+        invalidate_before_entry=invalidate_before_entry,
+        entry_valid_until=entry_valid_until,
+    )
+
+
+def grade_intraday_signal_bars(
+    sig: Signal,
+    raw_bars: Sequence[Candle],
+    settings: Settings,
+    *,
+    charges_rates: ChargesRates | None = None,
+) -> tuple[GradedOutcome, dict[str, Any]] | None:
+    """Grade one delivered intraday signal against 1m bars using shared live rules.
+
+    Returns ``None`` when required prices, ``alert_sent_at``, or post-alert 1m bars
+    are missing. Shared by ``SignalGrader.grade_intraday_signals`` and
+    ``tools/candidate_report.py`` for exact parity.
+    """
+    if sig.alert_sent_at is None or sig.stop_loss is None or sig.target_1 is None:
+        return None
+
+    sig_day = sig.trading_day
+    squareoff_dt = datetime.combine(sig_day, settings.intraday_squareoff_time, tzinfo=IST)
+    cutoff_ts = to_ist(sig.alert_sent_at)
+    # Include the alert's own minute bar when delivered within the first 10 seconds.
+    include_first_minute = cutoff_ts.second <= 10
+    cutoff_minute = cutoff_ts.replace(second=0, microsecond=0)
+    effective_start = cutoff_minute if include_first_minute else (cutoff_minute + timedelta(minutes=1))
+    entry_valid_until = effective_start + timedelta(minutes=settings.intraday_entry_valid_minutes)
+
+    subsequent = sorted(
+        (
+            bar
+            for bar in raw_bars
+            if bar.interval == "1m"
+            and to_ist(bar.timestamp).date() == sig_day
+            and to_ist(bar.timestamp) >= effective_start
+            and to_ist(bar.timestamp) < squareoff_dt
+        ),
+        key=lambda b: b.timestamp,
+    )
+    if not subsequent:
+        return None
+
+    ev = _evaluate_triggered_bars(
+        sig.direction,
+        subsequent,
+        sig.entry_price,
+        sig.stop_loss,
+        sig.target_1,
+        invalidate_before_entry=True,
+        entry_valid_until=entry_valid_until,
+    )
+    outcome: GradedOutcome = ev["outcome"]
+    exit_price: float = ev["exit_price"]
+    fill_price: float | None = ev["fill_price"]
+    slippage_bps = settings.intraday_slippage_bps_per_side
+    rates = charges_rates if charges_rates is not None else charges_rates_from_settings(settings)
+
+    if ev["triggered"] and fill_price is not None:
+        economics = _compute_trade_costs_and_r(
+            sig.direction,
+            sig.entry_price,
+            sig.stop_loss,
+            exit_price,
+            sig.suggested_qty,
+            fill_price=fill_price,
+            slippage_bps_per_side=slippage_bps,
+            charges_rates=rates,
+        )
+    else:
+        economics = {
+            "gross_r": 0.0,
+            "net_r": 0.0,
+            "gross_pnl_inr": 0.0,
+            "slippage_inr": 0.0,
+            "charges_inr": 0.0,
+            "net_pnl_inr": 0.0,
+            "charges_breakdown": None,
+        }
+
+    details = {
+        "outcome": outcome.value,
+        "outcome_timestamp": ev["outcome_timestamp"],
+        "cutoff_timestamp": cutoff_ts.isoformat(),
+        "effective_start_timestamp": effective_start.isoformat(),
+        "include_first_minute": include_first_minute,
+        "entry_valid_minutes": settings.intraday_entry_valid_minutes,
+        "entry_valid_until": entry_valid_until.isoformat(),
+        "cutoff_source": "alert_sent_at",
+        "squareoff_time": settings.intraday_squareoff_time.strftime("%H:%M"),
+        "triggered": ev["triggered"],
+        "trigger_timestamp": ev["trigger_timestamp"],
+        "entry_price": float(sig.entry_price),
+        "fill_price": fill_price,
+        "exit_price": exit_price,
+        **economics,
+        "slippage_bps_per_side": slippage_bps,
+        "charges_model": "zerodha_equity_intraday",
+        "bar_interval": "1m",
+        "same_candle_conflict": ev["same_candle_conflict"],
+        "resolution": ev["resolution"],
+        "bars_evaluated": ev["bars_evaluated"],
+        "graded_at": now_ist().isoformat(),
+    }
+    return outcome, details
+
+
+def compute_bootstrap_expectancy_ci(
+    r_values: Sequence[float],
+    *,
+    n_resamples: int = _DEFAULT_BOOTSTRAP_RESAMPLES,
+    seed: int = _DEFAULT_BOOTSTRAP_SEED,
+) -> list[float] | None:
+    """Compute a deterministic 95% percentile bootstrap CI for mean net R."""
+    n = len(r_values)
+    if n < 2 or n_resamples < 1:
+        return None
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_resamples):
+        total = 0.0
+        for _ in range(n):
+            total += r_values[rng.randrange(n)]
+        means.append(total / n)
+    means.sort()
+    lo_idx = max(0, int(math.floor(0.025 * (n_resamples - 1))))
+    hi_idx = min(n_resamples - 1, int(math.ceil(0.975 * (n_resamples - 1))))
+    return [round(means[lo_idx], 4), round(means[hi_idx], 4)]
+
+
+def compute_profit_factor(r_values: Sequence[float]) -> float | None:
+    """Return ``sum(positive R) / abs(sum(negative R))``, or ``None`` if undefined."""
+    if not r_values:
+        return None
+    gross_win = sum(v for v in r_values if v > 0)
+    gross_loss = abs(sum(v for v in r_values if v < 0))
+    if gross_loss == 0.0:
+        return None
+    return round(gross_win / gross_loss, 4)
+
+
+def compute_max_drawdown_r(r_values: Sequence[float]) -> float:
+    """Compute chronological peak-to-trough max drawdown in net R (starting equity 0.0)."""
+    equity = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for val in r_values:
+        equity += val
+        if equity > peak:
+            peak = equity
+        dd = peak - equity
+        if dd > max_dd:
+            max_dd = dd
+    return round(max_dd, 4)
 
 
 def _score_bucket_label(score: int | float) -> str:
@@ -301,16 +528,23 @@ def _finalize_bucket(bucket: dict[str, Any]) -> dict[str, Any]:
     win_rate_pct = (wins / resolved_wl) * 100.0 if resolved_wl > 0 else None
     r_vals: list[float] = bucket["_net_r_values"]
     pnl_vals: list[float] = bucket["_net_pnl_values"]
+    avg_r = round(sum(r_vals) / len(r_vals), 4) if r_vals else None
+    triggered = int(bucket["triggered"])
     return {
         "signals": bucket["signals"],
-        "triggered": bucket["triggered"],
+        "triggered": triggered,
         "not_triggered": bucket["not_triggered"],
         "not_sent": bucket["not_sent"],
         "wins": wins,
         "losses": losses,
         "expired": bucket["expired"],
         "win_rate_pct": round(win_rate_pct, 2) if win_rate_pct is not None else None,
-        "avg_r": round(sum(r_vals) / len(r_vals), 4) if r_vals else None,
+        "avg_r": avg_r,
+        "expectancy_net_r": avg_r,
+        "expectancy_ci_95": compute_bootstrap_expectancy_ci(r_vals),
+        "profit_factor": compute_profit_factor(r_vals),
+        "max_drawdown_r": compute_max_drawdown_r(r_vals),
+        "sample_too_small": triggered < MIN_SIGNIFICANT_SAMPLE,
         "total_net_r": round(sum(r_vals), 4),
         "total_net_pnl_inr": round(sum(pnl_vals), 2),
     }
@@ -321,7 +555,7 @@ def build_performance_stats(
     *,
     market_open: time = time(9, 15),
 ) -> dict[str, Any]:
-    """Aggregate trustworthy intraday performance metrics split by score and 15m bucket.
+    """Aggregate trustworthy intraday performance metrics split across key dimensions.
 
     Intraday signals without ``alert_sent_at`` (never delivered) are counted under
     ``not_sent`` and excluded from ``signals``, ``triggered``, win rate, and R totals.
@@ -329,21 +563,32 @@ def build_performance_stats(
     overall = _empty_bucket()
     by_score: dict[str, dict[str, Any]] = {}
     by_time_bucket: dict[str, dict[str, Any]] = {}
+    by_month: dict[str, dict[str, Any]] = {}
+    by_direction: dict[str, dict[str, Any]] = {}
+    by_sector: dict[str, dict[str, Any]] = {}
 
-    for sig in signals:
-        if sig.section != Section.INTRADAY:
-            continue
-        if sig.status in _SKIP_STATUSES:
-            continue
+    ordered_signals = sorted(
+        (s for s in signals if s.section == Section.INTRADAY and s.status not in _SKIP_STATUSES),
+        key=lambda s: (s.trading_day, to_ist(s.timestamp), s.id),
+    )
 
+    for sig in ordered_signals:
         score_key = _score_bucket_label(sig.score)
         time_key = _align_15m_start(to_ist(sig.timestamp), market_open).strftime("%H:%M")
+        month_key = sig.trading_day.strftime("%Y-%m")
+        dir_key = sig.direction.value
+        raw_sector = sig.metadata.get("nifty_sector_name")
+        sector_key = str(raw_sector).strip() if isinstance(raw_sector, str) and raw_sector.strip() else "UNKNOWN"
 
         score_bucket = by_score.setdefault(score_key, _empty_bucket())
         time_bucket = by_time_bucket.setdefault(time_key, _empty_bucket())
+        month_bucket = by_month.setdefault(month_key, _empty_bucket())
+        dir_bucket = by_direction.setdefault(dir_key, _empty_bucket())
+        sector_bucket = by_sector.setdefault(sector_key, _empty_bucket())
+        all_buckets = (overall, score_bucket, time_bucket, month_bucket, dir_bucket, sector_bucket)
 
         if sig.alert_sent_at is None:
-            for bucket in (overall, score_bucket, time_bucket):
+            for bucket in all_buckets:
                 bucket["not_sent"] += 1
             continue
 
@@ -352,7 +597,7 @@ def build_performance_stats(
         net_r = _finite_float(grading.get("net_r"))
         net_pnl = _finite_float(grading.get("net_pnl_inr"))
 
-        for bucket in (overall, score_bucket, time_bucket):
+        for bucket in all_buckets:
             bucket["signals"] += 1
             if outcome == GradedOutcome.NOT_TRIGGERED:
                 bucket["not_triggered"] += 1
@@ -375,7 +620,10 @@ def build_performance_stats(
     return {
         "overall": _finalize_bucket(overall),
         "by_score": {k: _finalize_bucket(by_score[k]) for k in sorted(by_score)},
+        "by_month": {k: _finalize_bucket(by_month[k]) for k in sorted(by_month)},
+        "by_direction": {k: _finalize_bucket(by_direction[k]) for k in sorted(by_direction)},
         "by_time_bucket": {k: _finalize_bucket(by_time_bucket[k]) for k in sorted(by_time_bucket)},
+        "by_sector": {k: _finalize_bucket(by_sector[k]) for k in sorted(by_sector)},
     }
 
 
@@ -412,7 +660,6 @@ class SignalGrader:
             "expired": 0,
             "not_triggered": 0,
         }
-        slippage_bps = self._settings.intraday_slippage_bps_per_side
         charges_rates = charges_rates_from_settings(self._settings)
         today_missing = 0
 
@@ -432,7 +679,6 @@ class SignalGrader:
                 continue
 
             sig_day = sig.trading_day
-            squareoff_dt = datetime.combine(sig_day, self._settings.intraday_squareoff_time, tzinfo=IST)
             try:
                 raw_bars = await self._intraday_1m_fetcher(sig, sig_day)
             except (UpstoxAPIError, DataValidationError) as exc:
@@ -442,78 +688,19 @@ class SignalGrader:
                     today_missing += 1
                 continue
 
-            cutoff_ts = to_ist(sig.alert_sent_at)
-
-            # Strict post-alert window up to square-off (e.g. 15:14 bar closes at 15:15:00 IST).
-            subsequent = sorted(
-                (
-                    bar
-                    for bar in raw_bars
-                    if bar.interval == "1m"
-                    and to_ist(bar.timestamp).date() == sig_day
-                    and to_ist(bar.timestamp) > cutoff_ts
-                    and to_ist(bar.timestamp) < squareoff_dt
-                ),
-                key=lambda b: b.timestamp,
+            graded_pair = grade_intraday_signal_bars(
+                sig,
+                raw_bars,
+                self._settings,
+                charges_rates=charges_rates,
             )
-            if not subsequent:
+            if graded_pair is None:
                 counts["missing_data"] += 1
                 if sig_day == trading_date:
                     today_missing += 1
                 continue
 
-            ev = _evaluate_triggered_bars(
-                sig.direction,
-                subsequent,
-                sig.entry_price,
-                sig.stop_loss,
-                sig.target_1,
-            )
-            outcome: GradedOutcome = ev["outcome"]
-            exit_price: float = ev["exit_price"]
-            fill_price: float | None = ev["fill_price"]
-            if ev["triggered"] and fill_price is not None:
-                economics = _compute_trade_costs_and_r(
-                    sig.direction,
-                    sig.entry_price,
-                    sig.stop_loss,
-                    exit_price,
-                    sig.suggested_qty,
-                    fill_price=fill_price,
-                    slippage_bps_per_side=slippage_bps,
-                    charges_rates=charges_rates,
-                )
-            else:
-                economics = {
-                    "gross_r": 0.0,
-                    "net_r": 0.0,
-                    "gross_pnl_inr": 0.0,
-                    "slippage_inr": 0.0,
-                    "charges_inr": 0.0,
-                    "net_pnl_inr": 0.0,
-                    "charges_breakdown": None,
-                }
-
-            details = {
-                "outcome": outcome.value,
-                "outcome_timestamp": ev["outcome_timestamp"],
-                "cutoff_timestamp": cutoff_ts.isoformat(),
-                "cutoff_source": "alert_sent_at",
-                "squareoff_time": self._settings.intraday_squareoff_time.strftime("%H:%M"),
-                "triggered": ev["triggered"],
-                "trigger_timestamp": ev["trigger_timestamp"],
-                "entry_price": float(sig.entry_price),
-                "fill_price": fill_price,
-                "exit_price": exit_price,
-                **economics,
-                "slippage_bps_per_side": slippage_bps,
-                "charges_model": "zerodha_equity_intraday",
-                "bar_interval": "1m",
-                "same_candle_conflict": ev["same_candle_conflict"],
-                "resolution": ev["resolution"],
-                "bars_evaluated": ev["bars_evaluated"],
-                "graded_at": now_ist().isoformat(),
-            }
+            outcome, details = graded_pair
             updated = await self._repo.update_signal_grade(sig.id, outcome, details)
             if updated:
                 counts["graded"] += 1

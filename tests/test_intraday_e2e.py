@@ -310,8 +310,9 @@ async def test_intraday_e2e_premarket_ticks_bullish_and_bearish_plus_rerun(
         assert bull_sig.direction == Direction.BULLISH and bull_sig.score == 5
         assert bull_sig.timeframe == "1m"
         assert bull_sig.timestamp == t0935
-        assert bull_sig.entry_price == pytest.approx(105.05)
+        assert bull_sig.entry_price == pytest.approx(105.20)
         assert bull_sig.stop_loss == pytest.approx(103.95)
+        assert bull_sig.metadata["trigger_level"] == pytest.approx(105.0)
         assert bear_sig.direction == Direction.BEARISH and bear_sig.score == -5
         assert bear_sig.timestamp == t0947
 
@@ -320,6 +321,7 @@ async def test_intraday_e2e_premarket_ticks_bullish_and_bearish_plus_rerun(
         bull_text = next(t for t in sent_texts if "BULLISH SETUP: BULLCO" in t)
         assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in bull_text
         assert "Current Price: ₹105.20 (+0.14R from entry)" in bull_text
+        assert "Valid until 09:45, cancel if stop price trades first" in bull_text
         assert any("BEARISH SETUP: BEARCO" in text and "Alert Time: 09:47 IST | Breakout Time: 09:46 IST" in text for text in sent_texts)
         assert all(_SECRET_TOKEN not in text for text in sent_texts)
 
@@ -581,21 +583,24 @@ async def test_intraday_e2e_acutaas_paise_tick_levels_and_min_stop_summary(
             sig = signals[0]
             assert sig.symbol == "ACUTAAS"
             assert sig.timestamp == t0935
-            assert sig.entry_price == pytest.approx(4492.0)
+            assert sig.entry_price == pytest.approx(4495.0)
+            assert sig.metadata["trigger_level"] == pytest.approx(4491.9)
+            assert sig.metadata["trigger_level_entry"] == pytest.approx(4492.0)
             assert sig.stop_loss == pytest.approx(4475.6)
-            assert sig.target_1 == pytest.approx(4524.8)
-            assert sig.suggested_qty == 22  # capped by Rs 1,00,000 / 4492 (risk qty would be 60)
+            assert sig.target_1 == pytest.approx(4533.8)
+            assert sig.suggested_qty == 22  # capped by Rs 1,00,000 / 4495 (risk qty would be 51)
             assert sig.metadata["futures_oi"] == 105_000
             assert sig.metadata["futures_oi_change"] == 5_000
 
             alert_text = send_message.await_args.kwargs["text"]
             assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in alert_text
             assert "Current Price: ₹4,495.00 (+0.18R from entry)" in alert_text
-            assert "<b>Entry Trigger: ₹4,492.00</b>" in alert_text
+            assert "<b>Entry Trigger: ₹4,495.00</b>" in alert_text
+            assert "Valid until 09:45, cancel if stop price trades first" in alert_text
             assert "<b>Stop-Loss: ₹4,475.60</b>" in alert_text
-            assert "<b>Target (1:2): ₹4,524.80</b>" in alert_text
+            assert "<b>Target (1:2): ₹4,533.80</b>" in alert_text
             assert "Kite MIS Quantity: 22" in alert_text
-            assert "Position Value: ₹98,824.00" in alert_text
+            assert "Position Value: ₹98,890.00" in alert_text
             assert "Futures OI: 1,05,000" in alert_text
             assert "OI Change: 5,000" in alert_text
             assert "Futures OI: N/A" not in alert_text

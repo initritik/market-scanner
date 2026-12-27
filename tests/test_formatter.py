@@ -55,6 +55,7 @@ def test_format_intraday_alert_escaping_and_null_handling() -> None:
     assert "<b>Nifty Sector: Nifty Auto (N/A)</b>" in text
     assert "Current Price: N/A (N/A from entry)" in text
     assert "<b>Entry Trigger: ₹3,000.50</b>" in text
+    assert "Valid until 09:55, cancel if stop price trades first" in text
     assert "VWAP / ATP: ₹2,990.25" in text
     assert "<b>Stop-Loss: ₹2,980.00</b>" in text
     assert "<b>Minimum Target (no-loss after charges, projected):" in text

@@ -11,7 +11,7 @@ from typing import Any
 import aiosqlite
 
 DEFAULT_DATABASE_PATH = Path("storage/scanner.db")
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -363,6 +363,40 @@ async def _migrate_v8(conn: aiosqlite.Connection) -> None:
         await conn.execute(stmt)
 
 
+async def _migrate_v9(conn: aiosqlite.Connection) -> None:
+    """Add intraday_candidates table to log every breakout candidate reaching scoring."""
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS intraday_candidates (
+            id TEXT PRIMARY KEY,
+            timestamp TEXT NOT NULL,
+            signal_candle_time TEXT NOT NULL,
+            trading_day TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            instrument_key TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            score REAL NOT NULL,
+            entry_price REAL,
+            trigger_level REAL,
+            stop_loss REAL,
+            target_1 REAL,
+            suggested_qty INTEGER NOT NULL DEFAULT 0,
+            sector TEXT,
+            features_json TEXT NOT NULL DEFAULT '{}',
+            gates_json TEXT NOT NULL DEFAULT '{}',
+            alerted INTEGER NOT NULL DEFAULT 0,
+            skip_reason TEXT,
+            signal_id TEXT,
+            UNIQUE (symbol, direction, timestamp)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_intraday_candidates_day ON intraday_candidates(trading_day)",
+        "CREATE INDEX IF NOT EXISTS idx_intraday_candidates_symbol_day ON intraday_candidates(trading_day, symbol)",
+    )
+    for stmt in statements:
+        await conn.execute(stmt)
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]], ...] = (
     (1, _migrate_v1),
     (2, _migrate_v2),
@@ -372,6 +406,7 @@ MIGRATIONS: tuple[tuple[int, Callable[[aiosqlite.Connection], Awaitable[None]]],
     (6, _migrate_v6),
     (7, _migrate_v7),
     (8, _migrate_v8),
+    (9, _migrate_v9),
 )
 
 

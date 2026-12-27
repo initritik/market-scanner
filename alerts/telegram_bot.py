@@ -405,6 +405,7 @@ class ScannerTelegramBot:
                 signal,
                 charges_config=charges_rates_from_settings(self._settings),
                 min_net_profit=self._settings.intraday_min_net_profit_inr,
+                entry_valid_minutes=self._settings.intraday_entry_valid_minutes,
             )
         elif signal.section == Section.SWING:
             text = format_swing_alert(signal)

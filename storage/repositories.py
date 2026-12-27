@@ -1567,3 +1567,160 @@ class ScannerRepository:
                     """,
                     (day_iso, sid.strip(), seen_iso),
                 )
+
+    async def record_intraday_candidate(self, candidate: Mapping[str, Any]) -> bool:
+        """Persist an intraday breakout candidate (at most one row per symbol, direction, minute).
+
+        Returns ``True`` if inserted, or ``False`` if ignored due to the uniqueness constraint.
+        """
+        if not isinstance(candidate, Mapping):
+            raise DataValidationError("candidate must be a mapping.")
+
+        cand_id = str(candidate.get("id") or f"cand-intra-{uuid4().hex}").strip()
+        if not cand_id:
+            raise DataValidationError("candidate.id must be a non-empty string.")
+
+        raw_ts = candidate.get("timestamp")
+        if not isinstance(raw_ts, datetime):
+            raise DataValidationError("candidate.timestamp must be a timezone-aware datetime.")
+        ts_min = raw_ts.replace(second=0, microsecond=0)
+        ts_iso = _format_aware_timestamp(ts_min)
+
+        raw_candle_ts = candidate.get("signal_candle_time")
+        if not isinstance(raw_candle_ts, datetime):
+            raise DataValidationError("candidate.signal_candle_time must be a timezone-aware datetime.")
+        candle_ts_iso = _format_aware_timestamp(raw_candle_ts.replace(second=0, microsecond=0))
+
+        raw_day = candidate.get("trading_day")
+        if isinstance(raw_day, date) and not isinstance(raw_day, datetime):
+            day_iso = raw_day.isoformat()
+        elif isinstance(raw_day, str) and raw_day.strip():
+            day_iso = date.fromisoformat(raw_day.strip()).isoformat()
+        else:
+            raise DataValidationError("candidate.trading_day must be a date or ISO date string.")
+
+        symbol = str(candidate.get("symbol") or "").strip().upper()
+        instrument_key = str(candidate.get("instrument_key") or "").strip()
+        if not symbol or not instrument_key:
+            raise DataValidationError("candidate.symbol and candidate.instrument_key are required.")
+
+        direction = Direction(_normalize_enum_value(candidate["direction"])).value
+        score = _validate_finite_number("candidate.score", candidate["score"])
+
+        def _opt_num(name: str) -> float | None:
+            val = candidate.get(name)
+            if val is None:
+                return None
+            return _validate_finite_number(f"candidate.{name}", val)
+
+        entry_price = _opt_num("entry_price")
+        trigger_level = _opt_num("trigger_level")
+        stop_loss = _opt_num("stop_loss")
+        target_1 = _opt_num("target_1")
+        raw_qty = candidate.get("suggested_qty", 0)
+        if isinstance(raw_qty, bool) or not isinstance(raw_qty, int) or raw_qty < 0:
+            raise DataValidationError("candidate.suggested_qty must be a non-negative integer.")
+        sector = candidate.get("sector")
+        if sector is not None and not isinstance(sector, str):
+            sector = str(sector)
+
+        features = candidate.get("features") or {}
+        gates = candidate.get("gates") or {}
+        if not isinstance(features, Mapping) or not isinstance(gates, Mapping):
+            raise DataValidationError("candidate.features and candidate.gates must be mappings.")
+        features_json = _serialize_json(dict(features), field_name="features")
+        gates_json = _serialize_json(dict(gates), field_name="gates")
+
+        alerted = 1 if candidate.get("alerted") else 0
+        skip_reason = candidate.get("skip_reason")
+        if skip_reason is not None:
+            skip_reason = str(skip_reason)
+        signal_id = candidate.get("signal_id")
+        if signal_id is not None:
+            signal_id = str(signal_id)
+
+        cursor = await self._db.execute(
+            """
+            INSERT OR IGNORE INTO intraday_candidates (
+                id, timestamp, signal_candle_time, trading_day, symbol,
+                instrument_key, direction, score, entry_price, trigger_level,
+                stop_loss, target_1, suggested_qty, sector, features_json,
+                gates_json, alerted, skip_reason, signal_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cand_id,
+                ts_iso,
+                candle_ts_iso,
+                day_iso,
+                symbol,
+                instrument_key,
+                direction,
+                score,
+                entry_price,
+                trigger_level,
+                stop_loss,
+                target_1,
+                raw_qty,
+                sector,
+                features_json,
+                gates_json,
+                alerted,
+                skip_reason,
+                signal_id,
+            ),
+        )
+        return cursor.rowcount == 1
+
+    async def get_intraday_candidates(
+        self,
+        *,
+        start_day: date | None = None,
+        end_day: date | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return logged intraday candidates ordered chronologically."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_day is not None:
+            clauses.append("trading_day >= ?")
+            params.append(start_day.isoformat())
+        if end_day is not None:
+            clauses.append("trading_day <= ?")
+            params.append(end_day.isoformat())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self._db.fetch_all(
+            f"""
+            SELECT * FROM intraday_candidates
+            {where_sql}
+            ORDER BY trading_day ASC, timestamp ASC, id ASC
+            """,
+            tuple(params),
+        )
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            raw_score = row["score"]
+            score: int | float = int(raw_score) if isinstance(raw_score, float) and raw_score.is_integer() else raw_score
+            results.append(
+                {
+                    "id": str(row["id"]),
+                    "timestamp": _parse_aware_timestamp(str(row["timestamp"])),
+                    "signal_candle_time": _parse_aware_timestamp(str(row["signal_candle_time"])),
+                    "trading_day": date.fromisoformat(str(row["trading_day"])),
+                    "symbol": str(row["symbol"]),
+                    "instrument_key": str(row["instrument_key"]),
+                    "direction": Direction(str(row["direction"])),
+                    "score": score,
+                    "entry_price": float(row["entry_price"]) if row["entry_price"] is not None else None,
+                    "trigger_level": float(row["trigger_level"]) if row["trigger_level"] is not None else None,
+                    "stop_loss": float(row["stop_loss"]) if row["stop_loss"] is not None else None,
+                    "target_1": float(row["target_1"]) if row["target_1"] is not None else None,
+                    "suggested_qty": int(row["suggested_qty"]),
+                    "sector": str(row["sector"]) if row["sector"] is not None else None,
+                    "features": _deserialize_json_dict(row["features_json"]),
+                    "gates": _deserialize_json_dict(row["gates_json"]),
+                    "alerted": bool(row["alerted"]),
+                    "skip_reason": str(row["skip_reason"]) if row["skip_reason"] is not None else None,
+                    "signal_id": str(row["signal_id"]) if row["signal_id"] is not None else None,
+                }
+            )
+        return results

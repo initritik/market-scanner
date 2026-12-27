@@ -126,13 +126,18 @@ async def test_bullish_and_bearish_signals_and_duplicate_prevention(tmp_path: Pa
         assert sig.metadata["alert_time"] == "2026-12-21T09:35:00+05:30"
         assert sig.metadata["breakout_time"] == "2026-12-21T09:34:00+05:30"
         assert sig.metadata["current_price"] == pytest.approx(105.2)
-        # entry = 105.05, stop = 103.95 (R = 1.10); distance = (105.2 - 105.05) / 1.10 = 0.1364R
-        assert sig.entry_price == pytest.approx(105.05)
+        # trigger_level = 105.0, trigger_level_entry = 105.05, stop = 103.95 (trigger R = 1.10)
+        # distance = (105.2 - 105.05) / 1.10 = 0.1364R; new entry = max(105.05, ceil(105.20)) = 105.20
+        assert sig.metadata["trigger_level"] == pytest.approx(105.0)
+        assert sig.metadata["trigger_level_entry"] == pytest.approx(105.05)
+        assert sig.entry_price == pytest.approx(105.20)
         assert sig.stop_loss == pytest.approx(103.95)
         assert sig.metadata["distance_from_entry_r"] == pytest.approx(0.1364, abs=1e-3)
-        assert sig.target_1 == pytest.approx(105.05 + 2.0 * (105.05 - 103.95))
-        # Risk qty = floor(1000 / 1.10) = 909; notional cap = floor(100000 / 105.05) = 951 -> 909
-        assert sig.suggested_qty == 909
+        assert sig.target_1 == pytest.approx(105.20 + 2.0 * (105.20 - 103.95))
+        assert sig.metadata["entry_valid_minutes"] == 10
+        assert sig.metadata["valid_until"] == "2026-12-21T09:45:00+05:30"
+        # Risk qty = floor(1000 / 1.25) = 800; notional cap = floor(100000 / 105.20) = 950 -> 800
+        assert sig.suggested_qty == 800
         assert sig.suggested_qty * sig.entry_price <= 100_000.0
         assert sig.metadata["scores"] == {
             "index_sector_alignment": 1,
@@ -202,10 +207,12 @@ async def test_bullish_and_bearish_signals_and_duplicate_prevention(tmp_path: Pa
         assert bear_sig.direction == Direction.BEARISH
         assert bear_sig.score == -5
         assert bear_sig.timestamp == datetime(2026, 12, 21, 9, 37, tzinfo=IST)
-        assert bear_sig.entry_price == pytest.approx(97.95)  # floor(min(99, 98) - 0.05)
+        assert bear_sig.metadata["trigger_level"] == pytest.approx(98.0)
+        assert bear_sig.metadata["trigger_level_entry"] == pytest.approx(97.95)
+        assert bear_sig.entry_price == pytest.approx(97.80)  # min(97.95, floor(97.80))
         assert bear_sig.stop_loss == pytest.approx(98.65)    # ceil(max(98.1, 98.6) + 0.05)
         assert bear_sig.target_2 is None
-        assert bear_sig.target_1 == pytest.approx(97.95 - 2.0 * (98.65 - 97.95))
+        assert bear_sig.target_1 == pytest.approx(97.80 - 2.0 * (98.65 - 97.80))
     finally:
         await db.close()
 
@@ -391,8 +398,11 @@ async def test_intraday_position_value_cap_min_stop_and_chase_limit(tmp_path: Pa
             inst, bo_candle, baseline, idx, sec, fut, recent_1m_bars=[low_bar, bo_candle], current_price=4498.0
         )
         assert sig is not None
-        assert sig.entry_price == pytest.approx(4492.0)
+        assert sig.metadata["trigger_level"] == pytest.approx(4491.9)
+        assert sig.metadata["trigger_level_entry"] == pytest.approx(4492.0)
+        assert sig.entry_price == pytest.approx(4498.0)
         assert sig.stop_loss == pytest.approx(4465.0)
+        # Risk qty = floor(1000 / 33) = 30; notional cap = floor(100000 / 4498) = 22
         assert sig.suggested_qty == 22
         assert sig.suggested_qty * sig.entry_price <= 100_000.0
 
@@ -490,9 +500,122 @@ async def test_intraday_position_value_cap_min_stop_and_chase_limit(tmp_path: Pa
             on_skip=boundary_skips.append,
         )
         assert boundary_sig is not None
-        assert boundary_sig.entry_price == pytest.approx(200.0)
+        assert boundary_sig.metadata["trigger_level_entry"] == pytest.approx(200.0)
+        assert boundary_sig.entry_price == pytest.approx(200.3)
         assert boundary_sig.stop_loss == pytest.approx(199.0)
         assert boundary_sig.metadata["distance_from_entry_r"] == pytest.approx(0.3)
         assert boundary_skips == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_entry_price_tick_rounding_and_candidate_log(tmp_path: Path) -> None:
+    from common.errors import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="intraday_entry_valid_minutes"):
+        _settings(INTRADAY_ENTRY_VALID_MINUTES="0")
+
+    db = Database(tmp_path / "intra_candidates.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    settings = _settings(INTRADAY_ENTRY_VALID_MINUTES="12")
+    risk_mgr = PortfolioRiskManager(repo, settings, trading_day_provider=lambda: date(2026, 12, 21))
+    scanner = IntradayScanner(settings, repo, risk_mgr)
+    try:
+        # 1. Bullish live_price rounds UP to tick; when below trigger_level_entry, uses trigger_level_entry.
+        inst = _instrument("ROUNDUP")
+        candle, baseline, idx, sec, fut = _bullish_inputs()
+        baseline_with_daily = {**baseline, "atr14": 2.4, "ema20": 102.0, "ema50": 100.0, "pdc": 103.0}
+        low_bar = Candle(inst.instrument_key, datetime(2026, 12, 21, 9, 25, tzinfo=IST), "1m", 104.2, 104.5, 104.0, 104.2, 300)
+        sig = await scanner.evaluate_completed_candle(
+            inst,
+            candle,
+            baseline_with_daily,
+            idx,
+            sec,
+            fut,
+            recent_1m_bars=[low_bar, candle],
+            current_price=105.12,  # ceil_to_tick(105.12, 0.05) = 105.15
+        )
+        assert sig is not None
+        assert sig.entry_price == pytest.approx(105.15)
+        assert sig.target_1 == pytest.approx(105.15 + 2.0 * (105.15 - 103.95))
+        assert sig.metadata["valid_until"] == "2026-12-21T09:47:00+05:30"
+
+        # Below trigger_level_entry: max(105.05, ceil(105.01)=105.05) = 105.05
+        inst2 = _instrument("PULLBACK")
+        sig2 = await scanner.evaluate_completed_candle(
+            inst2,
+            Candle(inst2.instrument_key, candle.timestamp, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9),
+            baseline_with_daily,
+            idx,
+            sec,
+            fut,
+            recent_1m_bars=[Candle(inst2.instrument_key, low_bar.timestamp, "1m", 104.2, 104.5, 104.0, 104.2, 300)],
+            current_price=105.01,
+        )
+        assert sig2 is not None and sig2.entry_price == pytest.approx(105.05)
+
+        # Bearish live_price rounds DOWN to tick: min(97.95, floor(97.88)=97.85) = 97.85
+        bear_inst = _instrument("ROUNDDN")
+        bear_candle = Candle(bear_inst.instrument_key, candle.timestamp, "1m", 98.0, 98.1, 97.7, 97.8, 500, vwap=98.1)
+        bear_high = Candle(bear_inst.instrument_key, datetime(2026, 12, 21, 9, 30, tzinfo=IST), "1m", 98.4, 98.6, 98.0, 98.2, 300)
+        bear_sig = await scanner.evaluate_completed_candle(
+            bear_inst,
+            bear_candle,
+            baseline_with_daily,
+            {"ltp": 23900.0, "previous_close": 24000.0},
+            {"ltp": 51800.0, "previous_close": 52000.0},
+            {"ltp": 95.8, "previous_close": 98.0, "oi": 110000, "previous_oi": 100000},
+            recent_1m_bars=[bear_high, bear_candle],
+            current_price=97.88,
+        )
+        assert bear_sig is not None and bear_sig.entry_price == pytest.approx(97.85)
+
+        # 2. Breakout with score below threshold is logged with alerted=False, skip_reason='below_threshold'.
+        weak_inst = _instrument("WEAKBO")
+        weak_candle = Candle(weak_inst.instrument_key, candle.timestamp, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=105.15)
+        assert (
+            await scanner.evaluate_completed_candle(
+                weak_inst,
+                weak_candle,
+                {**baseline_with_daily, "tod_rvol_baseline_volume": None},
+                {"ltp": 23900.0, "previous_close": 24000.0},
+                {"ltp": 51800.0, "previous_close": 52000.0},
+                {},
+                recent_1m_bars=[Candle(weak_inst.instrument_key, low_bar.timestamp, "1m", 104.2, 104.5, 104.0, 104.2, 300)],
+                current_price=105.2,
+            )
+            is None
+        )
+
+        # 3. Duplicate minute evaluation for ROUNDUP inserts at most one row.
+        assert (
+            await scanner.evaluate_completed_candle(
+                inst,
+                candle,
+                baseline_with_daily,
+                idx,
+                sec,
+                fut,
+                recent_1m_bars=[low_bar, candle],
+                current_price=105.12,
+            )
+            is None
+        )
+
+        cands = await repo.get_intraday_candidates()
+        by_sym = {c["symbol"]: c for c in cands}
+        assert len(cands) == 4
+        assert by_sym["ROUNDUP"]["alerted"] is True
+        assert by_sym["ROUNDUP"]["signal_id"] == sig.id
+        assert by_sym["ROUNDUP"]["features"]["atr14"] == pytest.approx(2.4)
+        assert by_sym["ROUNDUP"]["features"]["ema20"] == pytest.approx(102.0)
+        assert by_sym["ROUNDUP"]["features"]["ema50"] == pytest.approx(100.0)
+        assert by_sym["ROUNDUP"]["gates"]["ORB_BREAKOUT"]["passed"] is True
+        assert by_sym["WEAKBO"]["alerted"] is False
+        assert by_sym["WEAKBO"]["skip_reason"] == "below_threshold"
+        assert by_sym["WEAKBO"]["gates"]["SCORE_THRESHOLD"]["passed"] is False
     finally:
         await db.close()

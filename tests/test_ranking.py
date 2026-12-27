@@ -203,9 +203,9 @@ async def test_digest_only_if_new_and_intraday_scanner_populates_projected_metad
             current_price=105.2,
         )
         assert sig is not None
-        assert sig.entry_price == pytest.approx(105.05)
+        assert sig.entry_price == pytest.approx(105.20)
         assert sig.stop_loss == pytest.approx(103.95)
-        assert sig.target_1 == pytest.approx(105.05 + 2.0 * (105.05 - 103.95))
+        assert sig.target_1 == pytest.approx(105.20 + 2.0 * (105.20 - 103.95))
         assert sig.metadata["nifty_sector_name"] == "Nifty IT"
         assert sig.metadata["min_target"] > sig.entry_price
         assert sig.metadata["projected_net_profit_at_target"] > 0

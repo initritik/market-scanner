@@ -273,58 +273,30 @@ class IntradayScanner:
 
         total_score = score_index_sector + score_orb + score_vwap + score_rvol + score_futures_oi
         threshold = self._settings.intraday_score_threshold
+        score_ok = abs(total_score) >= threshold
         if total_score >= threshold:
-            if score_orb != 1:
-                logger.info(
-                    "Skipping intraday BULLISH candidate for %s (score=%d): no OR+PDH breakout close (close=%.2f, orh=%.2f, pdh=%.2f).",
-                    symbol_upper,
-                    total_score,
-                    candle.close,
-                    orh,
-                    pdh,
-                )
-                if on_skip is not None:
-                    on_skip("no_orb_breakout")
-                return None
-            direction = Direction.BULLISH
+            cand_direction = Direction.BULLISH
         elif total_score <= -threshold:
-            if score_orb != -1:
-                logger.info(
-                    "Skipping intraday BEARISH candidate for %s (score=%d): no OR+PDL breakdown close (close=%.2f, orl=%.2f, pdl=%.2f).",
-                    symbol_upper,
-                    total_score,
-                    candle.close,
-                    orl,
-                    pdl,
-                )
-                if on_skip is not None:
-                    on_skip("no_orb_breakout")
-                return None
-            direction = Direction.BEARISH
+            cand_direction = Direction.BEARISH
+        elif score_orb == 1:
+            cand_direction = Direction.BULLISH
+        elif score_orb == -1:
+            cand_direction = Direction.BEARISH
         else:
             return None
 
+        orb_ok = (score_orb == 1) if cand_direction == Direction.BULLISH else (score_orb == -1)
+
         # Enforce freshness against the day's FIRST breakout close (not the current candle).
-        first_breakout_ts = first_bull_breakout if direction == Direction.BULLISH else first_bear_breakout
+        first_breakout_ts = first_bull_breakout if cand_direction == Direction.BULLISH else first_bear_breakout
         if first_breakout_ts is None:
             first_breakout_ts = await self._repo.get_first_breakout(
-                trading_day, instrument.instrument_key, direction
+                trading_day, instrument.instrument_key, cand_direction
             )
         if first_breakout_ts is None:
             first_breakout_ts = breakout_ts
         breakout_age_minutes = (alert_ts - to_ist(first_breakout_ts)).total_seconds() / 60.0
-        if breakout_age_minutes > self._settings.intraday_max_breakout_age_minutes:
-            logger.info(
-                "Skipping intraday %s signal for %s: first breakout %s is %.1fm old (max %dm).",
-                direction.value,
-                symbol_upper,
-                to_ist(first_breakout_ts).strftime("%H:%M"),
-                breakout_age_minutes,
-                self._settings.intraday_max_breakout_age_minutes,
-            )
-            if on_skip is not None:
-                on_skip("stale_breakout")
-            return None
+        fresh_ok = breakout_age_minutes <= self._settings.intraday_max_breakout_age_minutes
 
         # Stop-loss references the low (high for bearish) of the last completed 15m of 1m bars.
         window_start = breakout_ts - timedelta(minutes=self._settings.intraday_stop_lookback_minutes - 1)
@@ -343,22 +315,230 @@ class IntradayScanner:
 
         tick_size = instrument.tick_size if instrument.tick_size and instrument.tick_size > 0 else _DEFAULT_TICK_SIZE
         tick_dec = Decimal(str(tick_size))
-        if direction == Direction.BULLISH:
-            entry_price = ceil_to_tick(float(Decimal(str(max(orh, pdh))) + tick_dec), tick_size)
-            stop_loss = floor_to_tick(float(Decimal(str(min(atp, stop_ref_low))) - tick_dec), tick_size)
-            if stop_loss <= 0 or stop_loss >= entry_price:
-                return None
-        else:
-            entry_price = floor_to_tick(float(Decimal(str(min(orl, pdl))) - tick_dec), tick_size)
-            stop_loss = ceil_to_tick(float(Decimal(str(max(atp, stop_ref_high))) + tick_dec), tick_size)
-            if entry_price <= 0 or stop_loss <= entry_price:
-                return None
+        live_price = _positive_float(current_price) or candle.close
 
-        stop_distance_pct = float(
-            (abs(Decimal(str(entry_price)) - Decimal(str(stop_loss))) / Decimal(str(entry_price)))
-            * Decimal("100")
-        )
-        if stop_distance_pct < self._settings.intraday_min_stop_pct:
+        if cand_direction == Direction.BULLISH:
+            trigger_level = max(orh, pdh)
+            trigger_level_entry = ceil_to_tick(float(Decimal(str(trigger_level)) + tick_dec), tick_size)
+            stop_loss = floor_to_tick(float(Decimal(str(min(atp, stop_ref_low))) - tick_dec), tick_size)
+            live_price_tick = ceil_to_tick(live_price, tick_size)
+            entry_price = float(max(Decimal(str(trigger_level_entry)), Decimal(str(live_price_tick))))
+            stop_valid = stop_loss > 0 and stop_loss < trigger_level_entry and stop_loss < entry_price
+        else:
+            trigger_level = min(orl, pdl)
+            trigger_level_entry = floor_to_tick(float(Decimal(str(trigger_level)) - tick_dec), tick_size)
+            stop_loss = ceil_to_tick(float(Decimal(str(max(atp, stop_ref_high))) + tick_dec), tick_size)
+            live_price_tick = floor_to_tick(live_price, tick_size)
+            entry_price = float(min(Decimal(str(trigger_level_entry)), Decimal(str(live_price_tick))))
+            stop_valid = trigger_level_entry > 0 and entry_price > 0 and stop_loss > trigger_level_entry and stop_loss > entry_price
+
+        distance_from_entry_r: float | None = None
+        stop_distance_pct: float | None = None
+        target_1: float | None = None
+        target_distance_pct: float | None = None
+        suggested_qty = 0
+        min_stop_ok = False
+        chase_ok = False
+
+        if stop_valid:
+            # Keep the chase check measured from trigger_level_entry using |trigger_level_entry - stop|.
+            trigger_risk_dec = abs(Decimal(str(trigger_level_entry)) - Decimal(str(stop_loss)))
+            if cand_direction == Direction.BULLISH:
+                distance_from_entry_r = float((Decimal(str(live_price)) - Decimal(str(trigger_level_entry))) / trigger_risk_dec)
+            else:
+                distance_from_entry_r = float((Decimal(str(trigger_level_entry)) - Decimal(str(live_price))) / trigger_risk_dec)
+            chase_ok = distance_from_entry_r <= self._settings.intraday_max_chase_r
+
+            # Quantity, target, min target, charges and stop distance use the new entry_price.
+            stop_distance_pct = float(
+                (abs(Decimal(str(entry_price)) - Decimal(str(stop_loss))) / Decimal(str(entry_price)))
+                * Decimal("100")
+            )
+            min_stop_ok = stop_distance_pct >= self._settings.intraday_min_stop_pct
+            target_1 = calculate_target(entry_price, stop_loss, 2.0, cand_direction)
+            target_distance_pct = float(
+                (abs(Decimal(str(target_1)) - Decimal(str(entry_price))) / Decimal(str(entry_price)))
+                * Decimal("100")
+            )
+            suggested_qty = calculate_equity_quantity(
+                entry_price,
+                stop_loss,
+                self._settings.intraday_risk_inr,
+                max_notional=self._settings.intraday_max_position_value_inr,
+                direction=cand_direction,
+            )
+
+        candidate_gates: dict[str, dict[str, Any]] = {
+            "SCORE_THRESHOLD": {
+                "passed": score_ok,
+                "value": total_score,
+                "reason": "ok" if score_ok else f"|score| {abs(total_score)} < {threshold}",
+            },
+            "ORB_BREAKOUT": {
+                "passed": orb_ok,
+                "value": score_orb,
+                "reason": "ok" if orb_ok else "no_orb_breakout",
+            },
+            "FRESH_BREAKOUT": {
+                "passed": fresh_ok,
+                "value": round(breakout_age_minutes, 2),
+                "reason": "ok" if fresh_ok else f"age {breakout_age_minutes:.1f}m > {self._settings.intraday_max_breakout_age_minutes}m",
+            },
+            "MIN_STOP_PCT": {
+                "passed": min_stop_ok if stop_valid else False,
+                "value": round(stop_distance_pct, 4) if stop_distance_pct is not None else None,
+                "reason": (
+                    "stop_invalid"
+                    if not stop_valid
+                    else ("ok" if min_stop_ok else f"stop {stop_distance_pct:.3f}% < {self._settings.intraday_min_stop_pct:.3f}%")
+                ),
+            },
+            "CHASE_LIMIT": {
+                "passed": chase_ok if stop_valid else False,
+                "value": round(distance_from_entry_r, 4) if distance_from_entry_r is not None else None,
+                "reason": (
+                    "stop_invalid"
+                    if not stop_valid
+                    else ("ok" if chase_ok else f"chase {distance_from_entry_r:.2f}R > {self._settings.intraday_max_chase_r:.2f}R")
+                ),
+            },
+        }
+
+        candidate_features: dict[str, Any] = {
+            "orh": orh,
+            "orl": orl,
+            "pdh": pdh,
+            "pdl": pdl,
+            "pdc": _finite_float(baseline.get("pdc")),
+            "atp": atp,
+            "ema20": _finite_float(baseline.get("ema20")),
+            "ema50": _finite_float(baseline.get("ema50")),
+            "sma200": _finite_float(baseline.get("sma200")),
+            "atr14": _finite_float(baseline.get("atr14")),
+            "sma20_volume": _finite_float(baseline.get("sma20_volume")),
+            "return20_pct": _finite_float(baseline.get("return20_pct")),
+            "rs_vs_nifty20_pct": _finite_float(baseline.get("rs_vs_nifty20_pct")),
+            "rs_vs_sector20_pct": _finite_float(baseline.get("rs_vs_sector20_pct")),
+            "candle_open": _finite_float(candle.open),
+            "candle_high": _finite_float(candle.high),
+            "candle_low": _finite_float(candle.low),
+            "candle_close": _finite_float(candle.close),
+            "candle_volume": int(candle.volume),
+            "live_price": live_price,
+            "trigger_level": trigger_level,
+            "trigger_level_entry": trigger_level_entry,
+            "entry_price": entry_price if stop_valid else None,
+            "stop_loss": stop_loss if stop_valid else None,
+            "target_1": target_1,
+            "suggested_qty": suggested_qty,
+            "tick_size": float(tick_size),
+            "breakout_age_minutes": round(breakout_age_minutes, 2),
+            "distance_from_entry_r": round(distance_from_entry_r, 4) if distance_from_entry_r is not None else None,
+            "stop_distance_pct": round(stop_distance_pct, 4) if stop_distance_pct is not None else None,
+            "target_distance_pct": round(target_distance_pct, 4) if target_distance_pct is not None else None,
+            "stop_lookback_minutes": self._settings.intraday_stop_lookback_minutes,
+            "stop_window_ref": stop_ref_low if cand_direction == Direction.BULLISH else stop_ref_high,
+            "vwap_deviation": vwap_deviation,
+            "rvol": rvol,
+            "cumulative_volume": cumulative_volume,
+            "tod_rvol_baseline_volume": tod_rvol_baseline,
+            "futures_oi": fut_oi,
+            "futures_price_change": fut_price_change,
+            "futures_oi_change": fut_oi_change,
+            "index_alignment": index_alignment,
+            "sector_alignment": sector_alignment,
+            "index_ltp": _positive_float(index_state.get("ltp")) if isinstance(index_state, dict) else None,
+            "index_previous_close": _positive_float(index_state.get("previous_close")) if isinstance(index_state, dict) else None,
+            "sector_ltp": _positive_float(sector_state.get("ltp")) if isinstance(sector_state, dict) else None,
+            "sector_previous_close": _positive_float(sector_state.get("previous_close")) if isinstance(sector_state, dict) else None,
+            "total_score": total_score,
+            "scores": {
+                "index_sector_alignment": score_index_sector,
+                "opening_range_breakout": score_orb,
+                "vwap_position": score_vwap,
+                "relative_volume": score_rvol,
+                "futures_oi_buildup": score_futures_oi,
+            },
+        }
+
+        async def _log_candidate(*, alerted: bool, skip_reason: str | None, signal_id: str | None = None) -> None:
+            await self._repo.record_intraday_candidate(
+                {
+                    "timestamp": alert_ts,
+                    "signal_candle_time": breakout_ts,
+                    "trading_day": trading_day,
+                    "symbol": symbol_upper,
+                    "instrument_key": instrument.instrument_key,
+                    "direction": cand_direction,
+                    "score": total_score,
+                    "entry_price": entry_price if stop_valid else None,
+                    "trigger_level": trigger_level,
+                    "stop_loss": stop_loss if stop_valid else None,
+                    "target_1": target_1,
+                    "suggested_qty": suggested_qty,
+                    "sector": instrument.sector,
+                    "features": candidate_features,
+                    "gates": candidate_gates,
+                    "alerted": alerted,
+                    "skip_reason": skip_reason,
+                    "signal_id": signal_id,
+                }
+            )
+
+        if not score_ok:
+            await _log_candidate(alerted=False, skip_reason="below_threshold")
+            return None
+
+        if not orb_ok:
+            if cand_direction == Direction.BULLISH:
+                logger.info(
+                    "Skipping intraday BULLISH candidate for %s (score=%d): no OR+PDH breakout close (close=%.2f, orh=%.2f, pdh=%.2f).",
+                    symbol_upper,
+                    total_score,
+                    candle.close,
+                    orh,
+                    pdh,
+                )
+            else:
+                logger.info(
+                    "Skipping intraday BEARISH candidate for %s (score=%d): no OR+PDL breakdown close (close=%.2f, orl=%.2f, pdl=%.2f).",
+                    symbol_upper,
+                    total_score,
+                    candle.close,
+                    orl,
+                    pdl,
+                )
+            await _log_candidate(alerted=False, skip_reason="no_orb_breakout")
+            if on_skip is not None:
+                on_skip("no_orb_breakout")
+            return None
+
+        direction = cand_direction
+
+        if not fresh_ok:
+            logger.info(
+                "Skipping intraday %s signal for %s: first breakout %s is %.1fm old (max %dm).",
+                direction.value,
+                symbol_upper,
+                to_ist(first_breakout_ts).strftime("%H:%M"),
+                breakout_age_minutes,
+                self._settings.intraday_max_breakout_age_minutes,
+            )
+            await _log_candidate(alerted=False, skip_reason="stale_breakout")
+            if on_skip is not None:
+                on_skip("stale_breakout")
+            return None
+
+        if not stop_valid:
+            await _log_candidate(alerted=False, skip_reason="stop_invalid")
+            return None
+
+        assert distance_from_entry_r is not None
+        assert stop_distance_pct is not None
+        assert target_1 is not None
+        assert target_distance_pct is not None
+
+        if not min_stop_ok:
             logger.info(
                 "Skipping intraday %s signal for %s: stop distance %.3f%% < min %.3f%% (entry=%.2f, stop=%.2f).",
                 direction.value,
@@ -368,42 +548,29 @@ class IntradayScanner:
                 entry_price,
                 stop_loss,
             )
+            await _log_candidate(alerted=False, skip_reason="stop_too_tight")
             if on_skip is not None:
                 on_skip("stop_too_tight")
             return None
 
-        live_price = _positive_float(current_price) or candle.close
-        risk_dec = abs(Decimal(str(entry_price)) - Decimal(str(stop_loss)))
-        if direction == Direction.BULLISH:
-            distance_from_entry_r = float((Decimal(str(live_price)) - Decimal(str(entry_price))) / risk_dec)
-        else:
-            distance_from_entry_r = float((Decimal(str(entry_price)) - Decimal(str(live_price))) / risk_dec)
-
-        if distance_from_entry_r > self._settings.intraday_max_chase_r:
+        if not chase_ok:
             logger.info(
                 "Skipping intraday %s signal for %s: price %.2f is %.2fR beyond entry %.2f (max %.2fR).",
                 direction.value,
                 symbol_upper,
                 live_price,
                 distance_from_entry_r,
-                entry_price,
+                trigger_level_entry,
                 self._settings.intraday_max_chase_r,
             )
+            await _log_candidate(alerted=False, skip_reason="chase_exceeded")
             if on_skip is not None:
                 on_skip("chase_exceeded")
             return None
 
-        target_1 = calculate_target(entry_price, stop_loss, 2.0, direction)
         target_2 = None
-
-        suggested_qty = calculate_equity_quantity(
-            entry_price,
-            stop_loss,
-            self._settings.intraday_risk_inr,
-            max_notional=self._settings.intraday_max_position_value_inr,
-            direction=direction,
-        )
         if suggested_qty <= 0:
+            await _log_candidate(alerted=False, skip_reason="qty_zero")
             return None
 
         # Non-blocking sector concentration warning.
@@ -413,7 +580,7 @@ class IntradayScanner:
             else None
         )
 
-        # Projected charges and minimum break-even target (excludes slippage).
+        # Projected charges and minimum break-even target (excludes slippage), using new entry_price.
         rates = charges_rates_from_settings(self._settings)
         min_target_val: float | None = None
         min_target_charges: float | None = None
@@ -441,14 +608,24 @@ class IntradayScanner:
 
         tgt_bd = calculate_equity_intraday_charges(direction, entry_price, target_1, suggested_qty, rates=rates)
         sl_bd = calculate_equity_intraday_charges(direction, entry_price, stop_loss, suggested_qty, rates=rates)
-        target_distance_pct = float(
-            (abs(Decimal(str(target_1)) - Decimal(str(entry_price))) / Decimal(str(entry_price)))
-            * Decimal("100")
-        )
         projected_net_rr: float | None = (
             round(float(tgt_bd.net_pnl / (-sl_bd.net_pnl)), 2)
             if sl_bd.net_pnl < Decimal("0") and tgt_bd.net_pnl > Decimal("0")
             else None
+        )
+
+        valid_until_ts = alert_ts + timedelta(minutes=self._settings.intraday_entry_valid_minutes)
+        candidate_features.update(
+            {
+                "min_target": min_target_val,
+                "min_target_charges": min_target_charges,
+                "min_target_net_pnl": min_target_net_pnl,
+                "projected_net_profit_at_target": float(round_inr(tgt_bd.net_pnl)),
+                "projected_charges_at_target": float(round_inr(tgt_bd.total_charges)),
+                "projected_net_loss_at_stop": float(round_inr(-sl_bd.net_pnl)),
+                "projected_charges_at_stop": float(round_inr(sl_bd.total_charges)),
+                "projected_net_rr": projected_net_rr,
+            }
         )
 
         # One intraday alert per symbol per day.
@@ -458,7 +635,11 @@ class IntradayScanner:
             "alert_time": alert_ts.isoformat(),
             "breakout_time": to_ist(first_breakout_ts).isoformat(),
             "signal_candle_time": breakout_ts.isoformat(),
+            "entry_valid_minutes": self._settings.intraday_entry_valid_minutes,
+            "valid_until": valid_until_ts.isoformat(),
             "breakout_age_minutes": round(breakout_age_minutes, 2),
+            "trigger_level": trigger_level,
+            "trigger_level_entry": trigger_level_entry,
             "current_price": live_price,
             "distance_from_entry_r": round(distance_from_entry_r, 4),
             "tick_size": float(tick_size),
@@ -522,5 +703,7 @@ class IntradayScanner:
         # Persist before returning/alerting; duplicate alert_key returns (None, False).
         persisted, created = await self._repo.insert_signal_if_new(signal)
         if not created:
+            await _log_candidate(alerted=False, skip_reason="duplicate_alert")
             return None
+        await _log_candidate(alerted=True, skip_reason=None, signal_id=persisted.id)
         return persisted

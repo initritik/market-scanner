@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import math
 import re
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -267,6 +268,7 @@ def format_intraday_alert(
     *,
     charges_config: ChargesRates | None = None,
     min_net_profit: Decimal | float | int | str = Decimal("0"),
+    entry_valid_minutes: int = 10,
 ) -> str:
     """Format an Intraday signal into a Telegram HTML alert."""
     meta = signal.metadata
@@ -357,6 +359,24 @@ def format_intraday_alert(
     dist_r_val = meta.get("distance_from_entry_r")
     dist_r_str = _fmt_signed_num(dist_r_val, 2, "R")
 
+    valid_until_raw = meta.get("valid_until")
+    valid_until_hhmm: str | None = None
+    if isinstance(valid_until_raw, str) and valid_until_raw.strip():
+        try:
+            valid_until_hhmm = to_ist(parse_exchange_timestamp(valid_until_raw.strip())).strftime("%H:%M")
+        except Exception:
+            valid_until_hhmm = None
+    if valid_until_hhmm is None:
+        raw_mins = meta.get("entry_valid_minutes")
+        mins = int(raw_mins) if (_is_finite(raw_mins) and int(raw_mins) > 0) else entry_valid_minutes
+        base_dt = to_ist(signal.timestamp)
+        if isinstance(alert_time_raw, str) and alert_time_raw.strip():
+            try:
+                base_dt = to_ist(parse_exchange_timestamp(alert_time_raw.strip()))
+            except Exception:
+                pass
+        valid_until_hhmm = (base_dt + timedelta(minutes=mins)).strftime("%H:%M")
+
     lines = [
         f"{icon} <b>{label}: {_esc(signal.symbol)}</b> (Score: {_fmt_score(signal.score)})",
         f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)}",
@@ -364,6 +384,7 @@ def format_intraday_alert(
         "",
         f"Current Price: {_fmt_inr(meta.get('current_price'))} ({dist_r_str} from entry)",
         f"<b>Entry Trigger: {_fmt_inr(signal.entry_price)}</b>",
+        f"Valid until {_esc(valid_until_hhmm)}, cancel if stop price trades first",
         f"VWAP / ATP: {_fmt_inr(meta.get('atp'))}",
         f"<b>Stop-Loss: {_fmt_inr(signal.stop_loss)}</b>",
         f"<b>Minimum Target (no-loss after charges, projected): {_fmt_inr(min_target_val)}  [{min_target_action}]</b>",

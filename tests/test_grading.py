@@ -122,10 +122,10 @@ async def test_intraday_grading_ignores_pre_signal_bars_and_uses_conservative_sl
                 return [
                     # Pre-signal bar hits SL (MUST BE IGNORED!)
                     _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 9, 30, tzinfo=IST), 100.0, 90.0, 99.0),
-                    # Post-signal bar opens at trigger 100 and hits target 110
+                    # Post-signal bar (09:50, within 10m validity) opens at trigger 100 and hits target 110
                     Candle(
                         instrument_key=sig.instrument_key,
-                        timestamp=datetime(2026, 12, 21, 10, 0, tzinfo=IST),
+                        timestamp=datetime(2026, 12, 21, 9, 50, tzinfo=IST),
                         interval="1m",
                         open=100.0,
                         high=112.0,
@@ -136,11 +136,11 @@ async def test_intraday_grading_ignores_pre_signal_bars_and_uses_conservative_sl
                 ]
             if sig.id == "i-conf":
                 return [
-                    # Same 1m candle hits BOTH bearish SL (105) and target (90) -> conservative STOP_LOSS_HIT
-                    _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 10, 0, tzinfo=IST), 106.0, 89.0, 95.0),
+                    # Same 1m candle (09:50, within 10m validity) hits BOTH bearish SL (105) and target (90) -> conservative STOP_LOSS_HIT
+                    _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 9, 50, tzinfo=IST), 106.0, 89.0, 95.0),
                 ]
             return [
-                _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 10, 0, tzinfo=IST), 103.0, 98.0, 101.0),
+                _bar_1m(sig.instrument_key, datetime(2026, 12, 21, 9, 50, tzinfo=IST), 103.0, 98.0, 101.0),
             ]
 
         grader = SignalGrader(_settings(), repo, intraday_1m_fetcher=fetch_1m)
@@ -283,7 +283,7 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
         }
     )
     try:
-        # 1. Alert sent at 09:35:04 (bar at 09:35:00 MUST be ignored; 09:36+ graded).
+        # 1. Alert sent at 09:35:15 (second > 10 -> bar at 09:35:00 MUST be ignored; 09:36+ graded).
         s_cutoff = Signal(
             id="s-cutoff",
             timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
@@ -400,7 +400,7 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
 
         for sig in (s_cutoff, s_nt, s_sl, s_tgt, s_both, s_exp, s_prev):
             await repo.insert_signal_if_new(sig)
-        await repo.record_signal_alert_sent("s-cutoff", datetime(2026, 12, 21, 9, 35, 4, tzinfo=IST))
+        await repo.record_signal_alert_sent("s-cutoff", datetime(2026, 12, 21, 9, 35, 15, tzinfo=IST))
         for delivered_sig in (s_nt, s_sl, s_tgt, s_both, s_exp, s_prev):
             await repo.record_signal_alert_sent(delivered_sig.id, delivered_sig.timestamp)
         # Second call must not overwrite first delivery timestamp.
@@ -468,7 +468,8 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
 
         got_nt = await repo.get_signal_by_id("s-nt")
         assert got_nt is not None and got_nt.graded_outcome == GradedOutcome.NOT_TRIGGERED
-        assert got_nt.metadata["grading"]["exit_price"] == 97.5
+        assert got_nt.metadata["grading"]["resolution"] == "invalidated_before_entry"
+        assert got_nt.metadata["grading"]["exit_price"] == 95.0
 
         got_sl = await repo.get_signal_by_id("s-sl")
         assert got_sl is not None and got_sl.graded_outcome == GradedOutcome.STOP_LOSS_HIT
@@ -518,5 +519,141 @@ async def test_intraday_alert_cutoff_not_triggered_stop_target_1515_exit_and_30d
         assert roll_ov["triggered"] == 5
         assert roll_ov["wins"] == 2 and roll_ov["losses"] == 2
         assert roll_ov["win_rate_pct"] == pytest.approx(50.0)
+        assert roll_ov["sample_too_small"] is True
+        assert roll_ov["expectancy_ci_95"] is not None
+        assert roll_ov["profit_factor"] is not None
+        assert "2026-12" in summary["daily_stats"]["by_month"]
+        assert "BULLISH" in summary["daily_stats"]["by_direction"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_intraday_first_minute_invalidation_expiry_and_swing_unchanged(tmp_path: Path) -> None:
+    from jobs.grading import _evaluate_triggered_bars
+
+    db = Database(tmp_path / "grade_p1.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    day = date(2026, 12, 21)
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_ENTRY_VALID_MINUTES": "10",
+        }
+    )
+    try:
+        def _mk(sid: str, sec: int, direction: Direction = Direction.BULLISH) -> Signal:
+            return Signal(
+                id=sid,
+                timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+                trading_day=day,
+                section=Section.INTRADAY,
+                symbol=sid.upper(),
+                instrument_key=f"NSE_EQ|{sid.upper()}",
+                direction=direction,
+                timeframe="1m",
+                score=5 if direction == Direction.BULLISH else -5,
+                entry_price=100.0,
+                stop_loss=98.0 if direction == Direction.BULLISH else 102.0,
+                target_1=104.0 if direction == Direction.BULLISH else 96.0,
+                suggested_qty=100,
+            )
+
+        s_inc_10 = _mk("s-inc10", 10)
+        s_exc_11 = _mk("s-exc11", 11)
+        s_exp10 = _mk("s-exp10", 3)
+        s_inv_bear = _mk("s-invbear", 3, Direction.BEARISH)
+        s_gap_sl = _mk("s-gapsl", 3)
+        s_amb = _mk("s-amb", 3)
+
+        for sig, sec in (
+            (s_inc_10, 10),
+            (s_exc_11, 11),
+            (s_exp10, 3),
+            (s_inv_bear, 3),
+            (s_gap_sl, 3),
+            (s_amb, 3),
+        ):
+            await repo.insert_signal_if_new(sig)
+            await repo.record_signal_alert_sent(sig.id, datetime(2026, 12, 21, 9, 35, sec, tzinfo=IST))
+
+        async def fetch_1m(sig: Signal, d: date) -> list[Candle]:
+            k = sig.instrument_key
+            if sig.id in ("s-inc10", "s-exc11"):
+                return [
+                    # Bar 09:35 triggers entry 100 and hits target 104.
+                    Candle(k, datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+                    # Bar 09:36 drifts without entry.
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), 99.5, 98.5, 99.0),
+                ]
+            if sig.id == "s-exp10":
+                # Quiet until 09:45 (10m after effective start 09:35) -> entry_expired before 09:45 triggers.
+                return [
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 44, tzinfo=IST), 99.8, 98.5, 99.2),
+                    Candle(k, datetime(2026, 12, 21, 9, 45, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+                ]
+            if sig.id == "s-invbear":
+                # Bearish stop 102 hit before entry 100.
+                return [
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), 102.5, 100.5, 101.0),
+                    _bar_1m(k, datetime(2026, 12, 21, 9, 37, tzinfo=IST), 100.0, 95.0, 95.5),
+                ]
+            if sig.id == "s-gapsl":
+                # Opens at/below stop (97.5 <= 98.0) before rallying through entry 100 -> invalidated_before_entry.
+                return [
+                    Candle(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 97.5, 101.0, 97.0, 100.5, 1000),
+                ]
+            # s-amb: opens between stop and entry (99.0), touches BOTH stop (98.0) and entry (100.0) -> conservative SL!
+            return [
+                Candle(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 99.0, 100.5, 97.8, 99.5, 1000),
+            ]
+
+        grader = SignalGrader(settings, repo, intraday_1m_fetcher=fetch_1m)
+        await grader.grade_intraday_signals(day)
+
+        g_inc = await repo.get_signal_by_id("s-inc10")
+        assert g_inc is not None and g_inc.graded_outcome == GradedOutcome.TARGET_HIT
+        assert g_inc.metadata["grading"]["include_first_minute"] is True
+
+        g_exc = await repo.get_signal_by_id("s-exc11")
+        assert g_exc is not None and g_exc.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert g_exc.metadata["grading"]["include_first_minute"] is False
+
+        g_exp = await repo.get_signal_by_id("s-exp10")
+        assert g_exp is not None and g_exp.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert g_exp.metadata["grading"]["resolution"] == "entry_expired"
+
+        g_inv_b = await repo.get_signal_by_id("s-invbear")
+        assert g_inv_b is not None and g_inv_b.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert g_inv_b.metadata["grading"]["resolution"] == "invalidated_before_entry"
+
+        g_gap = await repo.get_signal_by_id("s-gapsl")
+        assert g_gap is not None and g_gap.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert g_gap.metadata["grading"]["resolution"] == "invalidated_before_entry"
+
+        g_amb = await repo.get_signal_by_id("s-amb")
+        assert g_amb is not None and g_amb.graded_outcome == GradedOutcome.STOP_LOSS_HIT
+
+        # Swing grading remains unchanged: dipping below stop before entry on day 1 does NOT invalidate.
+        swing_bars = [
+            _bar_1d("NSE_EQ|SW", date(2026, 12, 2), 99.0, 90.0, 95.0),
+            Candle("NSE_EQ|SW", datetime(2026, 12, 3, 15, 30, tzinfo=IST), "1d", 100.0, 105.0, 99.5, 104.5, 10000),
+        ]
+        sw_res = _evaluate_triggered_bars(
+            Direction.BULLISH,
+            swing_bars,
+            100.0,
+            98.0,
+            104.0,
+            resolve_unresolved=True,
+            unresolved_resolution="expired_after_horizon",
+            not_triggered_resolution="not_triggered_after_horizon",
+        )
+        assert sw_res["outcome"] == GradedOutcome.TARGET_HIT
+        assert sw_res["triggered"] is True
     finally:
         await db.close()

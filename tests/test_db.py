@@ -56,6 +56,7 @@ async def test_initialize_creates_tables_indexes_and_user_version(tmp_path: Path
             "intraday_volume_baselines",
             "intraday_breakouts",
             "top_opportunities_seen",
+            "intraday_candidates",
             "expiry_recommendations",
             "expiry_oi_snapshots",
             "expiry_sessions",
@@ -310,7 +311,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 8
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 9
 
         col_rows = await db.fetch_all("PRAGMA table_info(daily_baselines);")
         columns = {str(r["name"]) for r in col_rows}
@@ -330,7 +331,7 @@ async def test_migrate_v1_adds_rvol_baseline_volume_preserving_rows(tmp_path: Pa
         # Re-initializing is idempotent
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 8
+        assert version_row2 is not None and int(version_row2[0]) == 9
     finally:
         await db.close()
 
@@ -360,7 +361,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 8
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 9
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='fno_ban_status';"
@@ -375,7 +376,7 @@ async def test_migrate_v2_adds_fno_ban_status_preserving_rows(tmp_path: Path) ->
 
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 8
+        assert version_row2 is not None and int(version_row2[0]) == 9
     finally:
         await db.close()
 
@@ -412,7 +413,7 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
     await db.initialize()
     try:
         version_row = await db.fetch_one("PRAGMA user_version;")
-        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 8
+        assert version_row is not None and int(version_row[0]) == SCHEMA_VERSION == 9
 
         table_row = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_volume_baselines';"
@@ -437,7 +438,7 @@ async def test_migrate_v3_adds_intraday_volume_baselines_preserving_rows(tmp_pat
 
         await db.initialize()
         version_row2 = await db.fetch_one("PRAGMA user_version;")
-        assert version_row2 is not None and int(version_row2[0]) == 8
+        assert version_row2 is not None and int(version_row2[0]) == 9
     finally:
         await db.close()
 
@@ -473,7 +474,7 @@ async def test_migrate_v6_adds_top_opportunities_seen_preserving_rows(tmp_path: 
     await db.initialize()
     try:
         v = await db.fetch_one("PRAGMA user_version;")
-        assert v is not None and int(v[0]) == SCHEMA_VERSION == 8
+        assert v is not None and int(v[0]) == SCHEMA_VERSION == 9
         tbl = await db.fetch_one(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='top_opportunities_seen';"
         )
@@ -521,7 +522,7 @@ async def test_migrate_v7_adds_expiry_tables_preserving_rows(tmp_path: Path) -> 
     await db.initialize()
     try:
         v = await db.fetch_one("PRAGMA user_version;")
-        assert v is not None and int(v[0]) == SCHEMA_VERSION == 8
+        assert v is not None and int(v[0]) == SCHEMA_VERSION == 9
         tables = {
             str(r["name"])
             for r in await db.fetch_all(
@@ -540,6 +541,82 @@ async def test_migrate_v7_adds_expiry_tables_preserving_rows(tmp_path: Path) -> 
             ("2026-12-21",),
         )
         assert kept is not None and kept["signal_id"] == "sig-keep"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_migrate_v8_adds_intraday_candidates_preserving_rows(tmp_path: Path) -> None:
+    from storage.db import _migrate_v2, _migrate_v3, _migrate_v4, _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8
+    from storage.repositories import ScannerRepository
+    from common.models import Direction
+    from datetime import date, datetime
+    from common.clock import IST
+
+    db_path = tmp_path / "legacy_v8.db"
+    db = Database(db_path)
+    await db.connect()
+    try:
+        conn = db._require_connection()
+        for stmt in _V1_STATEMENTS:
+            await conn.execute(stmt)
+        await _migrate_v2(conn)
+        await _migrate_v3(conn)
+        await _migrate_v4(conn)
+        await _migrate_v5(conn)
+        await _migrate_v6(conn)
+        await _migrate_v7(conn)
+        await _migrate_v8(conn)
+        await conn.execute(
+            "INSERT INTO top_opportunities_seen (trading_day, signal_id, seen_at) VALUES (?, ?, ?)",
+            ("2026-12-21", "sig-v8", "2026-12-21T09:45:00+05:30"),
+        )
+        await conn.execute("PRAGMA user_version = 8;")
+        await conn.commit()
+    finally:
+        await db.close()
+
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        v = await db.fetch_one("PRAGMA user_version;")
+        assert v is not None and int(v[0]) == SCHEMA_VERSION == 9
+        tbl = await db.fetch_one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='intraday_candidates';"
+        )
+        assert tbl is not None
+        kept = await db.fetch_one(
+            "SELECT signal_id FROM top_opportunities_seen WHERE trading_day = ?",
+            ("2026-12-21",),
+        )
+        assert kept is not None and kept["signal_id"] == "sig-v8"
+
+        repo = ScannerRepository(db)
+        cand = {
+            "timestamp": datetime(2026, 12, 21, 9, 35, 12, tzinfo=IST),
+            "signal_candle_time": datetime(2026, 12, 21, 9, 34, tzinfo=IST),
+            "trading_day": date(2026, 12, 21),
+            "symbol": "HDFCBANK",
+            "instrument_key": "NSE_EQ|HDFCBANK",
+            "direction": Direction.BULLISH,
+            "score": 5,
+            "entry_price": 105.2,
+            "trigger_level": 105.0,
+            "stop_loss": 103.95,
+            "target_1": 107.7,
+            "suggested_qty": 800,
+            "sector": "Nifty Bank",
+            "features": {"rvol": 2.0, "atr14": 2.5},
+            "gates": {"ORB_BREAKOUT": {"passed": True, "value": 1, "reason": "ok"}},
+            "alerted": True,
+        }
+        assert await repo.record_intraday_candidate(cand) is True
+        # Second insert for same (symbol, direction, minute) must be ignored.
+        assert await repo.record_intraday_candidate({**cand, "timestamp": datetime(2026, 12, 21, 9, 35, 45, tzinfo=IST)}) is False
+        rows = await repo.get_intraday_candidates()
+        assert len(rows) == 1
+        assert rows[0]["alerted"] is True
+        assert rows[0]["features"]["atr14"] == 2.5
     finally:
         await db.close()
 
