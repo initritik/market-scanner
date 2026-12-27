@@ -1,0 +1,552 @@
+"""Unit and integration tests for Phase 2 intraday quality gates, backfill open, and combined futures OI."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from common.clock import IST
+from common.errors import ConfigurationError
+from common.models import Candle, Direction, Instrument
+from config import Settings, load_settings
+from data.aggregator import CandleAggregator
+from data.universe import build_target_universe, select_stream_subscriptions
+from main import _build_live_futures_state
+from risk.portfolio import PortfolioRiskManager
+from scanners.intraday import IntradayScanner
+from scanners.intraday_gates import (
+    GATE_NAMES,
+    check_atr_room,
+    check_breakout_volume,
+    check_candle_quality,
+    check_confirm_5m,
+    check_daily_trend,
+    check_event_block,
+    check_gap,
+    check_market_trend,
+    check_relative_strength,
+    check_spread,
+    check_stop_atr,
+    check_vwap_slope,
+    gate_modes_from_settings,
+    load_event_blocklist,
+)
+from storage.db import Database
+from storage.repositories import ScannerRepository
+from tools.replay import NON_REPLAYABLE_GATES, format_replay_report, replay_days
+from upstox.instruments import select_near_and_next_futures, select_nearest_futures
+
+_DAY = date(2026, 12, 21)
+
+
+def _settings(**overrides: str) -> Settings:
+    env = {
+        "UPSTOX_ACCESS_TOKEN": "tok",
+        "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+        "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+        "TELEGRAM_CHAT_ID": "999999",
+    }
+    env.update(overrides)
+    return load_settings(env)
+
+
+def _bar_1m(ts: datetime, o: float, h: float, l: float, c: float, vol: int = 100, vwap: float | None = None) -> Candle:
+    return Candle("NSE_EQ|TEST", ts, "1m", o, h, l, c, vol, vwap=vwap)
+
+
+def test_default_gate_modes_are_shadow_and_validation() -> None:
+    s = _settings()
+    modes = gate_modes_from_settings(s)
+    assert set(modes.keys()) == set(GATE_NAMES)
+    assert len(modes) == 12
+    assert all(m == "shadow" for m in modes.values())
+
+    with pytest.raises(ConfigurationError, match="INTRADAY_GATE_MARKET_TREND"):
+        _settings(INTRADAY_GATE_MARKET_TREND="invalid")
+    with pytest.raises(ConfigurationError, match="intraday_stop_max_atr"):
+        _settings(INTRADAY_STOP_MIN_ATR="0.70", INTRADAY_STOP_MAX_ATR="0.60")
+    with pytest.raises(ConfigurationError, match="intraday_candle_quality_close_pct"):
+        _settings(INTRADAY_CANDLE_QUALITY_CLOSE_PCT="0")
+    with pytest.raises(ConfigurationError, match="intraday_spread_max_pct"):
+        _settings(INTRADAY_SPREAD_MAX_PCT="0")
+
+
+def test_gate_market_trend() -> None:
+    # Long pass (exact +0.20% vs prev close, Nifty > open, sector > open)
+    ok, val, _ = check_market_trend(
+        Direction.BULLISH,
+        {"ltp": 24048.0, "open": 24010.0, "previous_close": 24000.0},
+        {"ltp": 52100.0, "open": 52000.0},
+    )
+    assert ok is True and val["nifty_vs_prev_pct"] == pytest.approx(0.20)
+    # Long fail: +0.10% < 0.20%
+    assert check_market_trend(
+        Direction.BULLISH,
+        {"ltp": 24024.0, "open": 24010.0, "previous_close": 24000.0},
+        {"ltp": 52100.0, "open": 52000.0},
+    )[0] is False
+    # Long fail: Nifty <= open
+    assert check_market_trend(
+        Direction.BULLISH,
+        {"ltp": 24060.0, "open": 24070.0, "previous_close": 24000.0},
+        {"ltp": 52100.0, "open": 52000.0},
+    )[0] is False
+    # Long fail: sector <= open
+    assert check_market_trend(
+        Direction.BULLISH,
+        {"ltp": 24060.0, "open": 24010.0, "previous_close": 24000.0},
+        {"ltp": 51900.0, "open": 52000.0},
+    )[0] is False
+    # Short pass & fail
+    assert check_market_trend(
+        Direction.BEARISH,
+        {"ltp": 23952.0, "open": 23990.0, "previous_close": 24000.0},
+        {"ltp": 51900.0, "open": 52000.0},
+    )[0] is True
+    assert check_market_trend(
+        Direction.BEARISH,
+        {"ltp": 23980.0, "open": 23990.0, "previous_close": 24000.0},
+        {"ltp": 51900.0, "open": 52000.0},
+    )[0] is False
+    # Missing data -> None
+    assert check_market_trend(
+        Direction.BULLISH,
+        {"ltp": 24060.0, "previous_close": 24000.0},
+        {"ltp": 52100.0, "open": 52000.0},
+    )[0] is None
+
+
+def test_gate_relative_strength() -> None:
+    # Stock +0.8%, Nifty +0.2% -> diff +0.6% >= 0.50
+    assert check_relative_strength(Direction.BULLISH, 100.8, 100.0, 20040.0, 20000.0)[0] is True
+    # Stock +0.6%, Nifty +0.2% -> diff +0.4% < 0.50
+    assert check_relative_strength(Direction.BULLISH, 100.6, 100.0, 20040.0, 20000.0)[0] is False
+    # Short mirror: stock -0.8%, Nifty -0.2% -> diff -0.6% <= -0.50
+    assert check_relative_strength(Direction.BEARISH, 99.2, 100.0, 19960.0, 20000.0)[0] is True
+    assert check_relative_strength(Direction.BEARISH, 99.6, 100.0, 19960.0, 20000.0)[0] is False
+    # Missing data -> None
+    assert check_relative_strength(Direction.BULLISH, 100.8, None, 20040.0, 20000.0)[0] is None
+
+
+def test_gate_daily_trend() -> None:
+    assert check_daily_trend(Direction.BULLISH, 110.0, 105.0, 100.0)[0] is True
+    assert check_daily_trend(Direction.BULLISH, 104.0, 105.0, 100.0)[0] is False
+    assert check_daily_trend(Direction.BEARISH, 90.0, 95.0, 100.0)[0] is True
+    assert check_daily_trend(Direction.BEARISH, 96.0, 95.0, 100.0)[0] is False
+    assert check_daily_trend(Direction.BULLISH, 110.0, None, 100.0)[0] is None
+
+
+def test_gate_gap() -> None:
+    # Gap = 1.5, ATR = 2.0 -> 0.75 * ATR (exact boundary pass)
+    assert check_gap(101.5, 100.0, 2.0)[0] is True
+    assert check_gap(98.5, 100.0, 2.0)[0] is True
+    # Gap = 1.6, ATR = 2.0 -> 0.80 > 0.75 fail
+    assert check_gap(101.6, 100.0, 2.0)[0] is False
+    assert check_gap(98.4, 100.0, 2.0)[0] is False
+    assert check_gap(None, 100.0, 2.0)[0] is None
+
+
+def test_gate_stop_atr() -> None:
+    # ATR = 10.0 -> allowed [1.5, 6.0]
+    assert check_stop_atr(100.0, 98.5, 10.0)[0] is True   # 0.15
+    assert check_stop_atr(100.0, 94.0, 10.0)[0] is True   # 0.60
+    assert check_stop_atr(100.0, 98.6, 10.0)[0] is False  # 0.14 too tight
+    assert check_stop_atr(100.0, 93.9, 10.0)[0] is False  # 0.61 too wide
+    # Short mirror
+    assert check_stop_atr(100.0, 103.0, 10.0)[0] is True
+    assert check_stop_atr(100.0, 107.0, 10.0)[0] is False
+    assert check_stop_atr(100.0, 97.0, None)[0] is None
+
+
+def test_gate_atr_room() -> None:
+    # Long: (112 - 100) / 10 = 1.2 <= 1.2 pass; 112.1 fails
+    assert check_atr_room(Direction.BULLISH, 112.0, 100.0, 105.0, 10.0)[0] is True
+    assert check_atr_room(Direction.BULLISH, 112.1, 100.0, 105.0, 10.0)[0] is False
+    # Short: (112 - 100) / 10 = 1.2 <= 1.2 pass; 99.9 fails
+    assert check_atr_room(Direction.BEARISH, 100.0, 105.0, 112.0, 10.0)[0] is True
+    assert check_atr_room(Direction.BEARISH, 99.9, 105.0, 112.0, 10.0)[0] is False
+    assert check_atr_room(Direction.BULLISH, 112.0, None, 105.0, 10.0)[0] is None
+
+
+def test_gate_candle_quality() -> None:
+    ts = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+    # Long top 30% -> close >= 107.0 for [100, 110]
+    assert check_candle_quality(Direction.BULLISH, _bar_1m(ts, 101.0, 110.0, 100.0, 107.0))[0] is True
+    assert check_candle_quality(Direction.BULLISH, _bar_1m(ts, 101.0, 110.0, 100.0, 106.9))[0] is False
+    # Short bottom 30% -> close <= 103.0 for [100, 110]
+    assert check_candle_quality(Direction.BEARISH, _bar_1m(ts, 109.0, 110.0, 100.0, 103.0))[0] is True
+    assert check_candle_quality(Direction.BEARISH, _bar_1m(ts, 109.0, 110.0, 100.0, 103.1))[0] is False
+    # Zero range -> False
+    assert check_candle_quality(Direction.BULLISH, _bar_1m(ts, 100.0, 100.0, 100.0, 100.0))[0] is False
+    assert check_candle_quality(Direction.BULLISH, None)[0] is None
+
+
+def test_gate_breakout_volume() -> None:
+    bo_ts = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+    prior_20 = [_bar_1m(bo_ts - timedelta(minutes=20 - i), 100, 101, 99, 100, vol=100) for i in range(20)]
+    # Exact 1.5x -> pass; 1.49x -> fail; future bar ignored
+    future_huge = _bar_1m(bo_ts + timedelta(minutes=1), 100, 101, 99, 100, vol=100_000)
+    assert check_breakout_volume(150, [*prior_20, future_huge], bo_ts)[0] is True
+    assert check_breakout_volume(149, prior_20, bo_ts)[0] is False
+    # Short side uses same volume check
+    assert check_breakout_volume(200, prior_20, bo_ts)[0] is True
+    # Fewer than 20 prior bars -> None
+    assert check_breakout_volume(500, prior_20[:19], bo_ts)[0] is None
+
+
+def test_gate_confirm_5m() -> None:
+    # 09:30..09:34 completes at breakout_ts=09:34 (alert_ts=09:35)
+    t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
+    bars_bull = [
+        _bar_1m(t0930 + timedelta(minutes=i), 104.0, 106.0, 103.5, 105.5 if i == 4 else 104.5)
+        for i in range(5)
+    ]
+    assert check_confirm_5m(Direction.BULLISH, bars_bull, t0930 + timedelta(minutes=4), 104.0, 99.0, 105.0, 98.0)[0] is True
+    # At 09:33, 09:30..09:34 is NOT completed yet -> missing if no earlier bucket!
+    assert check_confirm_5m(Direction.BULLISH, bars_bull[:4], t0930 + timedelta(minutes=3), 104.0, 99.0, 105.0, 98.0)[0] is None
+    # Fails when 5m close <= PDH
+    bars_fail = [
+        _bar_1m(t0930 + timedelta(minutes=i), 104.0, 105.5, 103.5, 104.8)
+        for i in range(5)
+    ]
+    assert check_confirm_5m(Direction.BULLISH, bars_fail, t0930 + timedelta(minutes=4), 104.0, 99.0, 105.0, 98.0)[0] is False
+    # Short mirror
+    bars_bear = [
+        _bar_1m(t0930 + timedelta(minutes=i), 98.5, 99.0, 97.0, 97.5 if i == 4 else 98.5)
+        for i in range(5)
+    ]
+    assert check_confirm_5m(Direction.BEARISH, bars_bear, t0930 + timedelta(minutes=4), 104.0, 99.0, 105.0, 98.0)[0] is True
+    assert check_confirm_5m(Direction.BEARISH, bars_fail, t0930 + timedelta(minutes=4), 104.0, 99.0, 105.0, 98.0)[0] is False
+    assert check_confirm_5m(Direction.BULLISH, None, t0930 + timedelta(minutes=4), 104.0, 99.0, 105.0, 98.0)[0] is None
+
+
+def test_gate_vwap_slope() -> None:
+    bo_ts = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+    prior_bar = _bar_1m(datetime(2026, 12, 21, 9, 30, tzinfo=IST), 100, 101, 99, 100, vwap=100.0)
+    assert check_vwap_slope(Direction.BULLISH, 100.1, [prior_bar], bo_ts)[0] is True
+    assert check_vwap_slope(Direction.BULLISH, 100.0, [prior_bar], bo_ts)[0] is False
+    assert check_vwap_slope(Direction.BEARISH, 99.9, [prior_bar], bo_ts)[0] is True
+    assert check_vwap_slope(Direction.BEARISH, 100.0, [prior_bar], bo_ts)[0] is False
+    assert check_vwap_slope(Direction.BULLISH, 100.1, [], bo_ts)[0] is None
+
+
+def test_gate_spread() -> None:
+    now_ts = datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST)
+    fresh_ts = datetime(2026, 12, 21, 9, 34, 58, tzinfo=IST)
+    stale_ts = datetime(2026, 12, 21, 9, 34, 50, tzinfo=IST)
+    # 100.00 / 100.05 -> spread = 0.05 / 100.025 * 100 = 0.0499875% <= 0.05% -> pass
+    assert check_spread({"bid_price": 100.00, "ask_price": 100.05, "book_updated_at": fresh_ts}, now_ts=now_ts)[0] is True
+    # 100.00 / 100.10 -> ~0.10% > 0.05% -> fail
+    assert check_spread({"bid_price": 100.00, "ask_price": 100.10, "book_updated_at": fresh_ts}, now_ts=now_ts)[0] is False
+    # Stale or missing -> None
+    assert check_spread({"bid_price": 100.00, "ask_price": 100.05, "book_updated_at": stale_ts}, now_ts=now_ts)[0] is None
+    assert check_spread({"bid_price": 100.00, "ask_price": None, "book_updated_at": fresh_ts}, now_ts=now_ts)[0] is None
+    assert check_spread(None, now_ts=now_ts)[0] is None
+
+
+def test_gate_event_block_and_loader(tmp_path: Path) -> None:
+    missing = tmp_path / "nope.json"
+    assert load_event_blocklist(missing, _DAY) is None
+    assert check_event_block("TCS", _DAY, None)[0] is None
+
+    bl_path = tmp_path / "events.json"
+    bl_path.write_text(json.dumps({"events": {"2026-12-21": ["tcs", "INFY"]}}), encoding="utf-8")
+    blocked = load_event_blocklist(bl_path, _DAY)
+    assert blocked == frozenset({"TCS", "INFY"})
+    assert check_event_block("TCS", _DAY, blocked)[0] is False
+    assert check_event_block("HDFCBANK", _DAY, blocked)[0] is True
+    assert load_event_blocklist(bl_path, date(2026, 12, 22)) == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_shadow_vs_enforce_and_confirm_5m_freshness(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gates_mode.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    inst = Instrument(
+        "NSE_EQ|GATECO", "NSE_EQ", "EQ", "NSE", "GATECO", "GATECO",
+        lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key="NSE_INDEX|Nifty Bank",
+    )
+    baseline = {
+        "orh": 104.0, "orl": 99.0, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0,
+        "ema20": 101.0, "ema50": 100.0, "atr14": 4.0,
+        "cumulative_volume": 6000.0, "tod_rvol_baseline_volume": 3000.0,
+    }
+    idx = {"ltp": 24010.0, "open": 24000.0, "previous_close": 24000.0}  # +0.04% -> fails MARKET_TREND (0.20%)
+    sec = {"ltp": 52100.0, "open": 52000.0, "previous_close": 52000.0}
+    fut = {"ltp": 107.0, "previous_close": 105.0, "oi": 105000, "previous_oi": 100000}
+    t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+    candle = Candle(inst.instrument_key, t0934, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9)
+    low_bar = Candle(inst.instrument_key, datetime(2026, 12, 21, 9, 25, tzinfo=IST), "1m", 104.2, 104.5, 104.0, 104.2, 300)
+
+    try:
+        # 1. Default shadow mode: MARKET_TREND fails and SPREAD is None, yet score=5 signal STILL alerts!
+        s_shadow = _settings()
+        sc_shadow = IntradayScanner(s_shadow, repo, PortfolioRiskManager(repo, s_shadow, trading_day_provider=lambda: _DAY))
+        sig = await sc_shadow.evaluate_completed_candle(
+            inst, candle, baseline, idx, sec, fut,
+            recent_1m_bars=[low_bar, candle], current_price=105.2, today_open=104.0,
+            day_low=104.0, day_high=105.3, quote_state=None, event_blocked_symbols=frozenset(),
+        )
+        assert sig is not None
+        assert sig.score == 5  # unchanged 5-factor score
+        assert sig.metadata["gates"]["MARKET_TREND"]["passed"] is False
+        assert sig.metadata["gates"]["MARKET_TREND"]["mode"] == "shadow"
+        assert sig.metadata["gates"]["SPREAD"]["passed"] is None
+
+        # 2. Enforce mode rejects on False (MARKET_TREND) and on None (SPREAD).
+        inst_enf_f = Instrument(
+            "NSE_EQ|ENFFAIL", "NSE_EQ", "EQ", "NSE", "ENFFAIL", "ENFFAIL",
+            lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key="NSE_INDEX|Nifty Bank",
+        )
+        s_enf_f = _settings(INTRADAY_GATE_MARKET_TREND="enforce")
+        sc_enf_f = IntradayScanner(s_enf_f, repo, PortfolioRiskManager(repo, s_enf_f, trading_day_provider=lambda: _DAY))
+        skips_f: list[str] = []
+        assert (
+            await sc_enf_f.evaluate_completed_candle(
+                inst_enf_f, Candle(inst_enf_f.instrument_key, t0934, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9),
+                baseline, idx, sec, fut,
+                recent_1m_bars=[Candle(inst_enf_f.instrument_key, low_bar.timestamp, "1m", 104.2, 104.5, 104.0, 104.2, 300)],
+                current_price=105.2, today_open=104.0, on_skip=skips_f.append,
+            )
+            is None
+        )
+        assert skips_f == ["gate_market_trend"]
+
+        inst_enf_n = Instrument(
+            "NSE_EQ|ENFNONE", "NSE_EQ", "EQ", "NSE", "ENFNONE", "ENFNONE",
+            lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key="NSE_INDEX|Nifty Bank",
+        )
+        s_enf_n = _settings(INTRADAY_GATE_SPREAD="enforce")
+        sc_enf_n = IntradayScanner(s_enf_n, repo, PortfolioRiskManager(repo, s_enf_n, trading_day_provider=lambda: _DAY))
+        skips_n: list[str] = []
+        assert (
+            await sc_enf_n.evaluate_completed_candle(
+                inst_enf_n, Candle(inst_enf_n.instrument_key, t0934, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9),
+                baseline, idx, sec, fut,
+                recent_1m_bars=[Candle(inst_enf_n.instrument_key, low_bar.timestamp, "1m", 104.2, 104.5, 104.0, 104.2, 300)],
+                current_price=105.2, quote_state=None, on_skip=skips_n.append,
+            )
+            is None
+        )
+        assert skips_n == ["gate_spread"]
+
+        # 3. CONFIRM_5M enforce explicitly widens freshness limit (5m -> 9m).
+        inst_5m = Instrument(
+            "NSE_EQ|CONF5M", "NSE_EQ", "EQ", "NSE", "CONF5M", "CONF5M",
+            lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key="NSE_INDEX|Nifty Bank",
+        )
+        t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
+        await repo.record_first_breakout(_DAY, inst_5m.instrument_key, Direction.BULLISH, t0930)
+        bars_5m = [
+            Candle(inst_5m.instrument_key, t0930 + timedelta(minutes=i), "1m", 104.2, 105.4, 104.0, 105.2, 400, vwap=104.9)
+            for i in range(5)
+        ]
+        # Evaluate at 09:36 (alert 09:37 -> age 7.0m): fails shadow (max 5m), passes enforce (max 9m).
+        bar_0936 = Candle(inst_5m.instrument_key, datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 105.0, 105.3, 104.8, 105.2, 500, vwap=104.9)
+        skips_shadow_age: list[str] = []
+        assert (
+            await sc_shadow.evaluate_completed_candle(
+                inst_5m, bar_0936, baseline, idx, sec, fut,
+                recent_1m_bars=[*bars_5m, bar_0936], current_price=105.2, on_skip=skips_shadow_age.append,
+            )
+            is None
+        )
+        assert skips_shadow_age == ["stale_breakout"]
+
+        s_c5 = _settings(INTRADAY_GATE_CONFIRM_5M="enforce", INTRADAY_MAX_BREAKOUT_AGE_MINUTES="5", INTRADAY_CONFIRM_5M_MAX_BREAKOUT_AGE_MINUTES="9")
+        sc_c5 = IntradayScanner(s_c5, repo, PortfolioRiskManager(repo, s_c5, trading_day_provider=lambda: _DAY))
+        sig_5m = await sc_c5.evaluate_completed_candle(
+            inst_5m, bar_0936, baseline, idx, sec, fut,
+            recent_1m_bars=[*bars_5m, bar_0936], current_price=105.2,
+        )
+        assert sig_5m is not None
+        assert sig_5m.metadata["effective_max_breakout_age_minutes"] == 9
+        assert sig_5m.metadata["gates"]["CONFIRM_5M"]["passed"] is True
+    finally:
+        await db.close()
+
+
+def test_backfill_preserves_opening_range_open_and_session_range_beyond_120m() -> None:
+    agg = CandleAggregator()
+    t0915 = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
+    # 150 bars (09:15..11:44): 09:15 scrolls out of the 120-bar deque, yet open/high/low survive!
+    bars = [
+        Candle(
+            "NSE_EQ|BACK",
+            t0915 + timedelta(minutes=i),
+            "1m",
+            open=100.0 if i == 0 else 105.0,
+            high=112.0 if i == 2 else 106.0,
+            low=100.0 if i == 0 else (97.0 if i == 1 else 104.0),
+            close=105.5,
+            volume=100,
+        )
+        for i in range(150)
+    ]
+    res = agg.seed_intraday_candles(
+        "NSE_EQ|BACK", bars, trading_day=_DAY, now=t0915 + timedelta(minutes=151)
+    )
+    assert res["opening_range_built"] is True
+    or_data = agg.get_opening_range("NSE_EQ|BACK")
+    assert or_data is not None and or_data["open"] == pytest.approx(100.0)
+    sess = agg.get_session_range("NSE_EQ|BACK", trading_day=_DAY)
+    assert sess is not None
+    assert sess["open"] == pytest.approx(100.0)
+    assert sess["high"] == pytest.approx(112.0)
+    assert sess["low"] == pytest.approx(97.0)
+
+
+@pytest.mark.asyncio
+async def test_combined_near_and_next_futures_oi_roll_and_stream_limit(tmp_path: Path) -> None:
+    from common.models import Tick
+
+    near = Instrument(
+        "NSE_FO|HDFCBANK_NEAR", "NSE_FO", "FUT", "NSE", "HDFCBANK26DECFUT", "HDFCBANK",
+        underlying_symbol="HDFCBANK", underlying_key="NSE_EQ|HDFCBANK", expiry_date=date(2026, 12, 31), lot_size=550,
+    )
+    nxt = Instrument(
+        "NSE_FO|HDFCBANK_NEXT", "NSE_FO", "FUT", "NSE", "HDFCBANK27JANFUT", "HDFCBANK",
+        underlying_symbol="HDFCBANK", underlying_key="NSE_EQ|HDFCBANK", expiry_date=date(2027, 1, 28), lot_size=550,
+    )
+    far = Instrument(
+        "NSE_FO|HDFCBANK_FAR", "NSE_FO", "FUT", "NSE", "HDFCBANK27FEBFUT", "HDFCBANK",
+        underlying_symbol="HDFCBANK", underlying_key="NSE_EQ|HDFCBANK", expiry_date=date(2027, 2, 25), lot_size=550,
+    )
+    eq = Instrument("NSE_EQ|HDFCBANK", "NSE_EQ", "EQ", "NSE", "HDFCBANK", "HDFCBANK", isin="INE040A01034")
+    idx = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+
+    # select_nearest_futures remains unchanged (only 1 per underlying).
+    assert [f.instrument_key for f in select_nearest_futures([far, nxt, near], _DAY)] == [near.instrument_key]
+    pair = select_near_and_next_futures([far, nxt, near], _DAY)
+    assert [f.instrument_key for f in pair["NSE_EQ|HDFCBANK"]] == [near.instrument_key, nxt.instrument_key]
+
+    # Stream selector includes next-month future when room permits, drops next-month FIRST when capped.
+    plan_full = select_stream_subscriptions([idx, eq, near, nxt, far], as_of=_DAY, max_subscriptions=10)
+    assert plan_full["subscription_keys"] == [idx.instrument_key, eq.instrument_key, near.instrument_key, nxt.instrument_key]
+    assert plan_full["counts"]["next_futures"] == 1
+
+    plan_tight = select_stream_subscriptions([idx, eq, near, nxt, far], as_of=_DAY, max_subscriptions=3)
+    assert plan_tight["subscription_keys"] == [idx.instrument_key, eq.instrument_key, near.instrument_key]
+    assert nxt.instrument_key in plan_tight["dropped_keys"]
+
+    # Combined (near + next) OI: near drops -20k, next rises +30k -> combined +10k!
+    db = Database(tmp_path / "fut_roll.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    try:
+        prev_day = date(2026, 12, 18)
+        await repo.save_futures_oi(near.instrument_key, "HDFCBANK", near.expiry_date, prev_day, 100.0, 100_000)
+        await repo.save_futures_oi(nxt.instrument_key, "HDFCBANK", nxt.expiry_date, prev_day, 101.0, 20_000)
+        agg = CandleAggregator()
+        t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+        agg.process_tick(Tick(near.instrument_key, t0934, 102.0, oi=80_000))
+        agg.process_tick(Tick(nxt.instrument_key, t0934, 103.0, oi=50_000))
+
+        state, issue = await _build_live_futures_state(near, _DAY, t0934, agg, repo, next_fut=nxt)
+        assert issue is None
+        assert state["oi_source"] == "near_plus_next"
+        assert state["oi"] == 130_000
+        assert state["previous_oi"] == 120_000
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_reports_spread_not_replayable(tmp_path: Path) -> None:
+    settings = _settings(DATABASE_PATH=str(tmp_path / "live_unused.db"))
+    report = await replay_days(
+        settings=settings,
+        replay_db_path=tmp_path / "rep_spread.db",
+        instruments=[Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")],
+        trading_days=[_DAY],
+        daily_bars_by_key={},
+        intraday_1m_by_key={},
+    )
+    assert report["non_replayable_gates"] == list(NON_REPLAYABLE_GATES) == ["SPREAD"]
+    formatted = format_replay_report(report)
+    assert "SPREAD (not replayable from candles)" in formatted
+
+
+@pytest.mark.asyncio
+async def test_intraday_handler_caches_day_lookups_but_refreshes_ban_status(tmp_path: Path) -> None:
+    from common.models import Tick
+    from main import build_application
+
+    settings = _settings(
+        DATABASE_PATH=str(tmp_path / "cache.db"),
+        LOG_PATH=str(tmp_path / "cache.log"),
+    )
+    ctx = await build_application(settings)
+    try:
+        nifty = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+        bank = Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank")
+        eq = Instrument(
+            "NSE_EQ|CACHECO", "NSE_EQ", "EQ", "NSE", "CACHECO", "CACHECO",
+            lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key=bank.instrument_key,
+        )
+        await ctx.repository.upsert_instruments([nifty, bank, eq])
+        await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "is_complete": True})
+        await ctx.repository.save_fno_ban_status(_DAY, fetched_ok=True, banned_symbols=[])
+
+        t0915 = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
+        t0925 = datetime(2026, 12, 21, 9, 25, tzinfo=IST)
+        t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
+        t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+        t0935 = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+        ctx.stream_manager._running = True
+        ctx.stream_manager._connected = True
+        ctx.stream_manager._last_tick_ts = t0935
+        ctx.stream_manager._clock = lambda: t0935
+
+        for tk in (
+            Tick(eq.instrument_key, t0915, 100.0, atp=100.0, vtt=1000),
+            Tick(eq.instrument_key, t0925, 104.0, atp=102.0, vtt=1500),
+            Tick(eq.instrument_key, t0930, 104.0, atp=104.0, vtt=2000),
+            Tick(nifty.instrument_key, t0934, 24100.0),
+            Tick(bank.instrument_key, t0934, 52200.0),
+        ):
+            ctx.aggregator.process_tick(tk)
+
+        calls = {"inst": 0, "bl": 0, "ban": 0}
+        orig_inst = ctx.repository.get_instrument
+        orig_bl = ctx.repository.get_daily_baseline
+        orig_ban = ctx.repository.get_fno_ban_status
+
+        async def count_inst(key: str):
+            calls["inst"] += 1
+            return await orig_inst(key)
+
+        async def count_bl(key: str, day: date):
+            calls["bl"] += 1
+            return await orig_bl(key, day)
+
+        async def count_ban(day: date):
+            calls["ban"] += 1
+            return await orig_ban(day)
+
+        ctx.repository.get_instrument = count_inst  # type: ignore[method-assign]
+        ctx.repository.get_daily_baseline = count_bl  # type: ignore[method-assign]
+        ctx.repository.get_fno_ban_status = count_ban  # type: ignore[method-assign]
+
+        c1 = Candle(eq.instrument_key, t0934, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9)
+        c2 = Candle(eq.instrument_key, t0935, "1m", 105.0, 105.4, 104.8, 105.3, 500, vwap=104.9)
+        await ctx.scheduler._intraday_candle_handler(c1)
+        assert calls["inst"] == 1 and calls["bl"] == 3 and calls["ban"] == 1
+
+        # Second bar hits day cache for inst & baselines, yet refreshes ban status.
+        await ctx.repository.save_fno_ban_status(_DAY, fetched_ok=True, banned_symbols=["CACHECO"])
+        await ctx.scheduler._intraday_candle_handler(c2)
+        assert calls["inst"] == 1 and calls["bl"] == 3 and calls["ban"] == 2
+    finally:
+        await ctx.scheduler.shutdown()
+        await ctx.stream_manager.stop()
+        if ctx._stop_workers is not None:
+            await ctx._stop_workers()
+        await ctx.upstox_client.close()
+        await ctx.database.close()

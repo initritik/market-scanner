@@ -22,6 +22,7 @@ from risk.charges import (
 )
 from risk.portfolio import PortfolioRiskManager
 from risk.sizing import calculate_equity_quantity, calculate_target
+from scanners.intraday_gates import evaluate_quality_gates, gate_modes_from_settings
 from storage.repositories import ScannerRepository
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,20 @@ def _extract_opening_range(baseline: dict[str, Any]) -> tuple[float | None, floa
     return orh, orl
 
 
+def _extract_today_open(baseline: dict[str, Any], explicit_open: float | None = None) -> float | None:
+    direct = _positive_float(explicit_open)
+    if direct is not None:
+        return direct
+    for key in ("today_open", "or_open"):
+        val = _positive_float(baseline.get(key))
+        if val is not None:
+            return val
+    nested = baseline.get("opening_range")
+    if isinstance(nested, dict):
+        return _positive_float(nested.get("open"))
+    return None
+
+
 def _extract_futures_changes(futures_state: dict[str, Any] | None) -> tuple[float | None, float | None]:
     """Return ``(price_change, oi_change)`` or ``(None, None)`` when unavailable."""
     if not isinstance(futures_state, dict):
@@ -154,6 +169,11 @@ class IntradayScanner:
         *,
         recent_1m_bars: Sequence[Candle] | None = None,
         current_price: float | None = None,
+        today_open: float | None = None,
+        day_low: float | None = None,
+        day_high: float | None = None,
+        quote_state: dict[str, Any] | None = None,
+        event_blocked_symbols: frozenset[str] | set[str] | None = None,
         on_skip: Callable[[str], None] | None = None,
     ) -> Signal | None:
         """Evaluate a completed 1m candle; persist and return a Signal if triggered."""
@@ -297,7 +317,16 @@ class IntradayScanner:
         if first_breakout_ts is None:
             first_breakout_ts = breakout_ts
         breakout_age_minutes = (alert_ts - to_ist(first_breakout_ts)).total_seconds() / 60.0
-        fresh_ok = breakout_age_minutes <= self._settings.intraday_max_breakout_age_minutes
+        # When CONFIRM_5M is enforced, explicitly allow enough freshness for the 5m bar to close.
+        effective_max_breakout_age_minutes = (
+            max(
+                self._settings.intraday_max_breakout_age_minutes,
+                self._settings.intraday_confirm_5m_max_breakout_age_minutes,
+            )
+            if self._settings.intraday_gate_confirm_5m == "enforce"
+            else self._settings.intraday_max_breakout_age_minutes
+        )
+        fresh_ok = breakout_age_minutes <= effective_max_breakout_age_minutes
 
         # Stop-loss references the low (high for bearish) of the last completed 15m of 1m bars.
         window_start = breakout_ts - timedelta(minutes=self._settings.intraday_stop_lookback_minutes - 1)
@@ -383,7 +412,7 @@ class IntradayScanner:
             "FRESH_BREAKOUT": {
                 "passed": fresh_ok,
                 "value": round(breakout_age_minutes, 2),
-                "reason": "ok" if fresh_ok else f"age {breakout_age_minutes:.1f}m > {self._settings.intraday_max_breakout_age_minutes}m",
+                "reason": "ok" if fresh_ok else f"age {breakout_age_minutes:.1f}m > {effective_max_breakout_age_minutes}m",
             },
             "MIN_STOP_PCT": {
                 "passed": min_stop_ok if stop_valid else False,
@@ -404,6 +433,39 @@ class IntradayScanner:
                 ),
             },
         }
+
+        resolved_today_open = _extract_today_open(baseline, today_open)
+        resolved_day_low = _positive_float(day_low) if day_low is not None else _positive_float(baseline.get("day_low"))
+        resolved_day_high = _positive_float(day_high) if day_high is not None else _positive_float(baseline.get("day_high"))
+        quality_gates = evaluate_quality_gates(
+            settings=self._settings,
+            direction=cand_direction,
+            symbol=symbol_upper,
+            trading_day=trading_day,
+            candle=candle,
+            breakout_ts=breakout_ts,
+            alert_ts=alert_ts,
+            today_open=resolved_today_open,
+            day_low=resolved_day_low,
+            day_high=resolved_day_high,
+            entry_price=entry_price if stop_valid else None,
+            stop_loss=stop_loss if stop_valid else None,
+            target_price=target_1,
+            orh=orh,
+            orl=orl,
+            pdh=pdh,
+            pdl=pdl,
+            pdc=_finite_float(baseline.get("pdc")),
+            ema20=_finite_float(baseline.get("ema20")),
+            ema50=_finite_float(baseline.get("ema50")),
+            atr14=_finite_float(baseline.get("atr14")),
+            index_state=index_state,
+            sector_state=sector_state,
+            recent_1m_bars=recent_1m_bars,
+            quote_state=quote_state,
+            blocked_symbols=event_blocked_symbols,
+        )
+        candidate_gates.update(quality_gates)
 
         candidate_features: dict[str, Any] = {
             "orh": orh,
@@ -434,6 +496,10 @@ class IntradayScanner:
             "suggested_qty": suggested_qty,
             "tick_size": float(tick_size),
             "breakout_age_minutes": round(breakout_age_minutes, 2),
+            "effective_max_breakout_age_minutes": effective_max_breakout_age_minutes,
+            "today_open": resolved_today_open,
+            "day_low": resolved_day_low,
+            "day_high": resolved_day_high,
             "distance_from_entry_r": round(distance_from_entry_r, 4) if distance_from_entry_r is not None else None,
             "stop_distance_pct": round(stop_distance_pct, 4) if stop_distance_pct is not None else None,
             "target_distance_pct": round(target_distance_pct, 4) if target_distance_pct is not None else None,
@@ -534,7 +600,7 @@ class IntradayScanner:
                 symbol_upper,
                 to_ist(first_breakout_ts).strftime("%H:%M"),
                 breakout_age_minutes,
-                self._settings.intraday_max_breakout_age_minutes,
+                effective_max_breakout_age_minutes,
             )
             await _log_candidate(alerted=False, skip_reason="stale_breakout")
             if on_skip is not None:
@@ -584,6 +650,27 @@ class IntradayScanner:
         if suggested_qty <= 0:
             await _log_candidate(alerted=False, skip_reason="qty_zero")
             return None
+
+        # Enforce quality gates configured as "enforce" (False or None rejects).
+        gate_modes = gate_modes_from_settings(self._settings)
+        for gate_name, gate_res in quality_gates.items():
+            if gate_modes.get(gate_name) != "enforce":
+                continue
+            if gate_res.get("passed") is not True:
+                skip_code = f"gate_{gate_name.lower()}"
+                logger.info(
+                    "Skipping intraday %s signal for %s: gate %s rejected (passed=%s, value=%r, reason=%s).",
+                    direction.value,
+                    symbol_upper,
+                    gate_name,
+                    gate_res.get("passed"),
+                    gate_res.get("value"),
+                    gate_res.get("reason"),
+                )
+                await _log_candidate(alerted=False, skip_reason=skip_code)
+                if on_skip is not None:
+                    on_skip(skip_code)
+                return None
 
         # Non-blocking sector concentration warning.
         concentration_info = (
@@ -650,6 +737,7 @@ class IntradayScanner:
             "entry_valid_minutes": self._settings.intraday_entry_valid_minutes,
             "valid_until": valid_until_ts.isoformat(),
             "breakout_age_minutes": round(breakout_age_minutes, 2),
+            "effective_max_breakout_age_minutes": effective_max_breakout_age_minutes,
             "trigger_level": trigger_level,
             "trigger_level_entry": trigger_level_entry,
             "current_price": live_price,
@@ -680,8 +768,10 @@ class IntradayScanner:
             "futures_oi": fut_oi,
             "futures_price_change": fut_price_change,
             "futures_oi_change": fut_oi_change,
+            "futures_oi_source": futures_state.get("oi_source") if isinstance(futures_state, dict) else None,
             "index_alignment": index_alignment,
             "sector_alignment": sector_alignment,
+            "gates": quality_gates,
             "scores": {
                 "index_sector_alignment": score_index_sector,
                 "opening_range_breakout": score_orb,

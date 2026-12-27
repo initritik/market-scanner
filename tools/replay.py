@@ -43,11 +43,14 @@ from upstox.rest_client import UpstoxRestClient
 logger = logging.getLogger(__name__)
 _MAX_FUTURES_OI_AGE_DAYS = 7
 _MAX_FUTURES_EXPIRY_DAYS = 35
+_MAX_NEXT_FUTURES_EXPIRY_DAYS = 70
+NON_REPLAYABLE_GATES: tuple[str, ...] = ("SPREAD",)
 
 REPLAY_LIMITS: tuple[str, ...] = (
     "Upstox V3 historical 1m equity candles omit exchange-reported ATP/VWAP; replay computes causal cumulative typical-price VWAP from 09:15..t when vwap is missing.",
     "Upstox V3 /v3/historical-candle serves only active/unexpired futures contracts; expired futures contracts require Upstox's /v2/expired-instruments/* API (Plus Plan), so futures_oi_buildup scores 0 whenever futures data is unavailable.",
-    "Historical NSE F&O ban list, mute_all overrides, live WebSocket stale skips, and intrabar tick chase past bar close are not reproduced.",
+    "Historical NSE F&O ban list, event blocklist, mute_all overrides, live WebSocket stale skips, and intrabar tick chase past bar close are not reproduced.",
+    "Gate SPREAD is not replayable from candles (historical bid/ask quotes are unavailable).",
     "Intrabar tick order inside a 1m OHLC bar is unknown; conservative stop-first resolution applies on same-bar conflicts.",
     "Upstox V3 1m history retention is limited to recent months and fetched in <= 27-day chunks under rate limits.",
     "Universe is today's active constituent list (survivorship bias) and historical bid/ask spread is unavailable.",
@@ -90,29 +93,46 @@ def _validate_separate_db(settings: Settings, replay_db_path: Path) -> Path:
     return resolved_replay
 
 
-def _select_nearest_fut_for_day(
+def _select_near_and_next_fut_for_day(
     eq: Instrument,
     futures_instruments: Sequence[Instrument],
     day: date,
-) -> Instrument | None:
+) -> tuple[Instrument | None, Instrument | None]:
     eq_symbol = eq.trading_symbol.strip().upper()
-    candidates = [
+    matching = [
         fut
         for fut in futures_instruments
         if fut.active
         and fut.segment == "NSE_FO"
         and fut.instrument_type == "FUT"
         and fut.expiry_date is not None
-        and 0 <= (fut.expiry_date - day).days <= _MAX_FUTURES_EXPIRY_DAYS
+        and fut.expiry_date >= day
         and (
             (fut.underlying_key is not None and fut.underlying_key == eq.instrument_key)
             or (fut.underlying_symbol is not None and fut.underlying_symbol.strip().upper() == eq_symbol)
         )
     ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda f: (f.expiry_date or day, f.instrument_key))
-    return candidates[0]
+    if not matching:
+        return None, None
+    matching.sort(key=lambda f: (f.expiry_date or day, f.instrument_key))
+    near_fut = matching[0]
+    assert near_fut.expiry_date is not None
+    if not (0 <= (near_fut.expiry_date - day).days <= _MAX_FUTURES_EXPIRY_DAYS):
+        return None, None
+    next_fut: Instrument | None = None
+    if len(matching) >= 2 and matching[1].expiry_date is not None:
+        if 0 <= (matching[1].expiry_date - day).days <= _MAX_NEXT_FUTURES_EXPIRY_DAYS:
+            next_fut = matching[1]
+    return near_fut, next_fut
+
+
+def _select_nearest_fut_for_day(
+    eq: Instrument,
+    futures_instruments: Sequence[Instrument],
+    day: date,
+) -> Instrument | None:
+    near_fut, _ = _select_near_and_next_fut_for_day(eq, futures_instruments, day)
+    return near_fut
 
 
 def _index_1m_bars(
@@ -211,7 +231,9 @@ async def replay_days(
             eq_rvol_baselines: dict[str, dict[str, Any]] = {}
             idx_pdc: dict[str, float] = {}
             eq_nearest_fut: dict[str, Instrument | None] = {}
+            eq_next_fut: dict[str, Instrument | None] = {}
             eq_prev_fut_daily: dict[str, Candle | None] = {}
+            eq_prev_next_fut_daily: dict[str, Candle | None] = {}
 
             for idx_inst in indices:
                 hist = prev_daily_by_key.get(idx_inst.instrument_key, [])
@@ -227,8 +249,9 @@ async def replay_days(
                 if computed.get("pdh") is None or computed.get("pdl") is None:
                     continue
 
-                nearest_fut = _select_nearest_fut_for_day(eq, futures_instruments, day)
+                nearest_fut, next_fut = _select_near_and_next_fut_for_day(eq, futures_instruments, day)
                 eq_nearest_fut[eq.instrument_key] = nearest_fut
+                eq_next_fut[eq.instrument_key] = next_fut
                 prev_fut_bar: Candle | None = None
                 if nearest_fut is not None and futures_daily_by_key:
                     fut_hist = sorted(
@@ -242,6 +265,19 @@ async def replay_days(
                     if fut_hist:
                         prev_fut_bar = fut_hist[-1]
                 eq_prev_fut_daily[eq.instrument_key] = prev_fut_bar
+                prev_next_fut_bar: Candle | None = None
+                if next_fut is not None and futures_daily_by_key:
+                    next_hist = sorted(
+                        (
+                            b
+                            for b in futures_daily_by_key.get(next_fut.instrument_key, ())
+                            if to_ist(b.timestamp).date() < day
+                        ),
+                        key=lambda b: b.timestamp,
+                    )
+                    if next_hist:
+                        prev_next_fut_bar = next_hist[-1]
+                eq_prev_next_fut_daily[eq.instrument_key] = prev_next_fut_bar
                 prev_fut_oi = (
                     prev_fut_bar.oi_close
                     if (
@@ -305,12 +341,21 @@ async def replay_days(
             or_end = or_start + timedelta(minutes=15)
 
             latest_idx_price: dict[str, float] = {}
+            latest_idx_open: dict[str, float] = {}
             latest_fut_bar: dict[str, Candle] = {}
             cum_vol: dict[str, int] = {eq.instrument_key: 0 for eq in equities}
             cum_pv: dict[str, float] = {eq.instrument_key: 0.0 for eq in equities}
             or_bars: dict[str, list[Candle]] = {eq.instrument_key: [] for eq in equities}
+            day_low_map: dict[str, float] = {}
+            day_high_map: dict[str, float] = {}
+            recent_len = max(
+                settings.intraday_stop_lookback_minutes,
+                settings.intraday_breakout_vol_lookback + 1,
+                settings.intraday_vwap_slope_minutes + 1,
+                10,
+            )
             recent_1m: dict[str, deque[Candle]] = {
-                eq.instrument_key: deque(maxlen=settings.intraday_stop_lookback_minutes) for eq in equities
+                eq.instrument_key: deque(maxlen=recent_len) for eq in equities
             }
 
             # 3. Minute-by-minute causal replay.
@@ -322,6 +367,8 @@ async def replay_days(
                     idx_bar = bars_by_key_day.get(idx_inst.instrument_key, {}).get(day, {}).get(ts)
                     if idx_bar is not None:
                         latest_idx_price[idx_inst.instrument_key] = float(idx_bar.close)
+                        if idx_inst.instrument_key not in latest_idx_open and or_start <= ts < or_end:
+                            latest_idx_open[idx_inst.instrument_key] = float(idx_bar.open)
 
                 for fut_inst in futures_instruments:
                     fbar = fut_bars_by_key_day.get(fut_inst.instrument_key, {}).get(day, {}).get(ts)
@@ -334,6 +381,8 @@ async def replay_days(
                         "ltp": latest_idx_price[resolved_benchmark_key],
                         "previous_close": idx_pdc[resolved_benchmark_key],
                     }
+                    if resolved_benchmark_key in latest_idx_open:
+                        index_state["open"] = latest_idx_open[resolved_benchmark_key]
 
                 for eq in equities:
                     bar = bars_by_key_day.get(eq.instrument_key, {}).get(day, {}).get(ts)
@@ -364,6 +413,8 @@ async def replay_days(
                     )
                     if or_start <= ts < or_end:
                         or_bars[key].append(causal_bar)
+                    day_low_map[key] = min(day_low_map[key], causal_bar.low) if key in day_low_map else causal_bar.low
+                    day_high_map[key] = max(day_high_map[key], causal_bar.high) if key in day_high_map else causal_bar.high
                     recent_1m[key].append(causal_bar)
 
                     # Opening range is only visible after 09:30 IST.
@@ -382,6 +433,7 @@ async def replay_days(
                     baseline = dict(stored_bl)
                     baseline["orh"] = max(b.high for b in or_bars[key])
                     baseline["orl"] = min(b.low for b in or_bars[key])
+                    baseline["today_open"] = or_bars[key][0].open
                     baseline["cumulative_volume"] = cum_vol[key]
                     if tod_val is not None:
                         baseline["tod_rvol_baseline_volume"] = tod_val
@@ -393,14 +445,18 @@ async def replay_days(
                             "ltp": latest_idx_price[sec_key],
                             "previous_close": idx_pdc[sec_key],
                         }
+                        if sec_key in latest_idx_open:
+                            sector_state["open"] = latest_idx_open[sec_key]
 
-                    # Causal futures state (price + OI vs prior session daily bar).
+                    # Causal futures state (price + combined near+next OI when both exist).
                     stock_day_key = (day, key)
                     stock_day_futures_seen.setdefault(stock_day_key, False)
                     fut_evaluated += 1
                     futures_state: dict[str, Any] = {}
                     nearest_fut = eq_nearest_fut.get(key)
+                    next_fut = eq_next_fut.get(key)
                     prev_fut_bar = eq_prev_fut_daily.get(key)
+                    prev_next_bar = eq_prev_next_fut_daily.get(key)
                     if nearest_fut is None:
                         _record_fut_unavailable("expired_contract_unavailable")
                     elif prev_fut_bar is None:
@@ -418,11 +474,29 @@ async def replay_days(
                         elif cur_fut_bar.oi_close is None:
                             _record_fut_unavailable("missing_bar_oi")
                         else:
+                            near_oi = int(cur_fut_bar.oi_close)
+                            near_prev_oi = int(prev_fut_bar.oi_close)
+                            oi_val = near_oi
+                            prev_oi_val = near_prev_oi
+                            oi_source = "near_only"
+                            if (
+                                next_fut is not None
+                                and prev_next_bar is not None
+                                and to_ist(prev_next_bar.timestamp).date() == to_ist(prev_fut_bar.timestamp).date()
+                                and prev_next_bar.oi_close is not None
+                                and next_fut.instrument_key in latest_fut_bar
+                            ):
+                                cur_next_bar = latest_fut_bar[next_fut.instrument_key]
+                                if to_ist(cur_next_bar.timestamp) >= ts and cur_next_bar.oi_close is not None:
+                                    oi_val = near_oi + int(cur_next_bar.oi_close)
+                                    prev_oi_val = near_prev_oi + int(prev_next_bar.oi_close)
+                                    oi_source = "near_plus_next"
                             futures_state = {
                                 "ltp": float(cur_fut_bar.close),
                                 "previous_close": float(prev_fut_bar.close),
-                                "oi": int(cur_fut_bar.oi_close),
-                                "previous_oi": int(prev_fut_bar.oi_close),
+                                "oi": oi_val,
+                                "previous_oi": prev_oi_val,
+                                "oi_source": oi_source,
                             }
                             fut_available += 1
                             stock_day_futures_seen[stock_day_key] = True
@@ -436,6 +510,11 @@ async def replay_days(
                         futures_state=futures_state,
                         recent_1m_bars=list(recent_1m[key]),
                         current_price=causal_bar.close,
+                        today_open=or_bars[key][0].open,
+                        day_low=day_low_map.get(key),
+                        day_high=day_high_map.get(key),
+                        quote_state=None,
+                        event_blocked_symbols=None,
                     )
                     if sig is not None:
                         await repo.record_signal_alert_sent(sig.id, sim_sent_at)
@@ -489,6 +568,7 @@ async def replay_days(
                 "fetch_failures": futures_fetch_failures,
                 "by_reason": dict(sorted(fut_unavailable_by_reason.items())),
             },
+            "non_replayable_gates": list(NON_REPLAYABLE_GATES),
             "limits": list(REPLAY_LIMITS),
         }
     finally:
@@ -531,7 +611,7 @@ async def run_replay_from_upstox(
         if inst.active
         and inst.instrument_type == "FUT"
         and inst.expiry_date is not None
-        and start_day <= inst.expiry_date <= end_day + timedelta(days=_MAX_FUTURES_EXPIRY_DAYS)
+        and start_day <= inst.expiry_date <= end_day + timedelta(days=_MAX_NEXT_FUTURES_EXPIRY_DAYS)
         and (
             (inst.underlying_key is not None and inst.underlying_key in selected_eq_keys)
             or (inst.underlying_symbol is not None and inst.underlying_symbol.strip().upper() in selected_eq_symbols)
@@ -675,6 +755,12 @@ def format_replay_report(report: dict[str, Any]) -> str:
         lines.append(heading)
         for label, b in stats.get(key_name, {}).items():
             lines.append(_fmt_bucket_line(label, b))
+
+    non_replayable = report.get("non_replayable_gates")
+    if isinstance(non_replayable, list) and non_replayable:
+        lines.append(
+            "Non-replayable gates: " + ", ".join(f"{g} (not replayable from candles)" for g in non_replayable)
+        )
 
     lines.append("LIMITS:")
     for lim in report["limits"]:

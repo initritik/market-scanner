@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import signal
+import time as time_mod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -36,12 +37,13 @@ from risk.ranking import build_top_opportunities_report
 from scanners.expiry import ExpiryManager, ExpiryRepository
 from scanners.fno import FNOScanner
 from scanners.intraday import IntradayScanner
+from scanners.intraday_gates import load_event_blocklist
 from scanners.swing import SwingScanner
 from storage.backup import backup_database
 from storage.db import Database
 from storage.repositories import ScannerRepository
 from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
-from upstox.instruments import select_nearest_futures
+from upstox.instruments import select_near_and_next_futures, select_nearest_futures
 from upstox.quotes import get_ltp_quotes
 from upstox.rest_client import UpstoxRestClient
 from upstox.stream_manager import StreamManager
@@ -331,6 +333,8 @@ async def _build_live_index_state(
     candle_start: datetime,
     aggregator: CandleAggregator,
     repository: ScannerRepository,
+    *,
+    baseline_cache: dict[str, dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Build live index/sector state using stored premarket pdc (fallback: same-session feed cp)."""
     if not instrument_key:
@@ -344,7 +348,12 @@ async def _build_live_index_state(
     if ltp is None:
         return {}, "missing"
 
-    baseline = await repository.get_daily_baseline(instrument_key, trading_day)
+    if baseline_cache is not None and instrument_key in baseline_cache:
+        baseline = baseline_cache[instrument_key]
+    else:
+        baseline = await repository.get_daily_baseline(instrument_key, trading_day)
+        if baseline_cache is not None and baseline is not None:
+            baseline_cache[instrument_key] = baseline
     prev_close = baseline.get("pdc") if baseline is not None else None
     if prev_close is None or prev_close <= 0:
         feed_cp = quote.get("previous_close")
@@ -352,7 +361,11 @@ async def _build_live_index_state(
     if prev_close is None:
         return {}, "missing_prev_close"
 
-    return {"ltp": ltp, "previous_close": prev_close}, None
+    state: dict[str, Any] = {"ltp": ltp, "previous_close": prev_close}
+    opening_range = aggregator.get_opening_range(instrument_key)
+    if opening_range is not None and opening_range.get("trading_day") == trading_day:
+        state["open"] = opening_range["open"]
+    return state, None
 
 
 async def _build_live_futures_state(
@@ -361,8 +374,11 @@ async def _build_live_futures_state(
     candle_start: datetime,
     aggregator: CandleAggregator,
     repository: ScannerRepository,
+    *,
+    next_fut: Instrument | None = None,
+    prev_futures_oi_cache: dict[str, dict[str, Any] | None] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    """Build futures state for the nearest unexpired future vs prior-session close and OI."""
+    """Build futures state vs prior-session close and combined (near + next) OI when available."""
     if nearest_fut is None:
         return {}, "missing_contract"
 
@@ -372,7 +388,13 @@ async def _build_live_futures_state(
     if not _is_quote_fresh(quote, trading_day, candle_start):
         return {}, "stale_quote"
 
-    prev_fut = await repository.get_latest_futures_oi(nearest_fut.instrument_key, before_date=trading_day)
+    fut_key = nearest_fut.instrument_key
+    if prev_futures_oi_cache is not None and fut_key in prev_futures_oi_cache:
+        prev_fut = prev_futures_oi_cache[fut_key]
+    else:
+        prev_fut = await repository.get_latest_futures_oi(fut_key, before_date=trading_day)
+        if prev_futures_oi_cache is not None and prev_fut is not None:
+            prev_futures_oi_cache[fut_key] = prev_fut
     if prev_fut is None:
         return {}, "missing_prev_oi"
     prev_day = date.fromisoformat(str(prev_fut["trading_day"]))
@@ -383,11 +405,43 @@ async def _build_live_futures_state(
         "ltp": quote["ltp"],
         "previous_close": prev_fut["closing_price"],
     }
-    if quote.get("oi") is not None and prev_fut.get("open_interest") is not None:
-        state["oi"] = quote["oi"]
-        state["previous_oi"] = prev_fut["open_interest"]
-        return state, None
-    return state, "missing_live_oi"
+    if quote.get("oi") is None or prev_fut.get("open_interest") is None:
+        return state, "missing_live_oi"
+
+    near_oi = quote["oi"]
+    near_prev_oi = prev_fut["open_interest"]
+    if next_fut is not None:
+        next_quote = aggregator.get_latest_quote(next_fut.instrument_key)
+        if (
+            next_quote is not None
+            and _is_quote_fresh(next_quote, trading_day, candle_start)
+            and next_quote.get("oi") is not None
+        ):
+            next_key = next_fut.instrument_key
+            if prev_futures_oi_cache is not None and next_key in prev_futures_oi_cache:
+                prev_next = prev_futures_oi_cache[next_key]
+            else:
+                prev_next = await repository.get_latest_futures_oi(next_key, before_date=trading_day)
+                if prev_futures_oi_cache is not None and prev_next is not None:
+                    prev_futures_oi_cache[next_key] = prev_next
+            if (
+                prev_next is not None
+                and str(prev_next["trading_day"]) == str(prev_fut["trading_day"])
+                and prev_next.get("open_interest") is not None
+            ):
+                state["oi"] = near_oi + next_quote["oi"]
+                state["previous_oi"] = near_prev_oi + prev_next["open_interest"]
+                state["oi_source"] = "near_plus_next"
+                state["near_oi"] = near_oi
+                state["next_oi"] = next_quote["oi"]
+                state["near_prev_oi"] = near_prev_oi
+                state["next_prev_oi"] = prev_next["open_interest"]
+                return state, None
+
+    state["oi"] = near_oi
+    state["previous_oi"] = near_prev_oi
+    state["oi_source"] = "near_only"
+    return state, None
 
 
 async def build_application(settings: Settings) -> ApplicationContext:
@@ -1054,7 +1108,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         counts = plan["counts"]
         logger.info(
             "Starting WebSocket stream with %d/%d keys "
-            "(open_trade_legs=%d, indices=%d, equities=%d, futures=%d, dropped=%d).",
+            "(open_trade_legs=%d, indices=%d, equities=%d, futures=%d, dropped=%d, next_futures=%d).",
             counts["total"],
             max_subscriptions,
             counts["open_trade_legs"],
@@ -1062,6 +1116,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             counts["equities"],
             counts["futures"],
             counts["dropped"],
+            counts.get("next_futures", 0),
         )
         if plan["dropped_open_trade_legs"]:
             logger.error(
@@ -1247,13 +1302,60 @@ async def build_application(settings: Settings) -> ApplicationContext:
         return signals
 
     interval_stats: dict[datetime, dict[str, Any]] = {}
-    tod_rvol_cache: dict[tuple[date, str], dict[str, Any] | None] = {}
+    intraday_day_cache: dict[str, Any] = {
+        "trading_day": None,
+        "instruments": {},
+        "baselines": {},
+        "prev_futures_oi": {},
+        "tod_rvol": {},
+    }
     interval_context: dict[str, Any] = {
         "bucket_start": None,
         "nifty_key": None,
         "nearest_by_key": {},
         "nearest_by_symbol": {},
+        "next_by_key": {},
+        "next_by_symbol": {},
     }
+    blocklist_cache: dict[str, Any] = {
+        "trading_day": None,
+        "mtime": None,
+        "checked_mono": 0.0,
+        "symbols": None,
+    }
+
+    def _get_event_blocked_symbols(trading_day: date) -> frozenset[str] | None:
+        now_mono = time_mod.monotonic()
+        if (
+            blocklist_cache["trading_day"] == trading_day
+            and (now_mono - float(blocklist_cache["checked_mono"])) < 1.0
+        ):
+            return blocklist_cache["symbols"]
+        path = settings.event_blocklist_path
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            blocklist_cache.update(
+                {"trading_day": trading_day, "mtime": None, "checked_mono": now_mono, "symbols": None}
+            )
+            return None
+        if blocklist_cache["trading_day"] != trading_day or blocklist_cache["mtime"] != mtime:
+            symbols = load_event_blocklist(path, trading_day)
+            blocklist_cache.update(
+                {"trading_day": trading_day, "mtime": mtime, "checked_mono": now_mono, "symbols": symbols}
+            )
+        else:
+            blocklist_cache["checked_mono"] = now_mono
+        return blocklist_cache["symbols"]
+
+    def _get_intraday_day_cache(trading_day: date) -> dict[str, Any]:
+        if intraday_day_cache["trading_day"] != trading_day:
+            intraday_day_cache["trading_day"] = trading_day
+            intraday_day_cache["instruments"] = {}
+            intraday_day_cache["baselines"] = {}
+            intraday_day_cache["prev_futures_oi"] = {}
+            intraday_day_cache["tod_rvol"] = {}
+        return intraday_day_cache
 
     def _get_interval_stats(bucket_start: datetime) -> dict[str, Any]:
         stats = interval_stats.get(bucket_start)
@@ -1326,27 +1428,43 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 delay_summary,
             )
 
-    async def _get_interval_lookup(bucket_start: datetime, trading_day: date) -> tuple[str | None, dict[str, Instrument], dict[str, Instrument]]:
+    async def _get_interval_lookup(
+        bucket_start: datetime,
+        trading_day: date,
+    ) -> tuple[str | None, dict[str, Instrument], dict[str, Instrument], dict[str, Instrument], dict[str, Instrument]]:
         if interval_context["bucket_start"] != bucket_start:
             indices = await repository.get_active_instruments(segment="NSE_INDEX")
             nifty_inst = _resolve_benchmark_index(indices)
             fo_instruments = await repository.get_active_instruments(segment="NSE_FO")
-            nearest_futures = select_nearest_futures(fo_instruments, trading_day)
+            near_and_next = select_near_and_next_futures(fo_instruments, trading_day)
             nearest_by_key: dict[str, Instrument] = {}
             nearest_by_symbol: dict[str, Instrument] = {}
-            for fut in nearest_futures:
-                if fut.underlying_key:
-                    nearest_by_key.setdefault(fut.underlying_key, fut)
-                if fut.underlying_symbol:
-                    nearest_by_symbol.setdefault(fut.underlying_symbol.strip().upper(), fut)
+            next_by_key: dict[str, Instrument] = {}
+            next_by_symbol: dict[str, Instrument] = {}
+            for contracts in near_and_next.values():
+                near_fut = contracts[0]
+                if near_fut.underlying_key:
+                    nearest_by_key.setdefault(near_fut.underlying_key, near_fut)
+                if near_fut.underlying_symbol:
+                    nearest_by_symbol.setdefault(near_fut.underlying_symbol.strip().upper(), near_fut)
+                if len(contracts) >= 2:
+                    n_fut = contracts[1]
+                    if n_fut.underlying_key:
+                        next_by_key.setdefault(n_fut.underlying_key, n_fut)
+                    if n_fut.underlying_symbol:
+                        next_by_symbol.setdefault(n_fut.underlying_symbol.strip().upper(), n_fut)
             interval_context["bucket_start"] = bucket_start
             interval_context["nifty_key"] = nifty_inst.instrument_key if nifty_inst is not None else None
             interval_context["nearest_by_key"] = nearest_by_key
             interval_context["nearest_by_symbol"] = nearest_by_symbol
+            interval_context["next_by_key"] = next_by_key
+            interval_context["next_by_symbol"] = next_by_symbol
         return (
             interval_context["nifty_key"],
             interval_context["nearest_by_key"],
             interval_context["nearest_by_symbol"],
+            interval_context["next_by_key"],
+            interval_context["next_by_symbol"],
         )
 
     async def _intraday_candle_handler(candle: Candle):
@@ -1358,7 +1476,17 @@ async def build_application(settings: Settings) -> ApplicationContext:
         _flush_intraday_summaries(before=summary_bucket)
         stats = _get_interval_stats(summary_bucket)
 
-        inst = await repository.get_instrument(candle.instrument_key)
+        day_cache = _get_intraday_day_cache(trading_day)
+        inst_cache: dict[str, Instrument] = day_cache["instruments"]
+        baseline_cache: dict[str, dict[str, Any] | None] = day_cache["baselines"]
+        prev_fut_oi_cache: dict[str, dict[str, Any] | None] = day_cache["prev_futures_oi"]
+        tod_rvol_cache: dict[str, dict[str, Any] | None] = day_cache["tod_rvol"]
+
+        inst = inst_cache.get(candle.instrument_key)
+        if inst is None:
+            inst = await repository.get_instrument(candle.instrument_key)
+            if inst is not None:
+                inst_cache[candle.instrument_key] = inst
         if inst is None:
             _inc_counter(stats["skipped_by_reason"], "missing_instrument")
             return None
@@ -1372,7 +1500,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
         if inst.segment != "NSE_EQ":
             return None
 
-        stored_baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+        if inst.instrument_key in baseline_cache:
+            stored_baseline = baseline_cache[inst.instrument_key]
+        else:
+            stored_baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+            if stored_baseline is not None:
+                baseline_cache[inst.instrument_key] = stored_baseline
         if (
             stored_baseline is None
             or stored_baseline.get("pdh") is None
@@ -1393,16 +1526,17 @@ async def build_application(settings: Settings) -> ApplicationContext:
         baseline = dict(stored_baseline)
         baseline["orh"] = opening_range["high"]
         baseline["orl"] = opening_range["low"]
+        baseline["today_open"] = opening_range["open"]
+        # Ban status can change during the day (09:00/09:10 retries), so always refresh it.
         ban_status = await _load_ban_status_for_day(trading_day)
         if ban_status["fetched_ok"] and inst.trading_symbol.strip().upper() in ban_status["banned_symbols"]:
             baseline["is_banned"] = True
 
-        cache_key = (trading_day, inst.instrument_key)
-        if cache_key not in tod_rvol_cache:
-            tod_rvol_cache[cache_key] = await repository.get_intraday_volume_baseline(
+        if inst.instrument_key not in tod_rvol_cache:
+            tod_rvol_cache[inst.instrument_key] = await repository.get_intraday_volume_baseline(
                 inst.instrument_key, trading_day
             )
-        tod_row = tod_rvol_cache[cache_key]
+        tod_row = tod_rvol_cache[inst.instrument_key]
         minute_key = bucket_start.strftime("%H:%M")
         tod_baseline: float | None = None
         if tod_row is not None and tod_row.get("is_complete"):
@@ -1413,15 +1547,17 @@ async def build_application(settings: Settings) -> ApplicationContext:
             _inc_counter(stats["degraded_inputs"], "missing_rvol_baseline")
         baseline["cumulative_volume"] = aggregator.get_cumulative_volume(inst.instrument_key, bucket_start)
 
-        nifty_key, nearest_by_key, nearest_by_symbol = await _get_interval_lookup(summary_bucket, trading_day)
+        nifty_key, nearest_by_key, nearest_by_symbol, next_by_key, next_by_symbol = await _get_interval_lookup(
+            summary_bucket, trading_day
+        )
         index_state, idx_issue = await _build_live_index_state(
-            nifty_key, trading_day, bucket_start, aggregator, repository
+            nifty_key, trading_day, bucket_start, aggregator, repository, baseline_cache=baseline_cache
         )
         if idx_issue is not None:
             _inc_counter(stats["degraded_inputs"], f"index_{idx_issue}")
 
         sector_state, sec_issue = await _build_live_index_state(
-            inst.sector_index_key, trading_day, bucket_start, aggregator, repository
+            inst.sector_index_key, trading_day, bucket_start, aggregator, repository, baseline_cache=baseline_cache
         )
         if sec_issue is not None:
             _inc_counter(stats["degraded_inputs"], f"sector_{sec_issue}")
@@ -1429,15 +1565,31 @@ async def build_application(settings: Settings) -> ApplicationContext:
         nearest_fut = nearest_by_key.get(inst.instrument_key) or nearest_by_symbol.get(
             inst.trading_symbol.strip().upper()
         )
+        next_fut = next_by_key.get(inst.instrument_key) or next_by_symbol.get(
+            inst.trading_symbol.strip().upper()
+        )
         futures_state, fut_issue = await _build_live_futures_state(
-            nearest_fut, trading_day, bucket_start, aggregator, repository
+            nearest_fut,
+            trading_day,
+            bucket_start,
+            aggregator,
+            repository,
+            next_fut=next_fut,
+            prev_futures_oi_cache=prev_fut_oi_cache,
         )
         if fut_issue is not None:
             _inc_counter(stats["degraded_inputs"], f"futures_{fut_issue}")
 
-        recent_1m_bars = aggregator.get_recent_1m(
-            inst.instrument_key, limit=settings.intraday_stop_lookback_minutes
+        recent_1m_limit = max(
+            settings.intraday_stop_lookback_minutes,
+            settings.intraday_breakout_vol_lookback + 1,
+            settings.intraday_vwap_slope_minutes + 1,
+            10,
         )
+        recent_1m_bars = aggregator.get_recent_1m(inst.instrument_key, limit=recent_1m_limit)
+        session_range = aggregator.get_session_range(inst.instrument_key, trading_day=trading_day)
+        quote_state = aggregator.get_latest_quote(inst.instrument_key)
+        event_blocked = _get_event_blocked_symbols(trading_day)
         skip_reasons: list[str] = []
         signal = await intraday_scanner.evaluate_completed_candle(
             instrument=inst,
@@ -1448,6 +1600,11 @@ async def build_application(settings: Settings) -> ApplicationContext:
             futures_state=futures_state,
             recent_1m_bars=recent_1m_bars,
             current_price=latest_price,
+            today_open=opening_range.get("open"),
+            day_low=session_range["low"] if session_range is not None else None,
+            day_high=session_range["high"] if session_range is not None else None,
+            quote_state=quote_state,
+            event_blocked_symbols=event_blocked,
             on_skip=skip_reasons.append,
         )
         stats["evaluated"] += 1

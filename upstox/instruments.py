@@ -287,6 +287,32 @@ def select_nearest_futures(instruments: list[Instrument], as_of: date) -> list[I
     )
 
 
+def select_near_and_next_futures(
+    instruments: list[Instrument],
+    as_of: date,
+) -> dict[str, list[Instrument]]:
+    """Select up to the first two unexpired active futures ([near, next]) per underlying.
+
+    Leaves ``select_nearest_futures`` unchanged for F&O and expiry callers.
+    """
+    grouped: dict[str, list[Instrument]] = {}
+    for inst in instruments:
+        if inst.segment != "NSE_FO" or inst.instrument_type != "FUT":
+            continue
+        if not inst.active or inst.expiry_date is None or inst.expiry_date < as_of:
+            continue
+        group_key = inst.underlying_key or inst.underlying_symbol
+        if not group_key:
+            continue
+        grouped.setdefault(group_key, []).append(inst)
+
+    result: dict[str, list[Instrument]] = {}
+    for group_key, contracts in grouped.items():
+        contracts.sort(key=lambda item: (item.expiry_date or as_of, item.instrument_key))
+        result[group_key] = contracts[:2]
+    return result
+
+
 async def download_bse_bod_file(
     destination: Path,
     *,

@@ -117,6 +117,10 @@ class _InstrumentState:
     last_emitted_1m: datetime | None = None
     last_emitted_15m: datetime | None = None
     opening_range: dict[str, Any] | None = field(default=None)
+    session_open: float | None = None
+    completed_day_high: float | None = None
+    completed_day_low: float | None = None
+    session_range_day: date | None = None
 
 
 class CandleAggregator:
@@ -165,6 +169,21 @@ class CandleAggregator:
         state.bars_1m.append(candle)
         if candle.instrument_key in self._full_session_1m_keys:
             state.full_session_1m[candle.timestamp] = candle
+        bar_day = to_ist(candle.timestamp).date()
+        if state.session_range_day != bar_day:
+            state.session_range_day = bar_day
+            state.session_open = candle.open
+            state.completed_day_high = candle.high
+            state.completed_day_low = candle.low
+        else:
+            if state.session_open is None:
+                state.session_open = candle.open
+            state.completed_day_high = (
+                candle.high if state.completed_day_high is None else max(state.completed_day_high, candle.high)
+            )
+            state.completed_day_low = (
+                candle.low if state.completed_day_low is None else min(state.completed_day_low, candle.low)
+            )
         cum_vol = (
             bar.vtt_close
             if (bar.vtt_close is not None and not state.vtt_reset_seen)
@@ -258,6 +277,10 @@ class CandleAggregator:
             state.day_volume_total = 0
             state.cum_vol_1m.clear()
             state.opening_range = None
+            state.session_open = None
+            state.completed_day_high = None
+            state.completed_day_low = None
+            state.session_range_day = None
             state.latest_oi = None
             state.latest_bid_price = None
             state.latest_ask_price = None
@@ -475,6 +498,24 @@ class CandleAggregator:
         if state.last_trade_date is None:
             state.last_trade_date = trading_day
 
+        # Seed completed session open/high/low across ALL backfilled 1m bars (survives >120m restarts).
+        seeded_open = ordered[0].open
+        seeded_high = max(b.high for b in ordered)
+        seeded_low = min(b.low for b in ordered)
+        if state.session_range_day != trading_day:
+            state.session_range_day = trading_day
+            state.session_open = seeded_open
+            state.completed_day_high = seeded_high
+            state.completed_day_low = seeded_low
+        else:
+            state.session_open = seeded_open
+            state.completed_day_high = (
+                seeded_high if state.completed_day_high is None else max(state.completed_day_high, seeded_high)
+            )
+            state.completed_day_low = (
+                seeded_low if state.completed_day_low is None else min(state.completed_day_low, seeded_low)
+            )
+
         # Compute cumulative volume from historical per-minute bars.
         running_vol = 0
         seeded_cum_vol: dict[datetime, int] = {}
@@ -637,3 +678,24 @@ class CandleAggregator:
         if state is None or state.opening_range is None:
             return None
         return dict(state.opening_range)
+
+    def get_session_range(
+        self,
+        instrument_key: str,
+        *,
+        trading_day: date | None = None,
+    ) -> dict[str, Any] | None:
+        """Return causal completed-bar session open, high, and low (survives >120m restarts)."""
+        state = self._states.get(instrument_key)
+        if state is None or state.session_range_day is None:
+            return None
+        if trading_day is not None and state.session_range_day != trading_day:
+            return None
+        if state.session_open is None or state.completed_day_high is None or state.completed_day_low is None:
+            return None
+        return {
+            "trading_day": state.session_range_day,
+            "open": state.session_open,
+            "high": state.completed_day_high,
+            "low": state.completed_day_low,
+        }

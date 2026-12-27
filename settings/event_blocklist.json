@@ -1,0 +1,4 @@
+{
+  "description": "Manual event blocklist (results, board meetings, corporate actions). Keys are IST dates (YYYY-MM-DD); values are lists of NSE trading symbols.",
+  "events": {}
+}

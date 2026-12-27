@@ -17,7 +17,7 @@ from common.clock import current_trading_date
 from common.errors import DataValidationError, UpstoxAPIError
 from common.models import Instrument
 from storage.repositories import ScannerRepository
-from upstox.instruments import select_nearest_futures
+from upstox.instruments import select_near_and_next_futures, select_nearest_futures
 
 logger = logging.getLogger(__name__)
 
@@ -285,6 +285,11 @@ def select_stream_subscriptions(
     )
     equities = [i for i in active_instruments if i.segment == "NSE_EQ" and i.instrument_type == "EQ"]
     nearest_futures = select_nearest_futures(active_instruments, as_of)
+    near_and_next = select_near_and_next_futures(active_instruments, as_of)
+    next_futures = sorted(
+        (contracts[1] for contracts in near_and_next.values() if len(contracts) >= 2),
+        key=lambda item: (item.underlying_symbol or item.underlying_key or "", item.expiry_date or as_of, item.instrument_key),
+    )
 
     nearest_by_key: dict[str, Instrument] = {}
     nearest_by_symbol: dict[str, Instrument] = {}
@@ -333,6 +338,11 @@ def select_stream_subscriptions(
     for fut in nearest_futures:
         _queue(fut.instrument_key, "futures")
 
+    # Priority 5: next-month futures for combined (near + next) OI roll continuity.
+    # Placed after all indices, equities, and near-month futures so tight caps never drop them.
+    for next_fut in next_futures:
+        _queue(next_fut.instrument_key, "next_futures")
+
     selected: list[str] = []
     dropped: list[str] = []
     counts = {
@@ -340,13 +350,18 @@ def select_stream_subscriptions(
         "indices": 0,
         "equities": 0,
         "futures": 0,
+        "next_futures": 0,
     }
     dropped_open_trade_legs: list[str] = []
 
     for key, category in candidates:
         if len(selected) < max_subscriptions:
             selected.append(key)
-            counts[category] += 1
+            if category == "next_futures":
+                counts["futures"] += 1
+                counts["next_futures"] += 1
+            else:
+                counts[category] += 1
         else:
             dropped.append(key)
             if category == "open_trade_legs":
@@ -487,8 +502,13 @@ def build_target_universe(
 
     # Select nearest valid futures and filter eligible stock-F&O and index-F&O underlyings.
     all_nearest_futures = select_nearest_futures(active_instruments, effective_date)
+    near_and_next_map = select_near_and_next_futures(active_instruments, effective_date)
+    all_next_futures = [
+        contracts[1] for contracts in near_and_next_map.values() if len(contracts) >= 2
+    ]
     stock_futures_raw: list[Instrument] = []
     index_futures_raw: list[Instrument] = []
+    next_stock_futures_raw: list[Instrument] = []
     fno_underlyings_by_key: dict[str, Instrument] = {}
 
     for fut in all_nearest_futures:
@@ -506,6 +526,21 @@ def build_target_universe(
             continue
         stock_futures_raw.append(fut)
         fno_underlyings_by_key.setdefault(underlying_eq.instrument_key, underlying_eq)
+
+    for next_fut in all_next_futures:
+        if next_fut.underlying_key and next_fut.underlying_key in index_instruments_by_key:
+            continue
+        underlying_eq = (
+            eq_by_key.get(next_fut.underlying_key)
+            if next_fut.underlying_key
+            else None
+        ) or (
+            eq_by_symbol.get(next_fut.underlying_symbol.upper())
+            if next_fut.underlying_symbol
+            else None
+        )
+        if underlying_eq is not None:
+            next_stock_futures_raw.append(next_fut)
 
     # Match Nifty 50 constituents strictly via ISIN (defines Nifty 50 membership & stream priority).
     industry_by_isin: dict[str, str] = {}
@@ -631,6 +666,21 @@ def build_target_universe(
             )
         )
 
+    enriched_next_futures: list[Instrument] = []
+    for next_fut in next_stock_futures_raw:
+        underlying_key = next_fut.underlying_key
+        if underlying_key not in enriched_equities_by_key and next_fut.underlying_symbol:
+            eq_match = eq_by_symbol.get(next_fut.underlying_symbol.upper())
+            underlying_key = eq_match.instrument_key if eq_match else None
+        eq_info = enriched_equities_by_key.get(underlying_key) if underlying_key else None
+        enriched_next_futures.append(
+            dataclasses.replace(
+                next_fut,
+                sector=eq_info.sector if eq_info else "UNKNOWN",
+                sector_index_key=eq_info.sector_index_key if eq_info else None,
+            )
+        )
+
     # Option-chain underlying keys: active stock-F&O underlyings + matched indices that have options.
     option_chain_keys_set: set[str] = {eq.instrument_key for eq in enriched_fno_underlyings}
     for idx_key in index_instruments_by_key:
@@ -649,7 +699,7 @@ def build_target_universe(
     prioritized_equities = [*nifty_priority, *other_equities]
 
     stream_plan = select_stream_subscriptions(
-        [*index_instruments, *prioritized_equities, *enriched_futures],
+        [*index_instruments, *prioritized_equities, *enriched_futures, *enriched_next_futures],
         as_of=effective_date,
         nifty50_isins={str(item.get("isin", "")).strip().upper() for item in nifty50_constituents},
         max_subscriptions=configured_max,
@@ -660,11 +710,19 @@ def build_target_universe(
     bounded_indices = [inst for inst in index_instruments if inst.instrument_key in selected_set]
     bounded_equities = [inst for inst in prioritized_equities if inst.instrument_key in selected_set]
     bounded_futures = [inst for inst in enriched_futures if inst.instrument_key in selected_set]
+    bounded_next_futures = [inst for inst in enriched_next_futures if inst.instrument_key in selected_set]
+    if len(bounded_next_futures) < len(enriched_next_futures):
+        logger.warning(
+            "Truncated %d next-month futures contract(s) due to stream limit %d.",
+            len(enriched_next_futures) - len(bounded_next_futures),
+            configured_max,
+        )
 
     return {
         "equity_instruments": bounded_equities,
         "index_instruments": bounded_indices,
         "nearest_futures": bounded_futures,
+        "next_futures": bounded_next_futures,
         "sector_mapping": sector_mapping,
         "sector_counts": {
             "mapped": mapped_count,
@@ -688,7 +746,7 @@ async def persist_universe_instruments(
 ) -> int:
     """Persist deduplicated universe instruments through ScannerRepository."""
     deduped: dict[str, Instrument] = {}
-    for group_key in ("index_instruments", "equity_instruments", "nearest_futures"):
+    for group_key in ("index_instruments", "equity_instruments", "nearest_futures", "next_futures"):
         for inst in universe.get(group_key, ()):
             deduped.setdefault(inst.instrument_key, inst)
     return await repository.upsert_instruments(list(deduped.values()))

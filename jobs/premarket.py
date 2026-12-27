@@ -566,9 +566,10 @@ async def run_premarket(
             await repository.upsert_daily_baseline(baseline_row)
             baseline_count += 1
 
-        # 6. Historical futures OI.
+        # 6. Historical futures OI (near + next month for combined expiry-roll continuity).
         oi_start = history_end - timedelta(days=_FUTURES_OI_LOOKBACK_DAYS)
-        for fut in universe["nearest_futures"]:
+        near_fut_keys = {fut.instrument_key for fut in universe["nearest_futures"]}
+        for fut in [*universe["nearest_futures"], *universe.get("next_futures", ())]:
             try:
                 fut_candles = await fetch_daily(rest_client, fut.instrument_key, oi_start, history_end)
             except (UpstoxAPIError, DataValidationError) as exc:
@@ -589,7 +590,7 @@ async def run_premarket(
                 )
                 last_oi = bar.oi_close
 
-            if last_oi is not None and fut.underlying_key in baselines_by_eq_key:
+            if fut.instrument_key in near_fut_keys and last_oi is not None and fut.underlying_key in baselines_by_eq_key:
                 baseline_row = baselines_by_eq_key[fut.underlying_key]
                 baseline_row["previous_futures_oi"] = last_oi
                 await repository.upsert_daily_baseline(baseline_row)
@@ -650,6 +651,7 @@ async def run_premarket(
             *(inst.instrument_key for inst in universe["index_instruments"]),
             *(inst.instrument_key for inst in universe["equity_instruments"]),
             *(inst.instrument_key for inst in universe["nearest_futures"]),
+            *(inst.instrument_key for inst in universe.get("next_futures", ())),
             *discovered_options.keys(),
             *bse_sensex_keys,
         }

@@ -122,6 +122,21 @@ def _parse_bool(environ: Mapping[str, str], key: str, default: bool) -> bool:
     raise ConfigurationError(f"Invalid boolean value for {key}; expected true/false.")
 
 
+_VALID_GATE_MODES = frozenset({"off", "shadow", "enforce"})
+
+
+def _parse_gate_mode(environ: Mapping[str, str], key: str, default: str = "shadow") -> str:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return default
+    lowered = raw.strip().lower()
+    if lowered not in _VALID_GATE_MODES:
+        raise ConfigurationError(
+            f"Invalid gate mode '{raw.strip()}' for {key}; expected one of: off, shadow, enforce."
+        )
+    return lowered
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Immutable application settings validated at construction time."""
@@ -167,6 +182,34 @@ class Settings:
     intraday_min_net_profit_inr: Decimal = Decimal("0")
     midday_start: time = time(11, 30)
     midday_end: time = time(13, 30)
+
+    # Intraday quality gates (off|shadow|enforce, default shadow) and thresholds
+    intraday_gate_market_trend: str = "shadow"
+    intraday_gate_relative_strength: str = "shadow"
+    intraday_gate_daily_trend: str = "shadow"
+    intraday_gate_gap: str = "shadow"
+    intraday_gate_stop_atr: str = "shadow"
+    intraday_gate_atr_room: str = "shadow"
+    intraday_gate_candle_quality: str = "shadow"
+    intraday_gate_breakout_volume: str = "shadow"
+    intraday_gate_confirm_5m: str = "shadow"
+    intraday_gate_vwap_slope: str = "shadow"
+    intraday_gate_spread: str = "shadow"
+    intraday_gate_event_block: str = "shadow"
+    intraday_market_trend_min_pct: float = 0.20
+    intraday_rs_min_pct: float = 0.50
+    intraday_gap_max_atr: float = 0.75
+    intraday_stop_min_atr: float = 0.15
+    intraday_stop_max_atr: float = 0.60
+    intraday_atr_room_max_atr: float = 1.20
+    intraday_candle_quality_close_pct: float = 0.30
+    intraday_breakout_vol_multiplier: float = 1.5
+    intraday_breakout_vol_lookback: int = 20
+    intraday_confirm_5m_max_breakout_age_minutes: int = 9
+    intraday_vwap_slope_minutes: int = 5
+    intraday_spread_max_pct: float = 0.05
+    intraday_spread_max_age_seconds: float = 5.0
+    event_blocklist_path: Path = field(default_factory=lambda: _resolve_project_path("settings/event_blocklist.json"))
 
     # Zerodha charges schedule (percentages as percent points, e.g. 0.025 == 0.025%)
     charges_equity_brokerage_pct: Decimal = Decimal("0.03")
@@ -398,6 +441,59 @@ class Settings:
         if self.intraday_stop_lookback_minutes < 1:
             raise ConfigurationError("intraday_stop_lookback_minutes must be greater than zero.")
 
+        # Intraday quality gate modes and thresholds validation
+        for gate_field in (
+            "intraday_gate_market_trend",
+            "intraday_gate_relative_strength",
+            "intraday_gate_daily_trend",
+            "intraday_gate_gap",
+            "intraday_gate_stop_atr",
+            "intraday_gate_atr_room",
+            "intraday_gate_candle_quality",
+            "intraday_gate_breakout_volume",
+            "intraday_gate_confirm_5m",
+            "intraday_gate_vwap_slope",
+            "intraday_gate_spread",
+            "intraday_gate_event_block",
+        ):
+            raw_mode = getattr(self, gate_field)
+            norm_mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+            if norm_mode not in _VALID_GATE_MODES:
+                raise ConfigurationError(
+                    f"Invalid {gate_field} '{raw_mode}'; expected one of: off, shadow, enforce."
+                )
+            object.__setattr__(self, gate_field, norm_mode)
+        for non_neg_field in ("intraday_market_trend_min_pct", "intraday_rs_min_pct", "intraday_stop_min_atr"):
+            val = getattr(self, non_neg_field)
+            if not math.isfinite(val) or val < 0.0:
+                raise ConfigurationError(f"{non_neg_field} must be a non-negative finite number.")
+        for pos_field in (
+            "intraday_gap_max_atr",
+            "intraday_stop_max_atr",
+            "intraday_atr_room_max_atr",
+            "intraday_breakout_vol_multiplier",
+            "intraday_spread_max_pct",
+            "intraday_spread_max_age_seconds",
+        ):
+            val = getattr(self, pos_field)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ConfigurationError(f"{pos_field} must be a positive finite number.")
+        if self.intraday_stop_max_atr < self.intraday_stop_min_atr:
+            raise ConfigurationError("intraday_stop_max_atr must be >= intraday_stop_min_atr.")
+        if (
+            not math.isfinite(self.intraday_candle_quality_close_pct)
+            or not (0.0 < self.intraday_candle_quality_close_pct <= 1.0)
+        ):
+            raise ConfigurationError("intraday_candle_quality_close_pct must be within (0, 1].")
+        for pos_int_gate in (
+            "intraday_breakout_vol_lookback",
+            "intraday_confirm_5m_max_breakout_age_minutes",
+            "intraday_vwap_slope_minutes",
+        ):
+            if getattr(self, pos_int_gate) < 1:
+                raise ConfigurationError(f"{pos_int_gate} must be greater than zero.")
+        object.__setattr__(self, "event_blocklist_path", _resolve_project_path(self.event_blocklist_path))
+
         if self.swing_score_threshold <= 0:
             raise ConfigurationError("swing_score_threshold must be greater than zero.")
         if not math.isfinite(self.swing_atr_multiplier) or self.swing_atr_multiplier <= 0:
@@ -553,6 +649,35 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         intraday_min_net_profit_inr=_parse_decimal(env, "INTRADAY_MIN_NET_PROFIT_INR", Decimal("0")),
         midday_start=_parse_time(env, "MIDDAY_START", time(11, 30)),
         midday_end=_parse_time(env, "MIDDAY_END", time(13, 30)),
+        # Intraday quality gates
+        intraday_gate_market_trend=_parse_gate_mode(env, "INTRADAY_GATE_MARKET_TREND", "shadow"),
+        intraday_gate_relative_strength=_parse_gate_mode(env, "INTRADAY_GATE_RELATIVE_STRENGTH", "shadow"),
+        intraday_gate_daily_trend=_parse_gate_mode(env, "INTRADAY_GATE_DAILY_TREND", "shadow"),
+        intraday_gate_gap=_parse_gate_mode(env, "INTRADAY_GATE_GAP", "shadow"),
+        intraday_gate_stop_atr=_parse_gate_mode(env, "INTRADAY_GATE_STOP_ATR", "shadow"),
+        intraday_gate_atr_room=_parse_gate_mode(env, "INTRADAY_GATE_ATR_ROOM", "shadow"),
+        intraday_gate_candle_quality=_parse_gate_mode(env, "INTRADAY_GATE_CANDLE_QUALITY", "shadow"),
+        intraday_gate_breakout_volume=_parse_gate_mode(env, "INTRADAY_GATE_BREAKOUT_VOLUME", "shadow"),
+        intraday_gate_confirm_5m=_parse_gate_mode(env, "INTRADAY_GATE_CONFIRM_5M", "shadow"),
+        intraday_gate_vwap_slope=_parse_gate_mode(env, "INTRADAY_GATE_VWAP_SLOPE", "shadow"),
+        intraday_gate_spread=_parse_gate_mode(env, "INTRADAY_GATE_SPREAD", "shadow"),
+        intraday_gate_event_block=_parse_gate_mode(env, "INTRADAY_GATE_EVENT_BLOCK", "shadow"),
+        intraday_market_trend_min_pct=_parse_float(env, "INTRADAY_MARKET_TREND_MIN_PCT", 0.20),
+        intraday_rs_min_pct=_parse_float(env, "INTRADAY_RS_MIN_PCT", 0.50),
+        intraday_gap_max_atr=_parse_float(env, "INTRADAY_GAP_MAX_ATR", 0.75),
+        intraday_stop_min_atr=_parse_float(env, "INTRADAY_STOP_MIN_ATR", 0.15),
+        intraday_stop_max_atr=_parse_float(env, "INTRADAY_STOP_MAX_ATR", 0.60),
+        intraday_atr_room_max_atr=_parse_float(env, "INTRADAY_ATR_ROOM_MAX_ATR", 1.20),
+        intraday_candle_quality_close_pct=_parse_float(env, "INTRADAY_CANDLE_QUALITY_CLOSE_PCT", 0.30),
+        intraday_breakout_vol_multiplier=_parse_float(env, "INTRADAY_BREAKOUT_VOL_MULTIPLIER", 1.5),
+        intraday_breakout_vol_lookback=_parse_int(env, "INTRADAY_BREAKOUT_VOL_LOOKBACK", 20),
+        intraday_confirm_5m_max_breakout_age_minutes=_parse_int(env, "INTRADAY_CONFIRM_5M_MAX_BREAKOUT_AGE_MINUTES", 9),
+        intraday_vwap_slope_minutes=_parse_int(env, "INTRADAY_VWAP_SLOPE_MINUTES", 5),
+        intraday_spread_max_pct=_parse_float(env, "INTRADAY_SPREAD_MAX_PCT", 0.05),
+        intraday_spread_max_age_seconds=_parse_float(env, "INTRADAY_SPREAD_MAX_AGE_SECONDS", 5.0),
+        event_blocklist_path=_resolve_project_path(
+            env.get("EVENT_BLOCKLIST_PATH", "").strip() or "settings/event_blocklist.json"
+        ),
         # Zerodha charges schedule
         charges_equity_brokerage_pct=_parse_decimal(env, "CHARGES_EQUITY_BROKERAGE_PCT", Decimal("0.03")),
         charges_equity_brokerage_cap_inr=_parse_decimal(env, "CHARGES_EQUITY_BROKERAGE_CAP_INR", Decimal("20")),
