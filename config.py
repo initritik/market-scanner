@@ -205,6 +205,7 @@ class Settings:
     intraday_candle_quality_close_pct: float = 0.30
     intraday_breakout_vol_multiplier: float = 1.5
     intraday_breakout_vol_lookback: int = 20
+    intraday_breakout_vol_min_bars: int = 15
     intraday_confirm_5m_max_breakout_age_minutes: int = 9
     intraday_vwap_slope_minutes: int = 5
     intraday_spread_max_pct: float = 0.05
@@ -487,11 +488,16 @@ class Settings:
             raise ConfigurationError("intraday_candle_quality_close_pct must be within (0, 1].")
         for pos_int_gate in (
             "intraday_breakout_vol_lookback",
+            "intraday_breakout_vol_min_bars",
             "intraday_confirm_5m_max_breakout_age_minutes",
             "intraday_vwap_slope_minutes",
         ):
             if getattr(self, pos_int_gate) < 1:
                 raise ConfigurationError(f"{pos_int_gate} must be greater than zero.")
+        if self.intraday_breakout_vol_min_bars > self.intraday_breakout_vol_lookback:
+            raise ConfigurationError(
+                "intraday_breakout_vol_min_bars must be <= intraday_breakout_vol_lookback."
+            )
         object.__setattr__(self, "event_blocklist_path", _resolve_project_path(self.event_blocklist_path))
 
         if self.swing_score_threshold <= 0:
@@ -671,6 +677,7 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         intraday_candle_quality_close_pct=_parse_float(env, "INTRADAY_CANDLE_QUALITY_CLOSE_PCT", 0.30),
         intraday_breakout_vol_multiplier=_parse_float(env, "INTRADAY_BREAKOUT_VOL_MULTIPLIER", 1.5),
         intraday_breakout_vol_lookback=_parse_int(env, "INTRADAY_BREAKOUT_VOL_LOOKBACK", 20),
+        intraday_breakout_vol_min_bars=_parse_int(env, "INTRADAY_BREAKOUT_VOL_MIN_BARS", 15),
         intraday_confirm_5m_max_breakout_age_minutes=_parse_int(env, "INTRADAY_CONFIRM_5M_MAX_BREAKOUT_AGE_MINUTES", 9),
         intraday_vwap_slope_minutes=_parse_int(env, "INTRADAY_VWAP_SLOPE_MINUTES", 5),
         intraday_spread_max_pct=_parse_float(env, "INTRADAY_SPREAD_MAX_PCT", 0.05),

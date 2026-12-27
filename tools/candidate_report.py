@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
@@ -42,17 +43,56 @@ _CORE_SETUP_GATES: tuple[str, ...] = (
     "MIN_STOP_PCT",
     "CHASE_LIMIT",
 )
+_CONFIRM_5M_CORE_GATES: tuple[str, ...] = (
+    "SCORE_THRESHOLD",
+    "ORB_BREAKOUT",
+    "MIN_STOP_PCT",
+    "CHASE_LIMIT",
+)
 
 
-def _passes_all_core_gates(cand: Mapping[str, Any]) -> bool:
+def _passes_gates(cand: Mapping[str, Any], gate_keys: Sequence[str]) -> bool:
     gates = cand.get("gates")
     if not isinstance(gates, Mapping):
         return False
-    for gate_key in _CORE_SETUP_GATES:
+    for gate_key in gate_keys:
         entry = gates.get(gate_key)
         if not isinstance(entry, Mapping) or entry.get("passed") is not True:
             return False
     return True
+
+
+def _passes_all_core_gates(cand: Mapping[str, Any]) -> bool:
+    return _passes_gates(cand, _CORE_SETUP_GATES)
+
+
+def _extract_breakout_age_minutes(cand: Mapping[str, Any]) -> float | None:
+    features = cand.get("features")
+    raw: Any = features.get("breakout_age_minutes") if isinstance(features, Mapping) else None
+    if raw is None:
+        gates = cand.get("gates")
+        fresh_entry = gates.get("FRESH_BREAKOUT") if isinstance(gates, Mapping) else None
+        raw = fresh_entry.get("value") if isinstance(fresh_entry, Mapping) else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        age = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return age if math.isfinite(age) and age >= 0.0 else None
+
+
+def _group_setups(
+    candidates: Sequence[Mapping[str, Any]],
+) -> dict[tuple[date, str, str], list[Mapping[str, Any]]]:
+    groups: dict[tuple[date, str, str], list[Mapping[str, Any]]] = {}
+    for cand in candidates:
+        direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
+        key = (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
+        groups.setdefault(key, []).append(cand)
+    for key in groups:
+        groups[key].sort(key=lambda c: (to_ist(c["timestamp"]), str(c.get("id") or "")))
+    return groups
 
 
 def _select_one_row_per_setup(candidates: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -60,21 +100,35 @@ def _select_one_row_per_setup(candidates: Sequence[Mapping[str, Any]]) -> list[M
 
     Picks the first row where all 5 core gates pass; if none do, picks the first row.
     """
-    groups: dict[tuple[date, str, str], list[Mapping[str, Any]]] = {}
-    for cand in candidates:
-        direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
-        key = (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
-        groups.setdefault(key, []).append(cand)
-
+    groups = _group_setups(candidates)
     selected: list[Mapping[str, Any]] = []
     for key in sorted(groups):
-        rows = sorted(
-            groups[key],
-            key=lambda c: (to_ist(c["timestamp"]), str(c.get("id") or "")),
-        )
+        rows = groups[key]
         chosen = next((row for row in rows if _passes_all_core_gates(row)), rows[0])
         selected.append(chosen)
     return selected
+
+
+def _select_confirm_5m_enforce_rows(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    max_breakout_age_minutes: int,
+) -> dict[tuple[date, str, str], Mapping[str, Any]]:
+    """Simulate CONFIRM_5M enforce mode: per setup, pick the first row passing CONFIRM_5M,
+    the other core gates except FRESH_BREAKOUT, and breakout age <= max_breakout_age_minutes.
+    """
+    groups = _group_setups(candidates)
+    chosen: dict[tuple[date, str, str], Mapping[str, Any]] = {}
+    for key in sorted(groups):
+        for row in groups[key]:
+            if not _passes_gates(row, ("CONFIRM_5M", *_CONFIRM_5M_CORE_GATES)):
+                continue
+            age = _extract_breakout_age_minutes(row)
+            if age is None or age > max_breakout_age_minutes:
+                continue
+            chosen[key] = row
+            break
+    return chosen
 
 
 def _candidate_to_signal(cand: Mapping[str, Any], *, alert_delay_seconds: float) -> Signal | None:
@@ -124,43 +178,64 @@ def evaluate_candidates_report(
     raw_row_count = len(candidates)
     setups = _select_one_row_per_setup(candidates)
     charges_rates = charges_rates_from_settings(settings)
-    graded_entries: list[tuple[Mapping[str, Any], Signal]] = []
-    skipped_invalid = 0
-    missing_data = 0
+    def _setup_key(cand: Mapping[str, Any]) -> tuple[date, str, str]:
+        direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
+        return (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
 
-    for cand in setups:
-        sig = _candidate_to_signal(cand, alert_delay_seconds=alert_delay_seconds)
-        if sig is None:
-            skipped_invalid += 1
-            continue
-        raw_bars = intraday_1m_by_key.get(sig.instrument_key, ())
-        res = grade_intraday_signal_bars(sig, raw_bars, settings, charges_rates=charges_rates)
-        if res is None:
-            missing_data += 1
-            continue
-        outcome, details = res
-        graded_sig = Signal(
-            id=sig.id,
-            timestamp=sig.timestamp,
-            trading_day=sig.trading_day,
-            section=sig.section,
-            symbol=sig.symbol,
-            instrument_key=sig.instrument_key,
-            direction=sig.direction,
-            timeframe=sig.timeframe,
-            score=sig.score,
-            entry_price=sig.entry_price,
-            stop_loss=sig.stop_loss,
-            target_1=sig.target_1,
-            suggested_qty=sig.suggested_qty,
-            metadata={**sig.metadata, "grading": details},
-            graded_outcome=outcome,
-            alert_sent_at=sig.alert_sent_at,
-        )
-        graded_entries.append((cand, graded_sig))
+    def _grade_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[list[tuple[Mapping[str, Any], Signal]], int, int]:
+        entries: list[tuple[Mapping[str, Any], Signal]] = []
+        skipped = 0
+        missing = 0
+        for cand in rows:
+            sig = _candidate_to_signal(cand, alert_delay_seconds=alert_delay_seconds)
+            if sig is None:
+                skipped += 1
+                continue
+            raw_bars = intraday_1m_by_key.get(sig.instrument_key, ())
+            res = grade_intraday_signal_bars(sig, raw_bars, settings, charges_rates=charges_rates)
+            if res is None:
+                missing += 1
+                continue
+            outcome, details = res
+            graded_sig = Signal(
+                id=sig.id,
+                timestamp=sig.timestamp,
+                trading_day=sig.trading_day,
+                section=sig.section,
+                symbol=sig.symbol,
+                instrument_key=sig.instrument_key,
+                direction=sig.direction,
+                timeframe=sig.timeframe,
+                score=sig.score,
+                entry_price=sig.entry_price,
+                stop_loss=sig.stop_loss,
+                target_1=sig.target_1,
+                suggested_qty=sig.suggested_qty,
+                metadata={**sig.metadata, "grading": details},
+                graded_outcome=outcome,
+                alert_sent_at=sig.alert_sent_at,
+            )
+            entries.append((cand, graded_sig))
+        return entries, skipped, missing
+
+    graded_entries, skipped_invalid, missing_data = _grade_rows(setups)
+
+    max_c5_age = settings.intraday_confirm_5m_max_breakout_age_minutes
+    c5_chosen_map = _select_confirm_5m_enforce_rows(candidates, max_breakout_age_minutes=max_c5_age)
+    c5_entries, c5_skipped_invalid, c5_missing_data = _grade_rows(list(c5_chosen_map.values()))
+    c5_signals = [sig for _, sig in c5_entries]
+    c5_overall = build_performance_stats(c5_signals, market_open=settings.market_open)["overall"]
+    matched_normal_signals = [sig for cand, sig in graded_entries if _setup_key(cand) in c5_chosen_map]
+    matched_normal_overall = build_performance_stats(matched_normal_signals, market_open=settings.market_open)["overall"]
 
     all_signals = [sig for _, sig in graded_entries]
     overall = build_performance_stats(all_signals, market_open=settings.market_open)["overall"]
+    c5_delta_net_r: float | None = None
+    if c5_overall["expectancy_net_r"] is not None and overall["expectancy_net_r"] is not None:
+        c5_delta_net_r = round(c5_overall["expectancy_net_r"] - overall["expectancy_net_r"], 4)
+    c5_timing_delta_net_r: float | None = None
+    if c5_overall["expectancy_net_r"] is not None and matched_normal_overall["expectancy_net_r"] is not None:
+        c5_timing_delta_net_r = round(c5_overall["expectancy_net_r"] - matched_normal_overall["expectancy_net_r"], 4)
     alerted_sigs = [sig for cand, sig in graded_entries if cand.get("alerted")]
     not_alerted_sigs = [sig for cand, sig in graded_entries if not cand.get("alerted")]
 
@@ -213,6 +288,21 @@ def evaluate_candidates_report(
         "alerted": build_performance_stats(alerted_sigs, market_open=settings.market_open)["overall"],
         "not_alerted": build_performance_stats(not_alerted_sigs, market_open=settings.market_open)["overall"],
         "by_gate": by_gate,
+        "confirm_5m_enforce": {
+            "max_breakout_age_minutes": max_c5_age,
+            "total_setups": len(setups),
+            "matched_setups": len(c5_chosen_map),
+            "rejected_setups": len(setups) - len(c5_chosen_map),
+            "graded_setups": len(c5_entries),
+            "skipped_invalid": c5_skipped_invalid,
+            "missing_data": c5_missing_data,
+            "normal": overall,
+            "simulated": c5_overall,
+            "delta_net_r": c5_delta_net_r,
+            "delta_total_net_r": round(c5_overall["total_net_r"] - overall["total_net_r"], 4),
+            "matched_normal": matched_normal_overall,
+            "timing_delta_net_r": c5_timing_delta_net_r,
+        },
     }
 
 
@@ -329,6 +419,21 @@ def format_candidate_report(report: Mapping[str, Any]) -> str:
             f"  {gate_name}: PASS[{_fmt_exp(g['passed'])}] | "
             f"FAIL[{_fmt_exp(g['failed'])}] | MISS[{_fmt_exp(g['missing'])}] | delta={delta_str}"
         )
+    c5 = report.get("confirm_5m_enforce")
+    if isinstance(c5, Mapping):
+        d_str = f"{c5['delta_net_r']:+.4f}R" if c5.get("delta_net_r") is not None else "N/A"
+        td_str = f"{c5['timing_delta_net_r']:+.4f}R" if c5.get("timing_delta_net_r") is not None else "N/A"
+        lines.append(f"CONFIRM_5M Enforce Simulation (max_age<={c5['max_breakout_age_minutes']}m):")
+        lines.append(
+            f"  matched={c5['matched_setups']}/{c5['total_setups']} "
+            f"rejected={c5['rejected_setups']} graded={c5['graded_setups']}"
+        )
+        lines.append(f"  Normal (all setups): {_fmt_exp(c5['normal'])} totalNetR={c5['normal']['total_net_r']:+.2f}R")
+        lines.append(
+            f"  Simulated (enforce): {_fmt_exp(c5['simulated'])} "
+            f"totalNetR={c5['simulated']['total_net_r']:+.2f}R delta={d_str}"
+        )
+        lines.append(f"  Normal (matched only): {_fmt_exp(c5['matched_normal'])} timing_delta={td_str}")
     return "\n".join(lines)
 
 

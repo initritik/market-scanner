@@ -512,3 +512,110 @@ async def test_replay_rejects_far_month_futures_and_splits_futures_coverage(tmp_
     formatted = format_replay_report(report)
     assert "With Futures Data" in formatted
     assert "Without Futures Data" in formatted
+
+
+@pytest.mark.asyncio
+async def test_replay_spread_enforce_never_rejects_and_event_blocklist_applies_per_day(tmp_path: Path) -> None:
+    import json
+
+    live_db = tmp_path / "live_unused_ev.db"
+    replay_db = tmp_path / "replay_ev.db"
+    blocklist_path = tmp_path / "event_blocklist.json"
+    prev_day1 = date(2026, 12, 14)  # Monday — non-breakout baseline before day1
+    day1 = date(2026, 12, 15)       # Tuesday — blocked by event_blocklist.json
+    prev_day2 = date(2026, 12, 21)  # Monday — non-breakout baseline before day2
+    day2 = date(2026, 12, 22)       # Tuesday — allowed
+    blocklist_path.write_text(
+        json.dumps({"events": {day1.isoformat(): ["HDFCBANK"]}}),
+        encoding="utf-8",
+    )
+
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "DATABASE_PATH": str(live_db),
+            "INTRADAY_RVOL_LOOKBACK_SESSIONS": "1",
+            "INTRADAY_MIN_STOP_PCT": "0.5",
+            "INTRADAY_MAX_CHASE_R": "0.3",
+            "INTRADAY_GATE_SPREAD": "enforce",
+            "INTRADAY_GATE_EVENT_BLOCK": "enforce",
+            "EVENT_BLOCKLIST_PATH": str(blocklist_path),
+        }
+    )
+
+    nifty = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+    bank = Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank")
+    eq = Instrument(
+        "NSE_EQ|HDFCBANK",
+        "NSE_EQ",
+        "EQ",
+        "NSE",
+        "HDFCBANK",
+        "HDFCBANK",
+        lot_size=1,
+        tick_size=0.05,
+        sector="Nifty Bank",
+        sector_index_key=bank.instrument_key,
+    )
+
+    daily_by_key = {
+        nifty.instrument_key: [
+            _bar_1d(nifty.instrument_key, prev_day1, 24050.0, 23950.0, 24000.0),
+            _bar_1d(nifty.instrument_key, prev_day2, 24050.0, 23950.0, 24000.0),
+        ],
+        bank.instrument_key: [
+            _bar_1d(bank.instrument_key, prev_day1, 52050.0, 51950.0, 52000.0),
+            _bar_1d(bank.instrument_key, prev_day2, 52050.0, 51950.0, 52000.0),
+        ],
+        eq.instrument_key: [
+            _bar_1d(eq.instrument_key, prev_day1, 105.0, 99.0, 102.0),
+            _bar_1d(eq.instrument_key, prev_day2, 105.0, 99.0, 102.0),
+        ],
+    }
+
+    n_p1, b_p1, e_p1 = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, prev_day1, breakout=False)
+    n_1, b_1, e_1 = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, day1, breakout=True)
+    n_p2, b_p2, e_p2 = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, prev_day2, breakout=False)
+    n_2, b_2, e_2 = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, day2, breakout=True)
+
+    report = await replay_days(
+        settings=settings,
+        replay_db_path=replay_db,
+        instruments=[nifty, bank, eq],
+        trading_days=[day1, day2],
+        daily_bars_by_key=daily_by_key,
+        intraday_1m_by_key={
+            nifty.instrument_key: [*n_p1, *n_1, *n_p2, *n_2],
+            bank.instrument_key: [*b_p1, *b_1, *b_p2, *b_2],
+            eq.instrument_key: [*e_p1, *e_1, *e_p2, *e_2],
+        },
+        benchmark_key=nifty.instrument_key,
+    )
+
+    assert report["non_replayable_gates"] == ["SPREAD"]
+    assert report["spread_override_applied"] is True
+    assert "SPREAD (not replayable from candles)" in format_replay_report(report)
+
+    db = Database(replay_db)
+    await db.initialize()
+    try:
+        repo = ScannerRepository(db)
+        day1_sigs = await repo.get_signals(day1, section=Section.INTRADAY.value)
+        day2_sigs = await repo.get_signals(day2, section=Section.INTRADAY.value)
+        # day1 blocked by EVENT_BLOCK; day2 allowed even though INTRADAY_GATE_SPREAD=enforce!
+        assert day1_sigs == []
+        assert len(day2_sigs) == 1
+        assert day2_sigs[0].metadata["gates"]["SPREAD"]["passed"] is None
+        assert day2_sigs[0].metadata["gates"]["SPREAD"]["mode"] == "shadow"
+        assert day2_sigs[0].metadata["gates"]["EVENT_BLOCK"]["passed"] is True
+
+        day1_cands = await repo.get_intraday_candidates(start_day=day1, end_day=day1)
+        assert any(
+            c["skip_reason"] == "gate_event_block" and c["gates"]["EVENT_BLOCK"]["passed"] is False
+            for c in day1_cands
+        )
+    finally:
+        await db.close()

@@ -63,6 +63,7 @@ def test_default_gate_modes_are_shadow_and_validation() -> None:
     assert set(modes.keys()) == set(GATE_NAMES)
     assert len(modes) == 12
     assert all(m == "shadow" for m in modes.values())
+    assert s.intraday_breakout_vol_min_bars == 15
 
     with pytest.raises(ConfigurationError, match="INTRADAY_GATE_MARKET_TREND"):
         _settings(INTRADAY_GATE_MARKET_TREND="invalid")
@@ -72,6 +73,10 @@ def test_default_gate_modes_are_shadow_and_validation() -> None:
         _settings(INTRADAY_CANDLE_QUALITY_CLOSE_PCT="0")
     with pytest.raises(ConfigurationError, match="intraday_spread_max_pct"):
         _settings(INTRADAY_SPREAD_MAX_PCT="0")
+    with pytest.raises(ConfigurationError, match="intraday_breakout_vol_min_bars"):
+        _settings(INTRADAY_BREAKOUT_VOL_MIN_BARS="0")
+    with pytest.raises(ConfigurationError, match="intraday_breakout_vol_min_bars"):
+        _settings(INTRADAY_BREAKOUT_VOL_LOOKBACK="20", INTRADAY_BREAKOUT_VOL_MIN_BARS="21")
 
 
 def test_gate_market_trend() -> None:
@@ -193,8 +198,19 @@ def test_gate_breakout_volume() -> None:
     assert check_breakout_volume(149, prior_20, bo_ts)[0] is False
     # Short side uses same volume check
     assert check_breakout_volume(200, prior_20, bo_ts)[0] is True
-    # Fewer than 20 prior bars -> None
-    assert check_breakout_volume(500, prior_20[:19], bo_ts)[0] is None
+    # More than 20 prior bars: only the last 20 are averaged (earlier huge bars ignored)
+    old_huge = [
+        _bar_1m(bo_ts - timedelta(minutes=25 - i), 100, 101, 99, 100, vol=10_000)
+        for i in range(5)
+    ]
+    assert check_breakout_volume(150, [*old_huge, *prior_20], bo_ts)[0] is True
+    # 09:30 candle with 15 prior bars (09:15..09:29) evaluates against the 15-bar average
+    t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
+    prior_15 = [_bar_1m(t0930 - timedelta(minutes=15 - i), 100, 101, 99, 100, vol=100) for i in range(15)]
+    assert check_breakout_volume(150, prior_15, t0930)[0] is True
+    assert check_breakout_volume(149, prior_15, t0930)[0] is False
+    # Fewer than 15 prior bars -> None
+    assert check_breakout_volume(500, prior_15[:14], t0930)[0] is None
 
 
 def test_gate_confirm_5m() -> None:
@@ -245,6 +261,83 @@ def test_gate_spread() -> None:
     assert check_spread({"bid_price": 100.00, "ask_price": 100.05, "book_updated_at": stale_ts}, now_ts=now_ts)[0] is None
     assert check_spread({"bid_price": 100.00, "ask_price": None, "book_updated_at": fresh_ts}, now_ts=now_ts)[0] is None
     assert check_spread(None, now_ts=now_ts)[0] is None
+
+
+def test_spread_freshness_uses_common_clock_not_alert_ts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from common import clock as market_clock
+    from scanners.intraday_gates import evaluate_quality_gates
+
+    s = _settings()
+    bo_ts = datetime(2026, 12, 21, 9, 34, 0, tzinfo=IST)
+    alert_ts = datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST)
+    book_ts = datetime(2026, 12, 21, 9, 34, 58, tzinfo=IST)
+    candle = _bar_1m(bo_ts, 104.8, 105.3, 104.5, 105.2, vol=500, vwap=104.9)
+    quote = {"bid_price": 105.15, "ask_price": 105.20, "book_updated_at": book_ts}
+
+    # Actual time is 09:35:10 (12s after book_ts), even though alert_ts is 09:35:00 (only 2s after book_ts).
+    monkeypatch.setattr(market_clock, "now_ist", lambda: datetime(2026, 12, 21, 9, 35, 10, tzinfo=IST))
+    res_stale = evaluate_quality_gates(
+        settings=s,
+        direction=Direction.BULLISH,
+        symbol="TEST",
+        trading_day=_DAY,
+        candle=candle,
+        breakout_ts=bo_ts,
+        alert_ts=alert_ts,
+        today_open=104.0,
+        day_low=104.0,
+        day_high=105.3,
+        entry_price=105.2,
+        stop_loss=104.0,
+        target_price=107.6,
+        orh=104.0,
+        orl=99.0,
+        pdh=105.0,
+        pdl=98.0,
+        pdc=102.0,
+        ema20=101.0,
+        ema50=100.0,
+        atr14=4.0,
+        index_state=None,
+        sector_state=None,
+        recent_1m_bars=[candle],
+        quote_state=quote,
+        blocked_symbols=frozenset(),
+    )
+    assert res_stale["SPREAD"]["passed"] is None
+    assert res_stale["SPREAD"]["value"] == pytest.approx(12.0)
+
+    # Actual time is 09:35:02 (4s after book_ts <= 5s max age) -> fresh, spread passes.
+    monkeypatch.setattr(market_clock, "now_ist", lambda: datetime(2026, 12, 21, 9, 35, 2, tzinfo=IST))
+    res_fresh = evaluate_quality_gates(
+        settings=s,
+        direction=Direction.BULLISH,
+        symbol="TEST",
+        trading_day=_DAY,
+        candle=candle,
+        breakout_ts=bo_ts,
+        alert_ts=alert_ts,
+        today_open=104.0,
+        day_low=104.0,
+        day_high=105.3,
+        entry_price=105.2,
+        stop_loss=104.0,
+        target_price=107.6,
+        orh=104.0,
+        orl=99.0,
+        pdh=105.0,
+        pdl=98.0,
+        pdc=102.0,
+        ema20=101.0,
+        ema50=100.0,
+        atr14=4.0,
+        index_state=None,
+        sector_state=None,
+        recent_1m_bars=[candle],
+        quote_state=quote,
+        blocked_symbols=frozenset(),
+    )
+    assert res_fresh["SPREAD"]["passed"] is True
 
 
 def test_gate_event_block_and_loader(tmp_path: Path) -> None:
@@ -489,9 +582,9 @@ async def test_intraday_handler_caches_day_lookups_but_refreshes_ban_status(tmp_
             lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key=bank.instrument_key,
         )
         await ctx.repository.upsert_instruments([nifty, bank, eq])
-        await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "is_complete": True})
-        await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "is_complete": True})
-        await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "atr14": 200.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "atr14": 400.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "atr14": 4.0, "is_complete": True})
         await ctx.repository.save_fno_ban_status(_DAY, fetched_ok=True, banned_symbols=[])
 
         t0915 = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
@@ -543,6 +636,104 @@ async def test_intraday_handler_caches_day_lookups_but_refreshes_ban_status(tmp_
         await ctx.repository.save_fno_ban_status(_DAY, fetched_ok=True, banned_symbols=["CACHECO"])
         await ctx.scheduler._intraday_candle_handler(c2)
         assert calls["inst"] == 1 and calls["bl"] == 3 and calls["ban"] == 2
+    finally:
+        await ctx.scheduler.shutdown()
+        await ctx.stream_manager.stop()
+        if ctx._stop_workers is not None:
+            await ctx._stop_workers()
+        await ctx.upstox_client.close()
+        await ctx.database.close()
+
+
+@pytest.mark.asyncio
+async def test_day_cache_skips_incomplete_baselines_and_clears_after_premarket(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import main as main_mod
+    from common.models import Tick
+    from main import build_application
+
+    settings = _settings(
+        DATABASE_PATH=str(tmp_path / "cache_inc.db"),
+        LOG_PATH=str(tmp_path / "cache_inc.log"),
+    )
+    ctx = await build_application(settings)
+    try:
+        nifty = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+        bank = Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank")
+        eq = Instrument(
+            "NSE_EQ|INCCO", "NSE_EQ", "EQ", "NSE", "INCCO", "INCCO",
+            lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key=bank.instrument_key,
+        )
+        await ctx.repository.upsert_instruments([nifty, bank, eq])
+        await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "atr14": 200.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "atr14": 400.0, "is_complete": True})
+        # Missing atr14 -> MUST NOT be cached.
+        await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "is_complete": False})
+        await ctx.repository.save_fno_ban_status(_DAY, fetched_ok=True, banned_symbols=[])
+
+        t0915 = datetime(2026, 12, 21, 9, 15, tzinfo=IST)
+        t0925 = datetime(2026, 12, 21, 9, 25, tzinfo=IST)
+        t0930 = datetime(2026, 12, 21, 9, 30, tzinfo=IST)
+        t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+        t0935 = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+        t0936 = datetime(2026, 12, 21, 9, 36, tzinfo=IST)
+        t0937 = datetime(2026, 12, 21, 9, 37, tzinfo=IST)
+        t0938 = datetime(2026, 12, 21, 9, 38, tzinfo=IST)
+        ctx.stream_manager._running = True
+        ctx.stream_manager._connected = True
+        ctx.stream_manager._last_tick_ts = t0938
+        ctx.stream_manager._clock = lambda: t0938
+        for tk in (
+            Tick(eq.instrument_key, t0915, 100.0, atp=100.0, vtt=1000),
+            Tick(eq.instrument_key, t0925, 104.0, atp=102.0, vtt=1500),
+            Tick(eq.instrument_key, t0930, 104.0, atp=104.0, vtt=2000),
+            Tick(nifty.instrument_key, t0934, 24100.0),
+            Tick(bank.instrument_key, t0934, 52200.0),
+        ):
+            ctx.aggregator.process_tick(tk)
+
+        eq_bl_calls = 0
+        orig_bl = ctx.repository.get_daily_baseline
+
+        async def count_eq_bl(key: str, day: date):
+            nonlocal eq_bl_calls
+            if key == eq.instrument_key:
+                eq_bl_calls += 1
+            return await orig_bl(key, day)
+
+        ctx.repository.get_daily_baseline = count_eq_bl  # type: ignore[method-assign]
+
+        def _bar(ts: datetime) -> Candle:
+            return Candle(eq.instrument_key, ts, "1m", 104.8, 105.3, 104.5, 105.2, 500, vwap=104.9)
+
+        # Incomplete baseline (atr14=None): NOT cached across bars 1 & 2.
+        await ctx.scheduler._intraday_candle_handler(_bar(t0934))
+        await ctx.scheduler._intraday_candle_handler(_bar(t0935))
+        assert eq_bl_calls == 2
+
+        # Populate complete baseline (pdh, pdl, atr14): bar 3 fetches & caches; bar 4 hits cache.
+        await ctx.repository.upsert_daily_baseline({"instrument_key": eq.instrument_key, "trade_date": _DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "atr14": 4.0, "is_complete": True})
+        await ctx.scheduler._intraday_candle_handler(_bar(t0936))
+        await ctx.scheduler._intraday_candle_handler(_bar(t0937))
+        assert eq_bl_calls == 3
+
+        # Premarket completion clears the day cache, so bar 5 re-queries SQLite.
+        async def _fake_premarket(*args, **kwargs):
+            return {"market_open": True, "fno_enabled": True, "banned_symbols": []}
+
+        monkeypatch.setattr(main_mod, "run_premarket", _fake_premarket)
+        assert ctx.scheduler._premarket_job is not None
+        await ctx.scheduler._premarket_job()
+        await ctx.scheduler._intraday_candle_handler(_bar(t0938))
+        assert eq_bl_calls == 4
+
+        # Also verify missing pdh or pdl is rejected by _is_cacheable_baseline.
+        assert main_mod._is_cacheable_baseline({"pdh": None, "pdl": 98.0, "atr14": 4.0}) is False
+        assert main_mod._is_cacheable_baseline({"pdh": 105.0, "pdl": None, "atr14": 4.0}) is False
+        assert main_mod._is_cacheable_baseline({"pdh": 105.0, "pdl": 98.0, "atr14": None}) is False
+        assert main_mod._is_cacheable_baseline({"pdh": 105.0, "pdl": 98.0, "atr14": 4.0}) is True
     finally:
         await ctx.scheduler.shutdown()
         await ctx.stream_manager.stop()

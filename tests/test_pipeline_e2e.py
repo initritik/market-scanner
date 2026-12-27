@@ -153,11 +153,11 @@ async def test_1500_instruments_close_together_slow_telegram_no_stale_no_drops(
                 )
         await ctx.repository.upsert_instruments(instruments)
         await ctx.repository.save_fno_ban_status(_TRADING_DAY, fetched_ok=True, banned_symbols=[])
-        await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _TRADING_DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "is_complete": True})
-        await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _TRADING_DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": nifty.instrument_key, "trade_date": _TRADING_DAY, "pdh": 24100.0, "pdl": 23900.0, "pdc": 24000.0, "atr14": 200.0, "is_complete": True})
+        await ctx.repository.upsert_daily_baseline({"instrument_key": bank.instrument_key, "trade_date": _TRADING_DAY, "pdh": 52100.0, "pdl": 51900.0, "pdc": 52000.0, "atr14": 400.0, "is_complete": True})
         for i in range(count):
             eq_key = f"NSE_EQ|SIM{i:04d}"
-            await ctx.repository.upsert_daily_baseline({"instrument_key": eq_key, "trade_date": _TRADING_DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "is_complete": True})
+            await ctx.repository.upsert_daily_baseline({"instrument_key": eq_key, "trade_date": _TRADING_DAY, "pdh": 105.0, "pdl": 98.0, "pdc": 102.0, "atr14": 4.0, "is_complete": True})
             await ctx.repository.upsert_intraday_volume_baseline(eq_key, _TRADING_DAY, {"09:34": 2000.0}, sessions_used=10, is_complete=True)
             if i < alert_count:
                 await ctx.repository.save_futures_oi(f"NSE_FO|SIM{i:04d}_FUT", f"SIM{i:04d}", expiry, prev_day, 105.0, 100_000)

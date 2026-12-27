@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from common import clock as market_clock
 from common.clock import IST, to_ist
 from common.models import Candle, Direction
 
@@ -317,10 +318,11 @@ def check_breakout_volume(
     *,
     multiplier: float = 1.5,
     lookback: int = 20,
+    min_bars: int = 15,
 ) -> GateResult:
-    """Breakout 1m volume >= multiplier * average volume of previous ``lookback`` 1m bars."""
+    """Breakout 1m volume >= multiplier * avg of up to ``lookback`` prior 1m bars (min ``min_bars``)."""
     vol = _non_neg_dec(candle_volume)
-    if vol is None or prior_1m_bars is None or lookback < 1:
+    if vol is None or prior_1m_bars is None or lookback < 1 or min_bars < 1 or min_bars > lookback:
         return None, None, "insufficient_prior_1m_bars"
 
     bt = to_ist(breakout_ts)
@@ -335,11 +337,11 @@ def check_breakout_volume(
         ),
         key=lambda b: to_ist(b.timestamp),
     )
-    if len(eligible) < lookback:
+    if len(eligible) < min_bars:
         return None, None, "insufficient_prior_1m_bars"
 
     window = eligible[-lookback:]
-    avg_vol = sum((Decimal(str(b.volume)) for b in window), Decimal("0")) / Decimal(str(lookback))
+    avg_vol = sum((Decimal(str(b.volume)) for b in window), Decimal("0")) / Decimal(str(len(window)))
     if avg_vol <= Decimal("0"):
         return None, None, "zero_prior_volume_avg"
 
@@ -543,6 +545,7 @@ def evaluate_quality_gates(
     recent_1m_bars: Sequence[Candle] | None,
     quote_state: Mapping[str, Any] | None,
     blocked_symbols: frozenset[str] | set[str] | None,
+    now_ts: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Evaluate all configured (non-off) quality gates and return JSON-safe results."""
     modes = gate_modes_from_settings(settings)
@@ -632,6 +635,7 @@ def evaluate_quality_gates(
             breakout_ts,
             multiplier=settings.intraday_breakout_vol_multiplier,
             lookback=settings.intraday_breakout_vol_lookback,
+            min_bars=settings.intraday_breakout_vol_min_bars,
         ),
     )
     _run(
@@ -661,7 +665,7 @@ def evaluate_quality_gates(
         "SPREAD",
         lambda: check_spread(
             quote_state,
-            now_ts=alert_ts,
+            now_ts=now_ts if now_ts is not None else market_clock.now_ist(),
             max_spread_pct=settings.intraday_spread_max_pct,
             max_age_seconds=settings.intraday_spread_max_age_seconds,
         ),

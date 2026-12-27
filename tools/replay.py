@@ -13,6 +13,7 @@ import logging
 import sys
 from collections import deque
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from jobs.premarket import (
 )
 from risk.portfolio import PortfolioRiskManager
 from scanners.intraday import IntradayScanner
+from scanners.intraday_gates import load_event_blocklist
 from storage.db import Database
 from storage.repositories import ScannerRepository
 from upstox.candles import get_daily_candles, get_intraday_candles
@@ -49,7 +51,7 @@ NON_REPLAYABLE_GATES: tuple[str, ...] = ("SPREAD",)
 REPLAY_LIMITS: tuple[str, ...] = (
     "Upstox V3 historical 1m equity candles omit exchange-reported ATP/VWAP; replay computes causal cumulative typical-price VWAP from 09:15..t when vwap is missing.",
     "Upstox V3 /v3/historical-candle serves only active/unexpired futures contracts; expired futures contracts require Upstox's /v2/expired-instruments/* API (Plus Plan), so futures_oi_buildup scores 0 whenever futures data is unavailable.",
-    "Historical NSE F&O ban list, event blocklist, mute_all overrides, live WebSocket stale skips, and intrabar tick chase past bar close are not reproduced.",
+    "Historical NSE F&O ban list, mute_all overrides, live WebSocket stale skips, and intrabar tick chase past bar close are not reproduced; EVENT_BLOCK uses only entries present in the local event_blocklist.json.",
     "Gate SPREAD is not replayable from candles (historical bid/ask quotes are unavailable).",
     "Intrabar tick order inside a 1m OHLC bar is unknown; conservative stop-first resolution applies on same-bar conflicts.",
     "Upstox V3 1m history retention is limited to recent months and fetched in <= 27-day chunks under rate limits.",
@@ -173,7 +175,15 @@ async def replay_days(
     alert_delay_seconds: float = 3.0,
 ) -> dict[str, Any]:
     """Replay historical trading days strictly causally through IntradayScanner and SignalGrader."""
-    target_db = _validate_separate_db(settings, replay_db_path)
+    replay_settings = settings
+    spread_override_applied = settings.intraday_gate_spread == "enforce"
+    if spread_override_applied:
+        logger.warning(
+            "Gate SPREAD is not replayable from candles; overriding enforce -> shadow for replay."
+        )
+        replay_settings = replace(settings, intraday_gate_spread="shadow")
+
+    target_db = _validate_separate_db(replay_settings, replay_db_path)
     if target_db.exists():
         # Fresh replay DB avoids leaking signals across separate replay invocations.
         target_db.unlink()
@@ -197,8 +207,8 @@ async def replay_days(
         resolved_benchmark_key = benchmark_key or (indices[0].instrument_key if indices else None)
 
         # Pre-index 1m bars by (instrument_key, trading_day, timestamp_ist) without exposing future bars.
-        bars_by_key_day = _index_1m_bars(instruments, intraday_1m_by_key, settings)
-        fut_bars_by_key_day = _index_1m_bars(futures_instruments, futures_1m_by_key, settings)
+        bars_by_key_day = _index_1m_bars(instruments, intraday_1m_by_key, replay_settings)
+        fut_bars_by_key_day = _index_1m_bars(futures_instruments, futures_1m_by_key, replay_settings)
 
         daily_reports: list[dict[str, Any]] = []
         all_replay_signals = []
@@ -214,8 +224,9 @@ async def replay_days(
             fut_unavailable_by_reason[reason] = fut_unavailable_by_reason.get(reason, 0) + 1
 
         for day in sorted(d for d in trading_days if is_weekday(d)):
-            risk_mgr = PortfolioRiskManager(repo, settings, trading_day_provider=lambda d=day: d)
-            scanner = IntradayScanner(settings, repo, risk_mgr, feed_is_safe=lambda: True)
+            risk_mgr = PortfolioRiskManager(repo, replay_settings, trading_day_provider=lambda d=day: d)
+            scanner = IntradayScanner(replay_settings, repo, risk_mgr, feed_is_safe=lambda: True)
+            day_event_blocked = load_event_blocklist(replay_settings.event_blocklist_path, day)
 
             # 1. Baselines strictly from days < D (zero look-ahead).
             prev_daily_by_key: dict[str, list[Candle]] = {
@@ -321,9 +332,9 @@ async def replay_days(
                 ]
                 eq_rvol_baselines[eq.instrument_key] = calculate_tod_cumulative_rvol_baseline(
                     past_1m,
-                    sessions=settings.intraday_rvol_lookback_sessions,
-                    market_open=settings.market_open,
-                    market_close=settings.market_close,
+                    sessions=replay_settings.intraday_rvol_lookback_sessions,
+                    market_open=replay_settings.market_open,
+                    market_close=replay_settings.market_close,
                 )
 
             # 2. Gather unique minute timestamps on day D across all equities/indices.
@@ -337,7 +348,7 @@ async def replay_days(
             if not timestamps:
                 continue
 
-            or_start = datetime.combine(day, settings.market_open, tzinfo=IST)
+            or_start = datetime.combine(day, replay_settings.market_open, tzinfo=IST)
             or_end = or_start + timedelta(minutes=15)
 
             latest_idx_price: dict[str, float] = {}
@@ -349,9 +360,9 @@ async def replay_days(
             day_low_map: dict[str, float] = {}
             day_high_map: dict[str, float] = {}
             recent_len = max(
-                settings.intraday_stop_lookback_minutes,
-                settings.intraday_breakout_vol_lookback + 1,
-                settings.intraday_vwap_slope_minutes + 1,
+                replay_settings.intraday_stop_lookback_minutes,
+                replay_settings.intraday_breakout_vol_lookback + 1,
+                replay_settings.intraday_vwap_slope_minutes + 1,
                 10,
             )
             recent_1m: dict[str, deque[Candle]] = {
@@ -514,7 +525,7 @@ async def replay_days(
                         day_low=day_low_map.get(key),
                         day_high=day_high_map.get(key),
                         quote_state=None,
-                        event_blocked_symbols=None,
+                        event_blocked_symbols=day_event_blocked,
                     )
                     if sig is not None:
                         await repo.record_signal_alert_sent(sig.id, sim_sent_at)
@@ -523,7 +534,7 @@ async def replay_days(
             async def _fetch_day_1m(sig: Any, d: date) -> list[Candle]:
                 return list(bars_by_key_day.get(sig.instrument_key, {}).get(d, {}).values())
 
-            grader = SignalGrader(settings, repo, intraday_1m_fetcher=_fetch_day_1m)
+            grader = SignalGrader(replay_settings, repo, intraday_1m_fetcher=_fetch_day_1m)
             grade_counts = await grader.grade_intraday_signals(day)
             day_signals = await repo.get_signals(day, section=Section.INTRADAY.value)
             all_replay_signals.extend(day_signals)
@@ -531,7 +542,7 @@ async def replay_days(
                 {
                     "trading_day": day.isoformat(),
                     "grade_counts": grade_counts,
-                    "stats": build_performance_stats(day_signals, market_open=settings.market_open),
+                    "stats": build_performance_stats(day_signals, market_open=replay_settings.market_open),
                 }
             )
 
@@ -549,15 +560,15 @@ async def replay_days(
             "replay_db_path": str(target_db),
             "trading_days": [d.isoformat() for d in trading_days if is_weekday(d)],
             "daily_reports": daily_reports,
-            "overall_stats": build_performance_stats(all_replay_signals, market_open=settings.market_open),
+            "overall_stats": build_performance_stats(all_replay_signals, market_open=replay_settings.market_open),
             "stats_by_futures_coverage": {
                 "with_futures": {
                     "stock_days": stock_days_with_fut,
-                    "stats": build_performance_stats(signals_with_fut, market_open=settings.market_open),
+                    "stats": build_performance_stats(signals_with_fut, market_open=replay_settings.market_open),
                 },
                 "without_futures": {
                     "stock_days": stock_days_without_fut,
-                    "stats": build_performance_stats(signals_without_fut, market_open=settings.market_open),
+                    "stats": build_performance_stats(signals_without_fut, market_open=replay_settings.market_open),
                 },
             },
             "futures_availability": {
@@ -569,6 +580,7 @@ async def replay_days(
                 "by_reason": dict(sorted(fut_unavailable_by_reason.items())),
             },
             "non_replayable_gates": list(NON_REPLAYABLE_GATES),
+            "spread_override_applied": spread_override_applied,
             "limits": list(REPLAY_LIMITS),
         }
     finally:

@@ -327,6 +327,16 @@ def _is_quote_fresh(quote: dict[str, Any] | None, trading_day: date, candle_star
     return to_ist(quote_ts) >= to_ist(candle_start)
 
 
+def _is_cacheable_baseline(baseline: dict[str, Any] | None) -> bool:
+    """Only cache daily baselines that have pdh, pdl, and atr14 populated."""
+    return (
+        baseline is not None
+        and baseline.get("pdh") is not None
+        and baseline.get("pdl") is not None
+        and baseline.get("atr14") is not None
+    )
+
+
 async def _build_live_index_state(
     instrument_key: str | None,
     trading_day: date,
@@ -352,7 +362,7 @@ async def _build_live_index_state(
         baseline = baseline_cache[instrument_key]
     else:
         baseline = await repository.get_daily_baseline(instrument_key, trading_day)
-        if baseline_cache is not None and baseline is not None:
+        if baseline_cache is not None and _is_cacheable_baseline(baseline):
             baseline_cache[instrument_key] = baseline
     prev_close = baseline.get("pdc") if baseline is not None else None
     if prev_close is None or prev_close <= 0:
@@ -1072,6 +1082,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             trading_date=_today(),
             cache_dir=cache_dir,
         )
+        _clear_intraday_day_cache()
         runtime_state["premarket_status"] = "COMPLETED" if result.get("market_open") else "CLOSED"
         runtime_state["token_expiry_warning"] = bool(result.get("token_expiry_warning"))
         if result.get("token_expired"):
@@ -1348,13 +1359,18 @@ async def build_application(settings: Settings) -> ApplicationContext:
             blocklist_cache["checked_mono"] = now_mono
         return blocklist_cache["symbols"]
 
+    def _clear_intraday_day_cache() -> None:
+        intraday_day_cache["trading_day"] = None
+        intraday_day_cache["instruments"] = {}
+        intraday_day_cache["baselines"] = {}
+        intraday_day_cache["prev_futures_oi"] = {}
+        intraday_day_cache["tod_rvol"] = {}
+        interval_context["bucket_start"] = None
+
     def _get_intraday_day_cache(trading_day: date) -> dict[str, Any]:
         if intraday_day_cache["trading_day"] != trading_day:
+            _clear_intraday_day_cache()
             intraday_day_cache["trading_day"] = trading_day
-            intraday_day_cache["instruments"] = {}
-            intraday_day_cache["baselines"] = {}
-            intraday_day_cache["prev_futures_oi"] = {}
-            intraday_day_cache["tod_rvol"] = {}
         return intraday_day_cache
 
     def _get_interval_stats(bucket_start: datetime) -> dict[str, Any]:
@@ -1504,7 +1520,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             stored_baseline = baseline_cache[inst.instrument_key]
         else:
             stored_baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day)
-            if stored_baseline is not None:
+            if _is_cacheable_baseline(stored_baseline):
                 baseline_cache[inst.instrument_key] = stored_baseline
         if (
             stored_baseline is None

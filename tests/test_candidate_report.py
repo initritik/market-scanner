@@ -204,3 +204,120 @@ def test_candidate_report_groups_one_setup_per_day_symbol_direction() -> None:
     text = format_candidate_report(report)
     assert "raw_rows=5" in text
     assert "setups=2" in text
+
+
+def test_candidate_report_simulates_confirm_5m_enforce_mode() -> None:
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_SLIPPAGE_BPS_PER_SIDE": "0.0",
+            "INTRADAY_CONFIRM_5M_MAX_BREAKOUT_AGE_MINUTES": "9",
+        }
+    )
+    day = date(2026, 12, 21)
+
+    def _gates(
+        *,
+        confirm_5m: bool | None,
+        fresh: bool = True,
+        age: float = 1.0,
+        chase: bool = True,
+    ) -> dict[str, Any]:
+        return {
+            "SCORE_THRESHOLD": {"passed": True, "value": 5, "reason": "ok"},
+            "ORB_BREAKOUT": {"passed": True, "value": 1, "reason": "ok"},
+            "FRESH_BREAKOUT": {"passed": fresh, "value": age, "reason": "ok" if fresh else "stale"},
+            "MIN_STOP_PCT": {"passed": True, "value": 1.0, "reason": "ok"},
+            "CHASE_LIMIT": {"passed": chase, "value": 0.1, "reason": "ok" if chase else "chase"},
+            "CONFIRM_5M": {"passed": confirm_5m, "value": 105.5 if confirm_5m else None, "reason": "ok"},
+        }
+
+    def _row(
+        cid: str,
+        sym: str,
+        minute: int,
+        *,
+        age: float,
+        confirm_5m: bool | None,
+        fresh: bool = True,
+        chase: bool = True,
+        alerted: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "timestamp": datetime(2026, 12, 21, 9, minute, tzinfo=IST),
+            "signal_candle_time": datetime(2026, 12, 21, 9, minute - 1, tzinfo=IST),
+            "trading_day": day,
+            "symbol": sym,
+            "instrument_key": f"NSE_EQ|{sym}",
+            "direction": Direction.BULLISH,
+            "score": 5,
+            "entry_price": 100.0,
+            "trigger_level": 99.95,
+            "stop_loss": 98.0,
+            "target_1": 104.0,
+            "suggested_qty": 100,
+            "sector": "Nifty IT",
+            "features": {"breakout_age_minutes": age},
+            "gates": _gates(confirm_5m=confirm_5m, fresh=fresh, age=age, chase=chase),
+            "alerted": alerted,
+            "skip_reason": None if alerted else "test",
+        }
+
+    # ALPHA: normal entry (09:31) hits SL; 09:35 CONFIRM_5M fails; 09:36 CONFIRM_5M passes (FRESH=False, age=6<=9) and hits target!
+    alpha_1 = _row("a1", "ALPHA", 31, age=1.0, confirm_5m=None, alerted=True)
+    alpha_2 = _row("a2", "ALPHA", 35, age=5.0, confirm_5m=False)
+    alpha_3 = _row("a3", "ALPHA", 36, age=6.0, confirm_5m=True, fresh=False)
+
+    # BETA: normal entry (09:31) wins; only confirming row (09:41) has age 11 > 9 -> rejected in simulation.
+    beta_1 = _row("b1", "BETA", 31, age=1.0, confirm_5m=None, alerted=True)
+    beta_2 = _row("b2", "BETA", 41, age=11.0, confirm_5m=True, fresh=False)
+
+    # GAMMA: 09:35 CONFIRM_5M passes but CHASE fails (skipped); 09:36 CONFIRM_5M passes with all other core gates (wins).
+    gamma_1 = _row("g1", "GAMMA", 35, age=5.0, confirm_5m=True, chase=False)
+    gamma_2 = _row("g2", "GAMMA", 36, age=6.0, confirm_5m=True, fresh=False, chase=True)
+
+    bars = {
+        "NSE_EQ|ALPHA": [
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 31, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
+        ],
+        "NSE_EQ|BETA": [
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 31, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 41, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+        ],
+        "NSE_EQ|GAMMA": [
+            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
+            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
+        ],
+    }
+
+    report = evaluate_candidates_report(
+        settings=settings,
+        candidates=[alpha_1, alpha_2, alpha_3, beta_1, beta_2, gamma_1, gamma_2],
+        intraday_1m_by_key=bars,
+        alert_delay_seconds=3.0,
+    )
+    c5 = report["confirm_5m_enforce"]
+    assert c5["total_setups"] == 3
+    assert c5["matched_setups"] == 2
+    assert c5["rejected_setups"] == 1
+    assert c5["graded_setups"] == 2
+    # Normal: ALPHA loses (09:31), BETA wins (09:31), GAMMA loses (fallback first row g1 09:35).
+    assert c5["normal"]["wins"] == 1 and c5["normal"]["losses"] == 2
+    # Simulated CONFIRM_5M enforce: ALPHA wins (09:36), GAMMA wins (09:36), BETA rejected (age 11 > 9).
+    assert c5["simulated"]["wins"] == 2 and c5["simulated"]["losses"] == 0
+    # Matched normal (ALPHA + GAMMA at normal rows): both lost.
+    assert c5["matched_normal"]["wins"] == 0 and c5["matched_normal"]["losses"] == 2
+    assert c5["delta_net_r"] is not None and c5["delta_net_r"] > 0
+    assert c5["timing_delta_net_r"] is not None and c5["timing_delta_net_r"] > 0
+
+    text = format_candidate_report(report)
+    assert "CONFIRM_5M Enforce Simulation" in text
+    assert "matched=2/3" in text
+    assert "rejected=1" in text
