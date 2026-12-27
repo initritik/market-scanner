@@ -860,3 +860,66 @@ async def test_phase3_atomic_caps_under_concurrency(tmp_path: Path) -> None:
         assert it_count <= 2
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase3_sector_cap_skips_fallback_and_unknown_but_daily_cap_applies(tmp_path: Path) -> None:
+    from common.models import Section, Signal
+
+    db = Database(tmp_path / "caps_fallback.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    t0935 = datetime(2026, 12, 21, 9, 35, tzinfo=IST)
+    try:
+        def _mk(idx: int, sym: str, sector: str | None) -> Signal:
+            meta: dict[str, object] = {"alert_key": f"2026-12-21:INTRADAY:{sym}"}
+            if sector is not None:
+                meta["nifty_sector_name"] = sector
+            return Signal(
+                id=f"fb-{idx}", timestamp=t0935, trading_day=_DAY, section=Section.INTRADAY,
+                symbol=sym, instrument_key=f"NSE_EQ|{sym}", direction=Direction.BULLISH,
+                timeframe="1m", score=5, entry_price=100.0, stop_loss=98.0, target_1=104.0,
+                suggested_qty=10, metadata=meta,
+            )
+
+        # 3 "Nifty 50 (fallback)" + 1 "UNKNOWN" all succeed despite sector_direction_cap=2.
+        for i, (sym, sec) in enumerate(
+            [
+                ("FB1", "Nifty 50 (fallback)"),
+                ("FB2", "nifty 50 (fallback)"),
+                ("FB3", "Nifty 50 (fallback)"),
+                ("UNK1", "UNKNOWN"),
+            ]
+        ):
+            sig, reason = await repo.insert_intraday_signal_if_allowed(
+                _mk(i, sym, sec), max_per_day=5, max_per_sector_direction=2
+            )
+            assert sig is not None and reason is None
+
+        # A 5th signal (missing sector) still succeeds (total 5/5).
+        sig5, reason5 = await repo.insert_intraday_signal_if_allowed(
+            _mk(5, "NONE1", None), max_per_day=5, max_per_sector_direction=2
+        )
+        assert sig5 is not None and reason5 is None
+
+        # 6th signal (fallback or unknown) is STILL blocked by daily_signal_cap (NOT sector_direction_cap).
+        sig6, reason6 = await repo.insert_intraday_signal_if_allowed(
+            _mk(6, "FB4", "Nifty 50 (fallback)"), max_per_day=5, max_per_sector_direction=2
+        )
+        assert sig6 is None and reason6 == "daily_signal_cap"
+
+        # Real sector still caps strictly at 2 even when daily cap allows more.
+        sig_b1, r_b1 = await repo.insert_intraday_signal_if_allowed(
+            _mk(7, "B1", "Nifty Bank"), max_per_day=10, max_per_sector_direction=2
+        )
+        sig_b2, r_b2 = await repo.insert_intraday_signal_if_allowed(
+            _mk(8, "B2", "Nifty Bank"), max_per_day=10, max_per_sector_direction=2
+        )
+        sig_b3, r_b3 = await repo.insert_intraday_signal_if_allowed(
+            _mk(9, "B3", "Nifty Bank"), max_per_day=10, max_per_sector_direction=2
+        )
+        assert sig_b1 is not None and r_b1 is None
+        assert sig_b2 is not None and r_b2 is None
+        assert sig_b3 is None and r_b3 == "sector_direction_cap"
+    finally:
+        await db.close()

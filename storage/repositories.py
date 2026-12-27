@@ -669,14 +669,16 @@ class ScannerRepository:
     @staticmethod
     def _extract_signal_sector(metadata: Mapping[str, Any]) -> str | None:
         raw = metadata.get("nifty_sector_name")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip().casefold()
-        conc = metadata.get("sector_concentration")
-        if isinstance(conc, Mapping):
-            fallback = conc.get("sector")
-            if isinstance(fallback, str) and fallback.strip():
-                return fallback.strip().casefold()
-        return None
+        if not (isinstance(raw, str) and raw.strip()):
+            conc = metadata.get("sector_concentration")
+            if isinstance(conc, Mapping):
+                raw = conc.get("sector")
+        if not (isinstance(raw, str) and raw.strip()):
+            return None
+        normalized = raw.strip().casefold()
+        if normalized == "unknown" or normalized.endswith("(fallback)"):
+            return None
+        return normalized
 
     async def insert_intraday_signal_if_allowed(
         self,
