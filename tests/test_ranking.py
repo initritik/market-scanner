@@ -246,3 +246,85 @@ async def test_digest_only_if_new_and_intraday_scanner_populates_projected_metad
         assert [i["symbol"] for i in r_cmd["items"]] == ["ALPHA"]
     finally:
         await db.close()
+
+
+def test_rank_measures_chase_from_trigger_level_entry_with_legacy_fallback() -> None:
+    from alerts.formatter import format_intraday_alert
+
+    settings = _settings(INTRADAY_MAX_CHASE_R="0.3")
+    # Bullish: trigger_level_entry=100.0, stop=98.0 (chase risk=2.0).
+    # Signal fired at live price 100.6 (0.30R past trigger_level_entry), so entry_price=100.6.
+    # At current price 101.0: 0.50R past trigger_level_entry (>0.3R -> MUST be excluded),
+    # even though only 0.154R past entry_price 100.6!
+    bull_too_far = Signal(
+        id="r-bull-far",
+        timestamp=datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="BULLFAR",
+        instrument_key="NSE_EQ|BULLFAR",
+        direction=Direction.BULLISH,
+        timeframe="1m",
+        score=5,
+        entry_price=100.6,
+        stop_loss=98.0,
+        target_1=105.8,
+        suggested_qty=100,
+        metadata={"trigger_level_entry": 100.0, "current_price": 100.6, "rvol": 2.0},
+    )
+    # Exact boundary 100.6 is 0.30R past trigger_level_entry 100.0 -> allowed.
+    bull_ok = Signal(
+        id="r-bull-ok",
+        timestamp=datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="BULLOK",
+        instrument_key="NSE_EQ|BULLOK",
+        direction=Direction.BULLISH,
+        timeframe="1m",
+        score=5,
+        entry_price=100.6,
+        stop_loss=98.0,
+        target_1=105.8,
+        suggested_qty=100,
+        metadata={"trigger_level_entry": 100.0, "current_price": 100.6, "rvol": 2.0},
+    )
+    # Bearish mirror: trigger_level_entry=100.0, stop=102.0, entry_price=99.4.
+    # Current price 99.0 is 0.50R past breakout (>0.3R -> excluded).
+    bear_too_far = Signal(
+        id="r-bear-far",
+        timestamp=datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="BEARFAR",
+        instrument_key="NSE_EQ|BEARFAR",
+        direction=Direction.BEARISH,
+        timeframe="1m",
+        score=-5,
+        entry_price=99.4,
+        stop_loss=102.0,
+        target_1=94.2,
+        suggested_qty=100,
+        metadata={"trigger_level_entry": 100.0, "current_price": 99.4, "rvol": 2.0},
+    )
+    # Legacy signal without trigger_level_entry falls back to entry_price=100.6 (101.0 is 0.154R <= 0.3R -> allowed).
+    legacy = _sig("r-legacy", "LEGACY", 100.6, 98.0, 105.8, 100)
+
+    ranked = rank_top_opportunities(
+        [bull_too_far, bull_ok, bear_too_far, legacy],
+        settings=settings,
+        price_provider={
+            "NSE_EQ|BULLFAR": 101.0,
+            "NSE_EQ|BULLOK": 100.6,
+            "NSE_EQ|BEARFAR": 99.0,
+            "NSE_EQ|LEGACY": 101.0,
+        }.get,
+        limit=10,
+    )
+    assert [r["symbol"] for r in ranked] == ["BULLOK", "LEGACY"]
+    by_sym = {r["symbol"]: r for r in ranked}
+    assert by_sym["BULLOK"]["distance_from_entry_r"] == pytest.approx(0.3)
+
+    alert_text = format_intraday_alert(bull_ok)
+    assert "past breakout level)" in alert_text
+    assert "from entry" not in alert_text

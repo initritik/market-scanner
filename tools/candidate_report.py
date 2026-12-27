@@ -35,6 +35,47 @@ from storage.repositories import ScannerRepository
 from upstox.candles import get_current_day_candles, get_intraday_candles
 from upstox.rest_client import UpstoxRestClient
 
+_CORE_SETUP_GATES: tuple[str, ...] = (
+    "SCORE_THRESHOLD",
+    "ORB_BREAKOUT",
+    "FRESH_BREAKOUT",
+    "MIN_STOP_PCT",
+    "CHASE_LIMIT",
+)
+
+
+def _passes_all_core_gates(cand: Mapping[str, Any]) -> bool:
+    gates = cand.get("gates")
+    if not isinstance(gates, Mapping):
+        return False
+    for gate_key in _CORE_SETUP_GATES:
+        entry = gates.get(gate_key)
+        if not isinstance(entry, Mapping) or entry.get("passed") is not True:
+            return False
+    return True
+
+
+def _select_one_row_per_setup(candidates: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Group by (trading_day, symbol, direction) and pick one row per setup.
+
+    Picks the first row where all 5 core gates pass; if none do, picks the first row.
+    """
+    groups: dict[tuple[date, str, str], list[Mapping[str, Any]]] = {}
+    for cand in candidates:
+        direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
+        key = (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
+        groups.setdefault(key, []).append(cand)
+
+    selected: list[Mapping[str, Any]] = []
+    for key in sorted(groups):
+        rows = sorted(
+            groups[key],
+            key=lambda c: (to_ist(c["timestamp"]), str(c.get("id") or "")),
+        )
+        chosen = next((row for row in rows if _passes_all_core_gates(row)), rows[0])
+        selected.append(chosen)
+    return selected
+
 
 def _candidate_to_signal(cand: Mapping[str, Any], *, alert_delay_seconds: float) -> Signal | None:
     entry = cand.get("entry_price")
@@ -79,13 +120,15 @@ def evaluate_candidates_report(
     intraday_1m_by_key: Mapping[str, Sequence[Candle]],
     alert_delay_seconds: float = 3.0,
 ) -> dict[str, Any]:
-    """Grade candidates with ``grade_intraday_signal_bars`` and compare net R per gate."""
+    """Deduplicate to one setup per (trading_day, symbol, direction), grade with ``grade_intraday_signal_bars``, and compare net R per gate."""
+    raw_row_count = len(candidates)
+    setups = _select_one_row_per_setup(candidates)
     charges_rates = charges_rates_from_settings(settings)
     graded_entries: list[tuple[Mapping[str, Any], Signal]] = []
     skipped_invalid = 0
     missing_data = 0
 
-    for cand in candidates:
+    for cand in setups:
         sig = _candidate_to_signal(cand, alert_delay_seconds=alert_delay_seconds)
         if sig is None:
             skipped_invalid += 1
@@ -160,7 +203,9 @@ def evaluate_candidates_report(
         }
 
     return {
-        "total_candidates": len(candidates),
+        "raw_row_count": raw_row_count,
+        "setup_count": len(setups),
+        "total_candidates": len(setups),
         "graded_candidates": len(graded_entries),
         "skipped_invalid": skipped_invalid,
         "missing_data": missing_data,
@@ -266,7 +311,8 @@ def format_candidate_report(report: Mapping[str, Any]) -> str:
     ov = report["overall"]
     lines = [
         (
-            f"Candidates: total={report['total_candidates']} graded={report['graded_candidates']} "
+            f"Candidates: raw_rows={report['raw_row_count']} setups={report['setup_count']} "
+            f"graded={report['graded_candidates']} "
             f"skipped_invalid={report['skipped_invalid']} missing_data={report['missing_data']}"
         ),
     ]

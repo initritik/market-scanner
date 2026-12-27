@@ -113,3 +113,94 @@ def test_candidate_report_matches_live_grading_and_compares_gates() -> None:
     assert "SAMPLE TOO SMALL" in text
     assert "MOCK_GATE:" in text
     assert "PASS[" in text and "FAIL[" in text
+
+
+def test_candidate_report_groups_one_setup_per_day_symbol_direction() -> None:
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_SLIPPAGE_BPS_PER_SIDE": "0.0",
+        }
+    )
+    day = date(2026, 12, 21)
+
+    def _gates(score_ok: bool, orb_ok: bool = True, fresh_ok: bool = True, stop_ok: bool = True, chase_ok: bool = True) -> dict[str, Any]:
+        return {
+            "SCORE_THRESHOLD": {"passed": score_ok, "value": 4 if score_ok else 3, "reason": "ok" if score_ok else "low"},
+            "ORB_BREAKOUT": {"passed": orb_ok, "value": 1, "reason": "ok"},
+            "FRESH_BREAKOUT": {"passed": fresh_ok, "value": 1.0, "reason": "ok"},
+            "MIN_STOP_PCT": {"passed": stop_ok, "value": 1.0, "reason": "ok"},
+            "CHASE_LIMIT": {"passed": chase_ok, "value": 0.1, "reason": "ok"},
+        }
+
+    # Group 1 (ALPHA BULLISH): row 1 fails SCORE_THRESHOLD, row 2 (09:36) passes all 5 -> pick row 2; row 3 (09:37) ignored.
+    alpha_1 = {
+        "id": "a-1", "timestamp": datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        "signal_candle_time": datetime(2026, 12, 21, 9, 34, tzinfo=IST),
+        "trading_day": day, "symbol": "ALPHA", "instrument_key": "NSE_EQ|ALPHA",
+        "direction": Direction.BULLISH, "score": 3, "entry_price": 100.0, "trigger_level": 99.95,
+        "stop_loss": 98.0, "target_1": 104.0, "suggested_qty": 100, "sector": "Nifty IT",
+        "gates": _gates(score_ok=False), "alerted": False, "skip_reason": "below_threshold",
+    }
+    alpha_2 = {
+        **alpha_1, "id": "a-2", "timestamp": datetime(2026, 12, 21, 9, 36, tzinfo=IST),
+        "signal_candle_time": datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        "score": 5, "gates": _gates(score_ok=True), "alerted": True, "skip_reason": None,
+    }
+    alpha_3 = {
+        **alpha_2, "id": "a-3", "timestamp": datetime(2026, 12, 21, 9, 37, tzinfo=IST),
+        "signal_candle_time": datetime(2026, 12, 21, 9, 36, tzinfo=IST),
+        "alerted": False, "skip_reason": "duplicate_alert",
+    }
+    # Group 2 (BETA BULLISH): neither row passes all 5 -> pick the FIRST row (b-1).
+    beta_1 = {
+        "id": "b-1", "timestamp": datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        "signal_candle_time": datetime(2026, 12, 21, 9, 34, tzinfo=IST),
+        "trading_day": day, "symbol": "BETA", "instrument_key": "NSE_EQ|BETA",
+        "direction": Direction.BULLISH, "score": 3, "entry_price": 100.0, "trigger_level": 99.95,
+        "stop_loss": 98.0, "target_1": 104.0, "suggested_qty": 100, "sector": "Nifty Bank",
+        "gates": _gates(score_ok=False), "alerted": False, "skip_reason": "below_threshold",
+    }
+    beta_2 = {
+        **beta_1, "id": "b-2", "timestamp": datetime(2026, 12, 21, 9, 36, tzinfo=IST),
+        "signal_candle_time": datetime(2026, 12, 21, 9, 35, tzinfo=IST),
+        "gates": _gates(score_ok=True, chase_ok=False), "skip_reason": "chase_exceeded",
+    }
+
+    bars = {
+        "NSE_EQ|ALPHA": [
+            # 09:35 hits SL -> if row 1 (a-1) were wrongly picked, ALPHA would lose.
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:36+ triggers and hits target -> a-2 wins.
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
+        ],
+        "NSE_EQ|BETA": [
+            # 09:35 triggers and hits SL (b-1 loses).
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:36+ hits target (so if b-2 were wrongly picked, BETA would win).
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+        ],
+    }
+
+    report = evaluate_candidates_report(
+        settings=settings,
+        candidates=[alpha_3, alpha_1, alpha_2, beta_2, beta_1],
+        intraday_1m_by_key=bars,
+        alert_delay_seconds=3.0,
+    )
+    assert report["raw_row_count"] == 5
+    assert report["setup_count"] == 2
+    assert report["graded_candidates"] == 2
+    assert report["overall"]["signals"] == 2
+    assert report["overall"]["wins"] == 1
+    assert report["overall"]["losses"] == 1
+    assert report["alerted"]["wins"] == 1
+    assert report["not_alerted"]["losses"] == 1
+
+    text = format_candidate_report(report)
+    assert "raw_rows=5" in text
+    assert "setups=2" in text

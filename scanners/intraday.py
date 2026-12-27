@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections.abc import Callable, Sequence
@@ -462,28 +463,39 @@ class IntradayScanner:
         }
 
         async def _log_candidate(*, alerted: bool, skip_reason: str | None, signal_id: str | None = None) -> None:
-            await self._repo.record_intraday_candidate(
-                {
-                    "timestamp": alert_ts,
-                    "signal_candle_time": breakout_ts,
-                    "trading_day": trading_day,
-                    "symbol": symbol_upper,
-                    "instrument_key": instrument.instrument_key,
-                    "direction": cand_direction,
-                    "score": total_score,
-                    "entry_price": entry_price if stop_valid else None,
-                    "trigger_level": trigger_level,
-                    "stop_loss": stop_loss if stop_valid else None,
-                    "target_1": target_1,
-                    "suggested_qty": suggested_qty,
-                    "sector": instrument.sector,
-                    "features": candidate_features,
-                    "gates": candidate_gates,
-                    "alerted": alerted,
-                    "skip_reason": skip_reason,
-                    "signal_id": signal_id,
-                }
-            )
+            try:
+                await self._repo.record_intraday_candidate(
+                    {
+                        "timestamp": alert_ts,
+                        "signal_candle_time": breakout_ts,
+                        "trading_day": trading_day,
+                        "symbol": symbol_upper,
+                        "instrument_key": instrument.instrument_key,
+                        "direction": cand_direction,
+                        "score": total_score,
+                        "entry_price": entry_price if stop_valid else None,
+                        "trigger_level": trigger_level,
+                        "stop_loss": stop_loss if stop_valid else None,
+                        "target_1": target_1,
+                        "suggested_qty": suggested_qty,
+                        "sector": instrument.sector,
+                        "features": candidate_features,
+                        "gates": candidate_gates,
+                        "alerted": alerted,
+                        "skip_reason": skip_reason,
+                        "signal_id": signal_id,
+                    }
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Failed to record intraday candidate for %s (%s, alerted=%s): %s",
+                    symbol_upper,
+                    cand_direction.value,
+                    alerted,
+                    exc,
+                )
 
         if not score_ok:
             await _log_candidate(alerted=False, skip_reason="below_threshold")

@@ -657,3 +657,81 @@ async def test_intraday_first_minute_invalidation_expiry_and_swing_unchanged(tmp
         assert sw_res["triggered"] is True
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_grading_uses_metadata_valid_until_when_delivery_exceeds_10s(tmp_path: Path) -> None:
+    db = Database(tmp_path / "grade_valid_until.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    day = date(2026, 12, 21)
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_ENTRY_VALID_MINUTES": "10",
+        }
+    )
+    try:
+        # Alert at 09:35:00 says valid_until = 09:45:00, delivered at 09:35:15 (>10s).
+        # Bar 09:45:00 MUST expire (NOT trigger), matching the alert text!
+        s_meta = Signal(
+            id="s-meta-vu",
+            timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="METAVU",
+            instrument_key="NSE_EQ|METAVU",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+            metadata={"valid_until": "2026-12-21T09:45:00+05:30"},
+        )
+        # Legacy signal without metadata["valid_until"] keeps fallback (effective_start 09:36 + 10m = 09:46).
+        s_fallback = Signal(
+            id="s-fallback-vu",
+            timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="FALLBACKVU",
+            instrument_key="NSE_EQ|FALLBACKVU",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+        )
+        for s in (s_meta, s_fallback):
+            await repo.insert_signal_if_new(s)
+            await repo.record_signal_alert_sent(s.id, datetime(2026, 12, 21, 9, 35, 15, tzinfo=IST))
+
+        async def fetch_1m(sig: Signal, d: date) -> list[Candle]:
+            k = sig.instrument_key
+            return [
+                _bar_1m(k, datetime(2026, 12, 21, 9, 44, tzinfo=IST), 99.8, 98.5, 99.2),
+                Candle(k, datetime(2026, 12, 21, 9, 45, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+            ]
+
+        grader = SignalGrader(settings, repo, intraday_1m_fetcher=fetch_1m)
+        await grader.grade_intraday_signals(day)
+
+        got_meta = await repo.get_signal_by_id("s-meta-vu")
+        assert got_meta is not None
+        assert got_meta.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert got_meta.metadata["grading"]["resolution"] == "entry_expired"
+        assert got_meta.metadata["grading"]["entry_valid_until"] == "2026-12-21T09:45:00+05:30"
+
+        got_fb = await repo.get_signal_by_id("s-fallback-vu")
+        assert got_fb is not None
+        assert got_fb.graded_outcome == GradedOutcome.TARGET_HIT
+        assert got_fb.metadata["grading"]["entry_valid_until"] == "2026-12-21T09:46:00+05:30"
+    finally:
+        await db.close()

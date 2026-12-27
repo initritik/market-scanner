@@ -376,3 +376,139 @@ async def test_replay_baseline_parity_futures_oi_costs_and_metrics(tmp_path: Pat
     assert "Nifty Bank" in report["overall_stats"]["by_sector"]
     assert "09:30" in report["overall_stats"]["by_time_bucket"]
     assert "SAMPLE TOO SMALL" in format_replay_report(report)
+
+
+@pytest.mark.asyncio
+async def test_replay_rejects_far_month_futures_and_splits_futures_coverage(tmp_path: Path) -> None:
+    live_db = tmp_path / "live_unused_far.db"
+    replay_db = tmp_path / "replay_far.db"
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "DATABASE_PATH": str(live_db),
+            "INTRADAY_RVOL_LOOKBACK_SESSIONS": "1",
+            "INTRADAY_MIN_STOP_PCT": "0.5",
+            "INTRADAY_MAX_CHASE_R": "0.3",
+        }
+    )
+
+    nifty = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+    bank = Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank")
+    eq = Instrument(
+        "NSE_EQ|HDFCBANK",
+        "NSE_EQ",
+        "EQ",
+        "NSE",
+        "HDFCBANK",
+        "HDFCBANK",
+        lot_size=1,
+        tick_size=0.05,
+        sector="Nifty Bank",
+        sector_index_key=bank.instrument_key,
+    )
+    # Only a December contract is active today — on a June day (>35 days away) it MUST NOT be used!
+    dec_fut = Instrument(
+        "NSE_FO|HDFCBANK_DEC",
+        "NSE_FO",
+        "FUT",
+        "NSE",
+        "HDFCBANK26DECFUT",
+        "HDFCBANK",
+        underlying_symbol="HDFCBANK",
+        underlying_key=eq.instrument_key,
+        expiry_date=date(2026, 12, 31),
+        lot_size=550,
+        tick_size=0.05,
+    )
+
+    prev_june = date(2026, 6, 12)  # Friday
+    june_day = date(2026, 6, 15)   # Monday (199 days before Dec 31 expiry)
+    prev_dec = date(2026, 12, 18)  # Friday
+    dec_day = date(2026, 12, 21)   # Monday (10 days before Dec 31 expiry -> valid!)
+
+    daily_by_key = {
+        nifty.instrument_key: [
+            _bar_1d(nifty.instrument_key, prev_june, 24050.0, 23950.0, 24000.0),
+            _bar_1d(nifty.instrument_key, prev_dec, 24050.0, 23950.0, 24000.0),
+        ],
+        bank.instrument_key: [
+            _bar_1d(bank.instrument_key, prev_june, 52050.0, 51950.0, 52000.0),
+            _bar_1d(bank.instrument_key, prev_dec, 52050.0, 51950.0, 52000.0),
+        ],
+        eq.instrument_key: [
+            _bar_1d(eq.instrument_key, prev_june, 105.0, 99.0, 102.0),
+            _bar_1d(eq.instrument_key, prev_dec, 105.0, 99.0, 102.0),
+        ],
+    }
+    fut_daily = {
+        dec_fut.instrument_key: [
+            Candle(dec_fut.instrument_key, datetime(2026, 6, 12, 15, 30, tzinfo=IST), "1d", 104.0, 106.0, 103.0, 105.0, 50_000, oi_close=100_000),
+            Candle(dec_fut.instrument_key, datetime(2026, 12, 18, 15, 30, tzinfo=IST), "1d", 104.0, 106.0, 103.0, 105.0, 50_000, oi_close=100_000),
+        ]
+    }
+
+    def _delayed_breakout(day: date) -> tuple[list[Candle], list[Candle], list[Candle]]:
+        n_b, b_b, e_b = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, day, breakout=True)
+        e_b = [
+            _bar_1m(eq.instrument_key, bar.timestamp, 104.2, 104.8, 103.9, 104.5, bar.volume)
+            if datetime(day.year, day.month, day.day, 9, 30, tzinfo=IST)
+            <= bar.timestamp
+            < datetime(day.year, day.month, day.day, 9, 34, tzinfo=IST)
+            else bar
+            for bar in e_b
+        ]
+        return n_b, b_b, e_b
+
+    n_pj, b_pj, e_pj = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, prev_june, breakout=False)
+    n_j, b_j, e_j = _delayed_breakout(june_day)
+    n_pd, b_pd, e_pd = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, prev_dec, breakout=False)
+    n_d, b_d, e_d = _delayed_breakout(dec_day)
+
+    fut_1m: list[Candle] = []
+    for d in (june_day, dec_day):
+        ts_cur = datetime(d.year, d.month, d.day, 9, 15, tzinfo=IST)
+        ts_end = datetime(d.year, d.month, d.day, 15, 15, tzinfo=IST)
+        while ts_cur < ts_end:
+            fut_1m.append(Candle(dec_fut.instrument_key, ts_cur, "1m", 106.5, 107.0, 106.0, 106.8, 1000, oi_close=108_000))
+            ts_cur += timedelta(minutes=1)
+
+    report = await replay_days(
+        settings=settings,
+        replay_db_path=replay_db,
+        instruments=[nifty, bank, eq],
+        trading_days=[june_day, dec_day],
+        daily_bars_by_key=daily_by_key,
+        intraday_1m_by_key={
+            nifty.instrument_key: [*n_pj, *n_j, *n_pd, *n_d],
+            bank.instrument_key: [*b_pj, *b_j, *b_pd, *b_d],
+            eq.instrument_key: [*e_pj, *e_j, *e_pd, *e_d],
+        },
+        futures_instruments=[dec_fut],
+        futures_daily_by_key=fut_daily,
+        futures_1m_by_key={dec_fut.instrument_key: fut_1m},
+        benchmark_key=nifty.instrument_key,
+    )
+
+    assert report["futures_availability"]["by_reason"]["expired_contract_unavailable"] > 0
+    assert report["stats_by_futures_coverage"]["with_futures"]["stock_days"] == 1
+    assert report["stats_by_futures_coverage"]["without_futures"]["stock_days"] == 1
+    assert report["stats_by_futures_coverage"]["with_futures"]["stats"]["overall"]["signals"] == 1
+    assert report["stats_by_futures_coverage"]["without_futures"]["stats"]["overall"]["signals"] == 1
+
+    db = Database(replay_db)
+    await db.initialize()
+    try:
+        repo = ScannerRepository(db)
+        june_sigs = await repo.get_signals(june_day, section=Section.INTRADAY.value)
+        dec_sigs = await repo.get_signals(dec_day, section=Section.INTRADAY.value)
+        assert len(june_sigs) == 1 and june_sigs[0].metadata["scores"]["futures_oi_buildup"] == 0
+        assert len(dec_sigs) == 1 and dec_sigs[0].metadata["scores"]["futures_oi_buildup"] == 1
+    finally:
+        await db.close()
+
+    formatted = format_replay_report(report)
+    assert "With Futures Data" in formatted
+    assert "Without Futures Data" in formatted

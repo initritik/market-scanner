@@ -371,7 +371,23 @@ def grade_intraday_signal_bars(
     include_first_minute = cutoff_ts.second <= 10
     cutoff_minute = cutoff_ts.replace(second=0, microsecond=0)
     effective_start = cutoff_minute if include_first_minute else (cutoff_minute + timedelta(minutes=1))
-    entry_valid_until = effective_start + timedelta(minutes=settings.intraday_entry_valid_minutes)
+    # Prefer the alert's promised valid_until timestamp so delayed delivery never extends entry validity.
+    raw_valid_until = sig.metadata.get("valid_until") if isinstance(sig.metadata, dict) else None
+    entry_valid_until: datetime | None = None
+    valid_until_source = "computed_from_effective_start"
+    if isinstance(raw_valid_until, str) and raw_valid_until.strip():
+        candidate_iso = raw_valid_until.strip()
+        if candidate_iso.endswith(("Z", "z")):
+            candidate_iso = f"{candidate_iso[:-1]}+00:00"
+        try:
+            parsed_vu = datetime.fromisoformat(candidate_iso)
+            if parsed_vu.tzinfo is not None and parsed_vu.utcoffset() is not None:
+                entry_valid_until = to_ist(parsed_vu)
+                valid_until_source = "metadata.valid_until"
+        except ValueError:
+            entry_valid_until = None
+    if entry_valid_until is None:
+        entry_valid_until = effective_start + timedelta(minutes=settings.intraday_entry_valid_minutes)
 
     subsequent = sorted(
         (
@@ -432,6 +448,7 @@ def grade_intraday_signal_bars(
         "include_first_minute": include_first_minute,
         "entry_valid_minutes": settings.intraday_entry_valid_minutes,
         "entry_valid_until": entry_valid_until.isoformat(),
+        "entry_valid_until_source": valid_until_source,
         "cutoff_source": "alert_sent_at",
         "squareoff_time": settings.intraday_squareoff_time.strftime("%H:%M"),
         "triggered": ev["triggered"],

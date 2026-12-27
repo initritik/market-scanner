@@ -619,3 +619,68 @@ async def test_entry_price_tick_rounding_and_candidate_log(tmp_path: Path) -> No
         assert by_sym["WEAKBO"]["gates"]["SCORE_THRESHOLD"]["passed"] is False
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_candidate_log_failure_does_not_lose_alert_and_reraises_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import asyncio
+    import logging
+
+    db = Database(tmp_path / "intra_log_fail.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    settings = _settings()
+    risk_mgr = PortfolioRiskManager(repo, settings, trading_day_provider=lambda: date(2026, 12, 21))
+    scanner = IntradayScanner(settings, repo, risk_mgr)
+    try:
+        inst = _instrument("LOGFAIL")
+        candle, baseline, idx, sec, fut = _bullish_inputs()
+        candle = Candle(inst.instrument_key, candle.timestamp, "1m", candle.open, candle.high, candle.low, candle.close, candle.volume, vwap=candle.vwap)
+        low_bar = Candle(inst.instrument_key, datetime(2026, 12, 21, 9, 25, tzinfo=IST), "1m", 104.2, 104.5, 104.0, 104.2, 300)
+
+        async def _boom(candidate: object) -> bool:
+            raise RuntimeError("sqlite disk full")
+
+        monkeypatch.setattr(repo, "record_intraday_candidate", _boom)
+        with caplog.at_level(logging.WARNING):
+            sig = await scanner.evaluate_completed_candle(
+                inst,
+                candle,
+                baseline,
+                idx,
+                sec,
+                fut,
+                recent_1m_bars=[low_bar, candle],
+                current_price=105.2,
+            )
+        assert sig is not None
+        assert sig.symbol == "LOGFAIL"
+        assert await repo.get_signal_by_id(sig.id) is not None
+        assert any("sqlite disk full" in rec.message for rec in caplog.records)
+
+        # CancelledError must propagate rather than being swallowed.
+        inst_cancel = _instrument("CANCELCO")
+        cancel_candle = Candle(inst_cancel.instrument_key, candle.timestamp, "1m", candle.open, candle.high, candle.low, candle.close, candle.volume, vwap=candle.vwap)
+        cancel_low = Candle(inst_cancel.instrument_key, low_bar.timestamp, "1m", 104.2, 104.5, 104.0, 104.2, 300)
+
+        async def _cancel(candidate: object) -> bool:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(repo, "record_intraday_candidate", _cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await scanner.evaluate_completed_candle(
+                inst_cancel,
+                cancel_candle,
+                baseline,
+                idx,
+                sec,
+                fut,
+                recent_1m_bars=[cancel_low, cancel_candle],
+                current_price=105.2,
+            )
+    finally:
+        await db.close()

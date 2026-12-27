@@ -137,20 +137,30 @@ def _evaluate_candidate(
         live_price = fallback_price
         price_source = "alert"
 
+    # Measure chase from trigger_level_entry with |trigger_level_entry - stop|;
+    # fall back to entry_price for legacy signals without it.
+    trigger_level_entry = _finite_float(signal.metadata.get("trigger_level_entry"))
+    chase_anchor = (
+        trigger_level_entry
+        if (trigger_level_entry is not None and trigger_level_entry > 0)
+        else entry
+    )
+    anchor_dec = Decimal(str(chase_anchor))
+    stop_dec = Decimal(str(stop))
+    live_dec = Decimal(str(live_price))
+
     if signal.direction == Direction.BULLISH:
-        risk = entry - stop
-        if risk <= 0:
+        if entry <= stop or anchor_dec <= stop_dec:
             return None
         if live_price <= stop or live_price >= target:
             return None
-        chase_r = (live_price - entry) / risk
+        chase_r = float((live_dec - anchor_dec) / (anchor_dec - stop_dec))
     else:
-        risk = stop - entry
-        if risk <= 0:
+        if entry >= stop or anchor_dec >= stop_dec:
             return None
         if live_price >= stop or live_price <= target:
             return None
-        chase_r = (entry - live_price) / risk
+        chase_r = float((anchor_dec - live_dec) / (stop_dec - anchor_dec))
 
     if chase_r > settings.intraday_max_chase_r:
         return None

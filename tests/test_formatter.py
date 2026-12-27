@@ -53,7 +53,7 @@ def test_format_intraday_alert_escaping_and_null_handling() -> None:
     assert "🟢 <b>BULLISH SETUP: M&amp;M</b> (Score: +5/5)" in text
     assert "Alert Time: 09:45 IST | Breakout Time: N/A\n" in text
     assert "<b>Nifty Sector: Nifty Auto (N/A)</b>" in text
-    assert "Current Price: N/A (N/A from entry)" in text
+    assert "Current Price: N/A (N/A past breakout level)" in text
     assert "<b>Entry Trigger: ₹3,000.50</b>" in text
     assert "Valid until 09:55, cancel if stop price trades first" in text
     assert "VWAP / ATP: ₹2,990.25" in text
@@ -223,7 +223,7 @@ def test_format_intraday_alert_futures_oi_and_position_value() -> None:
     )
     text_both = format_intraday_alert(sig_both)
     assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in text_both
-    assert "Current Price: ₹4,494.50 (+0.15R from entry)" in text_both
+    assert "Current Price: ₹4,494.50 (+0.15R past breakout level)" in text_both
     assert "Futures OI: 1,05,000" in text_both
     assert "OI Change: 5,000" in text_both
     assert "Position Value: ₹98,824.00" in text_both

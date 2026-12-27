@@ -382,7 +382,7 @@ def format_intraday_alert(
         f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)}",
         f"<b>Nifty Sector: {_esc(nifty_sector_name)} ({_esc(sector_status)})</b>",
         "",
-        f"Current Price: {_fmt_inr(meta.get('current_price'))} ({dist_r_str} from entry)",
+        f"Current Price: {_fmt_inr(meta.get('current_price'))} ({dist_r_str} past breakout level)",
         f"<b>Entry Trigger: {_fmt_inr(signal.entry_price)}</b>",
         f"Valid until {_esc(valid_until_hhmm)}, cancel if stop price trades first",
         f"VWAP / ATP: {_fmt_inr(meta.get('atp'))}",

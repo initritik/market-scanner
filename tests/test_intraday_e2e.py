@@ -320,7 +320,7 @@ async def test_intraday_e2e_premarket_ticks_bullish_and_bearish_plus_rerun(
         assert len(sent_texts) == 2
         bull_text = next(t for t in sent_texts if "BULLISH SETUP: BULLCO" in t)
         assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in bull_text
-        assert "Current Price: ₹105.20 (+0.14R from entry)" in bull_text
+        assert "Current Price: ₹105.20 (+0.14R past breakout level)" in bull_text
         assert "Valid until 09:45, cancel if stop price trades first" in bull_text
         assert any("BEARISH SETUP: BEARCO" in text and "Alert Time: 09:47 IST | Breakout Time: 09:46 IST" in text for text in sent_texts)
         assert all(_SECRET_TOKEN not in text for text in sent_texts)
@@ -594,7 +594,7 @@ async def test_intraday_e2e_acutaas_paise_tick_levels_and_min_stop_summary(
 
             alert_text = send_message.await_args.kwargs["text"]
             assert "Alert Time: 09:35 IST | Breakout Time: 09:34 IST" in alert_text
-            assert "Current Price: ₹4,495.00 (+0.18R from entry)" in alert_text
+            assert "Current Price: ₹4,495.00 (+0.18R past breakout level)" in alert_text
             assert "<b>Entry Trigger: ₹4,495.00</b>" in alert_text
             assert "Valid until 09:45, cancel if stop price trades first" in alert_text
             assert "<b>Stop-Loss: ₹4,475.60</b>" in alert_text

@@ -42,6 +42,7 @@ from upstox.rest_client import UpstoxRestClient
 
 logger = logging.getLogger(__name__)
 _MAX_FUTURES_OI_AGE_DAYS = 7
+_MAX_FUTURES_EXPIRY_DAYS = 35
 
 REPLAY_LIMITS: tuple[str, ...] = (
     "Upstox V3 historical 1m equity candles omit exchange-reported ATP/VWAP; replay computes causal cumulative typical-price VWAP from 09:15..t when vwap is missing.",
@@ -102,7 +103,7 @@ def _select_nearest_fut_for_day(
         and fut.segment == "NSE_FO"
         and fut.instrument_type == "FUT"
         and fut.expiry_date is not None
-        and fut.expiry_date >= day
+        and 0 <= (fut.expiry_date - day).days <= _MAX_FUTURES_EXPIRY_DAYS
         and (
             (fut.underlying_key is not None and fut.underlying_key == eq.instrument_key)
             or (fut.underlying_symbol is not None and fut.underlying_symbol.strip().upper() == eq_symbol)
@@ -181,6 +182,7 @@ async def replay_days(
 
         daily_reports: list[dict[str, Any]] = []
         all_replay_signals = []
+        stock_day_futures_seen: dict[tuple[date, str], bool] = {}
         fut_evaluated = 0
         fut_available = 0
         fut_unavailable = 0
@@ -393,12 +395,14 @@ async def replay_days(
                         }
 
                     # Causal futures state (price + OI vs prior session daily bar).
+                    stock_day_key = (day, key)
+                    stock_day_futures_seen.setdefault(stock_day_key, False)
                     fut_evaluated += 1
                     futures_state: dict[str, Any] = {}
                     nearest_fut = eq_nearest_fut.get(key)
                     prev_fut_bar = eq_prev_fut_daily.get(key)
                     if nearest_fut is None:
-                        _record_fut_unavailable("missing_contract")
+                        _record_fut_unavailable("expired_contract_unavailable")
                     elif prev_fut_bar is None:
                         _record_fut_unavailable("missing_prev_daily")
                     elif (day - to_ist(prev_fut_bar.timestamp).date()).days > _MAX_FUTURES_OI_AGE_DAYS:
@@ -421,6 +425,7 @@ async def replay_days(
                                 "previous_oi": int(prev_fut_bar.oi_close),
                             }
                             fut_available += 1
+                            stock_day_futures_seen[stock_day_key] = True
 
                     sig = await scanner.evaluate_completed_candle(
                         instrument=eq,
@@ -451,12 +456,31 @@ async def replay_days(
                 }
             )
 
+        signals_with_fut = [
+            s for s in all_replay_signals if stock_day_futures_seen.get((s.trading_day, s.instrument_key), False)
+        ]
+        signals_without_fut = [
+            s for s in all_replay_signals if not stock_day_futures_seen.get((s.trading_day, s.instrument_key), False)
+        ]
+        stock_days_with_fut = sum(1 for has_fut in stock_day_futures_seen.values() if has_fut)
+        stock_days_without_fut = sum(1 for has_fut in stock_day_futures_seen.values() if not has_fut)
+
         unavail_pct = round((fut_unavailable / fut_evaluated) * 100.0, 2) if fut_evaluated > 0 else None
         return {
             "replay_db_path": str(target_db),
             "trading_days": [d.isoformat() for d in trading_days if is_weekday(d)],
             "daily_reports": daily_reports,
             "overall_stats": build_performance_stats(all_replay_signals, market_open=settings.market_open),
+            "stats_by_futures_coverage": {
+                "with_futures": {
+                    "stock_days": stock_days_with_fut,
+                    "stats": build_performance_stats(signals_with_fut, market_open=settings.market_open),
+                },
+                "without_futures": {
+                    "stock_days": stock_days_without_fut,
+                    "stats": build_performance_stats(signals_without_fut, market_open=settings.market_open),
+                },
+            },
             "futures_availability": {
                 "evaluated": fut_evaluated,
                 "available": fut_available,
@@ -507,7 +531,7 @@ async def run_replay_from_upstox(
         if inst.active
         and inst.instrument_type == "FUT"
         and inst.expiry_date is not None
-        and inst.expiry_date >= start_day
+        and start_day <= inst.expiry_date <= end_day + timedelta(days=_MAX_FUTURES_EXPIRY_DAYS)
         and (
             (inst.underlying_key is not None and inst.underlying_key in selected_eq_keys)
             or (inst.underlying_symbol is not None and inst.underlying_symbol.strip().upper() in selected_eq_symbols)
@@ -622,6 +646,24 @@ def format_replay_report(report: dict[str, Any]) -> str:
             f"unavailable={fut.get('unavailable', 0)}/{fut.get('evaluated', 0)} ({unavail_pct}) "
             f"fetch_failures={fut.get('fetch_failures', 0)} reasons={fut.get('by_reason', {})}"
         )
+
+    cov = report.get("stats_by_futures_coverage")
+    if isinstance(cov, dict):
+        for heading, bucket_key in (
+            ("With Futures Data:", "with_futures"),
+            ("Without Futures Data:", "without_futures"),
+        ):
+            entry = cov.get(bucket_key)
+            if isinstance(entry, dict):
+                s_ov = (entry.get("stats") or {}).get("overall") or {}
+                small_tag = (
+                    f" [SAMPLE TOO SMALL < {MIN_SIGNIFICANT_SAMPLE}]"
+                    if int(s_ov.get("triggered", 0)) < MIN_SIGNIFICANT_SAMPLE
+                    else ""
+                )
+                lines.append(f"{heading} (stock_days={entry.get('stock_days', 0)}){small_tag}")
+                if s_ov:
+                    lines.append(_fmt_bucket_line("overall", s_ov))
 
     for heading, key_name in (
         ("By Score:", "by_score"),
