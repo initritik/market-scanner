@@ -40,6 +40,7 @@ from scanners.expiry import ExpiryManager, ExpiryRepository
 from scanners.fno import FNOScanner
 from scanners.intraday import IntradayScanner
 from scanners.intraday_gates import gate_modes_from_settings, load_event_blocklist_with_status
+from scanners.preopen import PreopenService
 from scanners.swing import SwingScanner
 from storage.backup import backup_database
 from storage.db import Database
@@ -172,6 +173,7 @@ class ApplicationContext:
     fno_scanner: FNOScanner
     grader: SignalGrader
     expiry_manager: ExpiryManager | None = None
+    preopen_service: PreopenService | None = None
     eval_queue: asyncio.Queue[Candle] | None = None
     fno_priority_queue: asyncio.Queue[tuple[Instrument, dict[str, Any]]] | None = None
     alert_queue: asyncio.Queue[tuple[str, Any, datetime | None]] | None = None
@@ -1990,6 +1992,23 @@ async def build_application(settings: Settings) -> ApplicationContext:
     )
     telegram_bot._expiry_manager = expiry_manager
 
+    preopen_service = (
+        PreopenService(
+            settings,
+            upstox_client,
+            send_digest=telegram_bot.send_preopen_digest,
+            banned_symbols_provider=lambda: (
+                frozenset(runtime_state["banned_symbols"])
+                if runtime_state.get("fno_enabled")
+                else None
+            ),
+            cache_dir=cache_dir,
+            clock=lambda: scheduler._clock(),
+        )
+        if settings.preopen_alerts_enabled
+        else None
+    )
+
     return ApplicationContext(
         settings=settings,
         database=database,
@@ -2004,6 +2023,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         fno_scanner=fno_scanner,
         grader=grader,
         expiry_manager=expiry_manager,
+        preopen_service=preopen_service,
         eval_queue=eval_queue,
         fno_priority_queue=fno_priority_queue,
         alert_queue=alert_queue,
@@ -2033,6 +2053,12 @@ async def _shutdown_application(
             await ctx.expiry_manager.stop()
         except Exception as exc:
             logger.error("Error stopping expiry manager: %s", redact_secrets(str(exc)))
+
+    if ctx.preopen_service is not None:
+        try:
+            await ctx.preopen_service.stop()
+        except Exception as exc:
+            logger.error("Error stopping pre-open service: %s", redact_secrets(str(exc)))
 
     # 4. Disconnect MarketDataStreamerV3 and stop pipeline workers.
     try:
@@ -2119,6 +2145,8 @@ async def run_application(
         ctx.scheduler.start()
         if ctx.expiry_manager is not None:
             ctx.expiry_manager.start()
+        if ctx.preopen_service is not None:
+            ctx.preopen_service.start()
         if ctx.recover_on_startup is not None:
             await ctx.recover_on_startup()
             state_path = _process_state_path(resolved_settings)

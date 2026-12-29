@@ -272,6 +272,18 @@ class Settings:
     expiry_valid_until_minutes: int = 10
     expiry_leg_stop_pct: float = 0.30
 
+    # Isolated 09:10 IST pre-open scanner (disabled by default)
+    preopen_alerts_enabled: bool = False
+    preopen_require_calibration: bool = True
+    preopen_max_alerts: int = 8
+    preopen_min_confidence: float = 0.80
+    preopen_min_median_turnover_inr: float = 50_000_000.0
+    preopen_min_price_inr: float = 50.0
+    preopen_database_path: Path = field(default_factory=lambda: _resolve_project_path("storage/preopen.db"))
+    preopen_calibration_path: Path = field(
+        default_factory=lambda: _resolve_project_path("settings/preopen_calibration.json")
+    )
+
     # Runtime
     timezone: str = IST_TIMEZONE_NAME
     stream_start_time: time = time(9, 10)
@@ -594,6 +606,18 @@ class Settings:
         if not math.isfinite(self.expiry_leg_stop_pct) or not (0.0 < self.expiry_leg_stop_pct < 1.0):
             raise ConfigurationError("expiry_leg_stop_pct must be within (0, 1).")
 
+        # Pre-open scanner validation
+        if self.preopen_max_alerts < 1 or self.preopen_max_alerts > 25:
+            raise ConfigurationError("preopen_max_alerts must be within [1, 25].")
+        if not math.isfinite(self.preopen_min_confidence) or not (0.5 <= self.preopen_min_confidence <= 0.99):
+            raise ConfigurationError("preopen_min_confidence must be within [0.5, 0.99].")
+        if not math.isfinite(self.preopen_min_median_turnover_inr) or self.preopen_min_median_turnover_inr < 0.0:
+            raise ConfigurationError("preopen_min_median_turnover_inr must be a non-negative finite number.")
+        if not math.isfinite(self.preopen_min_price_inr) or self.preopen_min_price_inr <= 0.0:
+            raise ConfigurationError("preopen_min_price_inr must be a positive finite number.")
+        object.__setattr__(self, "preopen_database_path", _resolve_project_path(self.preopen_database_path))
+        object.__setattr__(self, "preopen_calibration_path", _resolve_project_path(self.preopen_calibration_path))
+
         # Log level normalization & validation
         normalized_level = self.log_level.strip().upper() if isinstance(self.log_level, str) else ""
         if normalized_level not in VALID_LOG_LEVELS:
@@ -753,6 +777,17 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         expiry_min_net_rr=_parse_float(env, "EXPIRY_MIN_NET_RR", 1.5),
         expiry_valid_until_minutes=_parse_int(env, "EXPIRY_VALID_UNTIL_MINUTES", 10),
         expiry_leg_stop_pct=_parse_float(env, "EXPIRY_LEG_STOP_PCT", 0.30),
+        # Pre-open scanner (isolated 09:10 IST feature)
+        preopen_alerts_enabled=_parse_bool(env, "PREOPEN_ALERTS_ENABLED", False),
+        preopen_require_calibration=_parse_bool(env, "PREOPEN_REQUIRE_CALIBRATION", True),
+        preopen_max_alerts=_parse_int(env, "PREOPEN_MAX_ALERTS", 8),
+        preopen_min_confidence=_parse_float(env, "PREOPEN_MIN_CONFIDENCE", 0.80),
+        preopen_min_median_turnover_inr=_parse_float(env, "PREOPEN_MIN_MEDIAN_TURNOVER_INR", 50_000_000.0),
+        preopen_min_price_inr=_parse_float(env, "PREOPEN_MIN_PRICE_INR", 50.0),
+        preopen_database_path=_resolve_project_path(env.get("PREOPEN_DATABASE_PATH") or "storage/preopen.db"),
+        preopen_calibration_path=_resolve_project_path(
+            env.get("PREOPEN_CALIBRATION_PATH") or "settings/preopen_calibration.json"
+        ),
         # Runtime
         timezone=raw_timezone,
         stream_start_time=_parse_time(env, "STREAM_START_TIME", time(9, 10)),

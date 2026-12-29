@@ -299,6 +299,10 @@ class ScannerTelegramBot:
         chat = update.effective_chat
         return chat is not None and str(chat.id) == self._chat_id
 
+    async def send_preopen_digest(self, html_text: str) -> bool:
+        """Send the consolidated 09:10 IST pre-open HTML digest (auto-split if > 4096 chars)."""
+        return await self._send_html(html_text)
+
     async def _send_html(
         self,
         text: str,

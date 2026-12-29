@@ -439,6 +439,10 @@ Each `INTRADAY_GATE_*` accepts `off`, `shadow` (default), or `enforce`:
 | `FNO_HIGH_IV_VIX_THRESHOLD` / `IV_RANK_THRESHOLD` | `15.0` / `70.0` | F&O high-IV regime thresholds |
 | `EXPIRY_ALERTS_ENABLED` / `EXPIRY_SHADOW_MODE` | `false` / `false` | Isolated Expiry-Day module live & shadow toggles |
 | `EXPIRY_MAX_LOSS_PER_TRADE_INR` / `PER_DAY_INR` | `None` *(req. if enabled)* | Required when `EXPIRY_ALERTS_ENABLED=true` (`.env.example` provides `1000` / `1000` placeholder values) |
+| `PREOPEN_ALERTS_ENABLED` | `false` | Isolated `09:10 IST` pre-open Top-8 scanner across all active regular `NSE_EQ` stocks (`storage/preopen.db`) |
+| `PREOPEN_REQUIRE_CALIBRATION` | `true` | Requires Wilson 95% lower bound `>= PREOPEN_MIN_CONFIDENCE` (`N>=100` out-of-sample) before emitting picks; set `false` for manual uncalibrated review |
+| `PREOPEN_MAX_ALERTS` / `MIN_CONFIDENCE` | `8` / `0.80` | Max setups in the `09:10 IST` digest and minimum directional accuracy lower bound |
+| `PREOPEN_MIN_MEDIAN_TURNOVER_INR` / `MIN_PRICE_INR` | `50000000` / `50` | Liquidity (`₹5 Cr/day` 20D median turnover) and price floor for cash equities |
 | `EXPIRY_SCAN_START` / `END` | `09:30` / `14:45` | Expiry-Day 15m evaluation window (IST) |
 | `EXPIRY_FORCE_EXIT_TIME` / `OUTCOME_CUTOFF_TIME` | `15:10` / `15:15` | Forced `EXIT NOW` & outcome snapshot times |
 | `EXPIRY_SCAN_INTERVAL_SECONDS` / `STATUS_INTERVAL_SECONDS` / `CHAIN_REFRESH_SECONDS` | `900` / `120` / `60` | Expiry-Day scan, monitor & chain refresh cadences |
