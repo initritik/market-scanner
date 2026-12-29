@@ -565,7 +565,22 @@ async def test_intraday_first_minute_invalidation_expiry_and_swing_unchanged(tmp
 
         s_inc_10 = _mk("s-inc10", 10)
         s_exc_11 = _mk("s-exc11", 11)
-        s_exp10 = _mk("s-exp10", 3)
+        s_exp10 = Signal(
+            id="s-exp10",
+            timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="S-EXP10",
+            instrument_key="NSE_EQ|S-EXP10",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+            metadata={"valid_until": "2026-12-21T09:45:00+05:30"},
+        )
         s_inv_bear = _mk("s-invbear", 3, Direction.BEARISH)
         s_gap_sl = _mk("s-gapsl", 3)
         s_amb = _mk("s-amb", 3)
@@ -616,12 +631,14 @@ async def test_intraday_first_minute_invalidation_expiry_and_swing_unchanged(tmp
         await grader.grade_intraday_signals(day)
 
         g_inc = await repo.get_signal_by_id("s-inc10")
-        assert g_inc is not None and g_inc.graded_outcome == GradedOutcome.TARGET_HIT
-        assert g_inc.metadata["grading"]["include_first_minute"] is True
+        assert g_inc is not None and g_inc.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert g_inc.metadata["grading"]["include_first_minute"] is False
+        assert g_inc.metadata["grading"]["grading_version"] == 2
 
         g_exc = await repo.get_signal_by_id("s-exc11")
         assert g_exc is not None and g_exc.graded_outcome == GradedOutcome.NOT_TRIGGERED
         assert g_exc.metadata["grading"]["include_first_minute"] is False
+        assert g_exc.metadata["grading"]["grading_version"] == 2
 
         g_exp = await repo.get_signal_by_id("s-exp10")
         assert g_exp is not None and g_exp.graded_outcome == GradedOutcome.NOT_TRIGGERED
@@ -733,5 +750,161 @@ async def test_grading_uses_metadata_valid_until_when_delivery_exceeds_10s(tmp_p
         assert got_fb is not None
         assert got_fb.graded_outcome == GradedOutcome.TARGET_HIT
         assert got_fb.metadata["grading"]["entry_valid_until"] == "2026-12-21T09:46:00+05:30"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_fno_grading_computes_option_basket_pnl_when_fetcher_supplied(tmp_path: Path) -> None:
+    db = Database(tmp_path / "grade_fno_basket.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    expiry = date(2026, 12, 29)
+    try:
+        sig = Signal(
+            id="fno-ic-1",
+            timestamp=datetime(2026, 12, 29, 10, 0, tzinfo=IST),
+            trading_day=expiry,
+            section=Section.FNO,
+            symbol="BANKNIFTY",
+            instrument_key="NSE_INDEX|Nifty Bank",
+            direction=Direction.BULLISH,
+            timeframe="5m",
+            score=1,
+            entry_price=63247.85,
+            metadata={
+                "expiry": expiry.isoformat(),
+                "strategy_name": "IRON_CONDOR",
+                "legs": [
+                    {"instrument_key": "NSE_FO|59953", "instrument_type": "CE", "side": "BUY", "entry_price": 15.65, "quantity": 30},
+                    {"instrument_key": "NSE_FO|59928", "instrument_type": "PE", "side": "BUY", "entry_price": 15.60, "quantity": 30},
+                    {"instrument_key": "NSE_FO|59947", "instrument_type": "CE", "side": "SELL", "entry_price": 50.35, "quantity": 30},
+                    {"instrument_key": "NSE_FO|59934", "instrument_type": "PE", "side": "SELL", "entry_price": 44.00, "quantity": 30},
+                ],
+            },
+        )
+        await repo.insert_signal_if_new(sig)
+
+        eod_prices = {
+            "NSE_FO|59953": 0.10,
+            "NSE_FO|59928": 0.05,
+            "NSE_FO|59947": 0.25,
+            "NSE_FO|59934": 152.25,
+        }
+
+        async def fetch_opt(leg_key: str, d: date) -> list[Candle]:
+            return [_bar_1m(leg_key, datetime(2026, 12, 29, 15, 29, tzinfo=IST), eod_prices[leg_key], eod_prices[leg_key], eod_prices[leg_key])]
+
+        grader = SignalGrader(_settings(), repo, option_candles_fetcher=fetch_opt)
+        res = await grader.grade_fno_signals(expiry)
+        assert res["expired"] == 1
+        got = await repo.get_signal_by_id("fno-ic-1")
+        assert got is not None
+        grading = got.metadata["grading"]
+        assert grading["basket_profit_inferred"] is True
+        assert grading["basket_pnl_source"] == "option_eod_close"
+        assert grading["gross_pnl_inr"] == pytest.approx(-2677.50, abs=0.01)
+        assert grading["net_pnl_inr"] < grading["gross_pnl_inr"]
+        assert grading["charges_inr"] > 0
+        assert grading["exit_prices"]["NSE_FO|59934"] == 152.25
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_grading_second_3_ignores_alert_minute_and_reports_mixed_versions(tmp_path: Path) -> None:
+    from jobs.grading import INTRADAY_GRADING_VERSION, build_performance_stats
+
+    db = Database(tmp_path / "grade_versions.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    day = date(2026, 12, 21)
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_ENTRY_VALID_MINUTES": "10",
+        }
+    )
+    try:
+        # Sent at second 3: MUST ignore 09:35 bar and keep metadata valid_until=09:45:00 unchanged.
+        s_v2 = Signal(
+            id="s-v2-sec3",
+            timestamp=datetime(2026, 12, 21, 9, 35, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="SEC3",
+            instrument_key="NSE_EQ|SEC3",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+            metadata={"valid_until": "2026-12-21T09:45:00+05:30"},
+        )
+        # Legacy already-graded signal with no grading_version (treated as version 1).
+        s_v1 = Signal(
+            id="s-v1-legacy",
+            timestamp=datetime(2026, 12, 21, 9, 40, 0, tzinfo=IST),
+            trading_day=day,
+            section=Section.INTRADAY,
+            symbol="LEGACY",
+            instrument_key="NSE_EQ|LEGACY",
+            direction=Direction.BULLISH,
+            timeframe="1m",
+            score=5,
+            entry_price=100.0,
+            stop_loss=98.0,
+            target_1=104.0,
+            suggested_qty=100,
+            graded_outcome=GradedOutcome.TARGET_HIT,
+            metadata={"grading": {"net_r": 1.8, "net_pnl_inr": 360.0}},
+        )
+        await repo.insert_signal_if_new(s_v2)
+        await repo.record_signal_alert_sent(s_v2.id, datetime(2026, 12, 21, 9, 35, 3, tzinfo=IST))
+        await repo.insert_signal_if_new(s_v1)
+        await repo.record_signal_alert_sent(s_v1.id, datetime(2026, 12, 21, 9, 40, 3, tzinfo=IST))
+
+        async def fetch_1m(sig: Signal, d: date) -> list[Candle]:
+            k = sig.instrument_key
+            return [
+                # 09:35 hits entry+target, MUST be ignored even though alert arrived at second 3.
+                Candle(k, datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 105.0, 99.5, 104.5, 1000),
+                # 09:36..09:44 stay below entry.
+                _bar_1m(k, datetime(2026, 12, 21, 9, 36, tzinfo=IST), 99.5, 98.5, 99.0),
+                # 09:45 triggers ONLY if valid_until were extended past 09:45 -> MUST expire!
+                Candle(k, datetime(2026, 12, 21, 9, 45, tzinfo=IST), "1m", 100.0, 105.0, 99.5, 104.5, 1000),
+            ]
+
+        grader = SignalGrader(settings, repo, intraday_1m_fetcher=fetch_1m)
+        await grader.grade_intraday_signals(day)
+
+        got_v2 = await repo.get_signal_by_id("s-v2-sec3")
+        assert got_v2 is not None
+        assert got_v2.graded_outcome == GradedOutcome.NOT_TRIGGERED
+        assert got_v2.metadata["grading"]["grading_version"] == INTRADAY_GRADING_VERSION == 2
+        assert got_v2.metadata["grading"]["include_first_minute"] is False
+        assert got_v2.metadata["grading"]["effective_start_timestamp"] == "2026-12-21T09:36:00+05:30"
+        assert got_v2.metadata["grading"]["entry_valid_until"] == "2026-12-21T09:45:00+05:30"
+        assert got_v2.metadata["grading"]["resolution"] == "entry_expired"
+
+        # Legacy stored grade is untouched.
+        got_v1 = await repo.get_signal_by_id("s-v1-legacy")
+        assert got_v1 is not None
+        assert "grading_version" not in got_v1.metadata["grading"]
+
+        stats = build_performance_stats([got_v1, got_v2], market_open=settings.market_open)
+        assert stats["grading_versions"] == {"1": 1, "2": 1}
+        assert stats["mixed_grading_versions"] is True
+        assert stats["grading_version_note"] is not None
+        assert "v1=1" in stats["grading_version_note"] and "v2=1" in stats["grading_version_note"]
+
+        summary = await grader.build_daily_summary(day)
+        assert summary["daily_stats"]["mixed_grading_versions"] is True
+        assert "Mixed grading versions" in summary["report_text"]
     finally:
         await db.close()

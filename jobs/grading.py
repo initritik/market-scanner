@@ -21,7 +21,15 @@ from common.models import (
 )
 from config import Settings
 from data.aggregator import _align_15m_start
-from risk.charges import ChargesRates, calculate_equity_intraday_charges, charges_rates_from_settings
+from risk.charges import (
+    ChargesRates,
+    OptionLegRoundTrip,
+    calculate_equity_intraday_charges,
+    calculate_option_basket_charges,
+    charges_rates_from_settings,
+    infer_exchange_from_instrument_key,
+    round_inr,
+)
 from storage.repositories import ScannerRepository
 
 logger = logging.getLogger(__name__)
@@ -348,6 +356,9 @@ def _evaluate_intraday_bars(
     )
 
 
+INTRADAY_GRADING_VERSION = 2
+
+
 def grade_intraday_signal_bars(
     sig: Signal,
     raw_bars: Sequence[Candle],
@@ -367,10 +378,10 @@ def grade_intraday_signal_bars(
     sig_day = sig.trading_day
     squareoff_dt = datetime.combine(sig_day, settings.intraday_squareoff_time, tzinfo=IST)
     cutoff_ts = to_ist(sig.alert_sent_at)
-    # Include the alert's own minute bar when delivered within the first 10 seconds.
-    include_first_minute = cutoff_ts.second <= 10
+    # Always start grading from the first full 1-minute bar strictly after alert_sent_at.
+    include_first_minute = False
     cutoff_minute = cutoff_ts.replace(second=0, microsecond=0)
-    effective_start = cutoff_minute if include_first_minute else (cutoff_minute + timedelta(minutes=1))
+    effective_start = cutoff_minute + timedelta(minutes=1)
     # Prefer the alert's promised valid_until timestamp so delayed delivery never extends entry validity.
     raw_valid_until = sig.metadata.get("valid_until") if isinstance(sig.metadata, dict) else None
     entry_valid_until: datetime | None = None
@@ -441,6 +452,7 @@ def grade_intraday_signal_bars(
         }
 
     details = {
+        "grading_version": INTRADAY_GRADING_VERSION,
         "outcome": outcome.value,
         "outcome_timestamp": ev["outcome_timestamp"],
         "cutoff_timestamp": cutoff_ts.isoformat(),
@@ -583,6 +595,7 @@ def build_performance_stats(
     by_month: dict[str, dict[str, Any]] = {}
     by_direction: dict[str, dict[str, Any]] = {}
     by_sector: dict[str, dict[str, Any]] = {}
+    version_counts: dict[str, int] = {}
 
     ordered_signals = sorted(
         (s for s in signals if s.section == Section.INTRADAY and s.status not in _SKIP_STATUSES),
@@ -613,6 +626,13 @@ def build_performance_stats(
         outcome = sig.graded_outcome
         net_r = _finite_float(grading.get("net_r"))
         net_pnl = _finite_float(grading.get("net_pnl_inr"))
+        if outcome is not None:
+            raw_version = grading.get("grading_version")
+            if isinstance(raw_version, int) and not isinstance(raw_version, bool) and raw_version >= 1:
+                ver_key = str(raw_version)
+            else:
+                ver_key = "1"
+            version_counts[ver_key] = version_counts.get(ver_key, 0) + 1
 
         for bucket in all_buckets:
             bucket["signals"] += 1
@@ -634,6 +654,15 @@ def build_performance_stats(
                 if net_pnl is not None:
                     bucket["_net_pnl_values"].append(net_pnl)
 
+    sorted_versions = {k: version_counts[k] for k in sorted(version_counts, key=int)}
+    mixed_grading_versions = len(sorted_versions) > 1
+    grading_version_note = (
+        f"Mixed grading versions ({', '.join(f'v{k}={v}' for k, v in sorted_versions.items())}); "
+        "v1 allowed the alert minute when sent at <=10s, v2 starts at the next full 1m bar."
+        if mixed_grading_versions
+        else None
+    )
+
     return {
         "overall": _finalize_bucket(overall),
         "by_score": {k: _finalize_bucket(by_score[k]) for k in sorted(by_score)},
@@ -641,6 +670,9 @@ def build_performance_stats(
         "by_direction": {k: _finalize_bucket(by_direction[k]) for k in sorted(by_direction)},
         "by_time_bucket": {k: _finalize_bucket(by_time_bucket[k]) for k in sorted(by_time_bucket)},
         "by_sector": {k: _finalize_bucket(by_sector[k]) for k in sorted(by_sector)},
+        "grading_versions": sorted_versions,
+        "mixed_grading_versions": mixed_grading_versions,
+        "grading_version_note": grading_version_note,
     }
 
 
@@ -654,11 +686,13 @@ class SignalGrader:
         *,
         intraday_1m_fetcher: Callable[[Signal, date], Awaitable[list[Candle]]] | None = None,
         daily_candles_fetcher: Callable[[Signal, date, date], Awaitable[list[Candle]]] | None = None,
+        option_candles_fetcher: Callable[[str, date], Awaitable[list[Candle]]] | None = None,
     ) -> None:
         self._settings = settings
         self._repo = repository
         self._intraday_1m_fetcher = intraday_1m_fetcher
         self._daily_candles_fetcher = daily_candles_fetcher
+        self._option_candles_fetcher = option_candles_fetcher
         self._last_intraday_missing_data: dict[str, int] = {}
 
     async def grade_intraday_signals(self, trading_date: date) -> dict[str, Any]:
@@ -869,7 +903,7 @@ class SignalGrader:
                     counts["pending"] += 1
                     continue
 
-            details = {
+            details: dict[str, Any] = {
                 "outcome": outcome.value,
                 "outcome_timestamp": outcome_ts,
                 "thesis_scope": "underlying_directional_only",
@@ -879,6 +913,74 @@ class SignalGrader:
                 "bars_evaluated": evaluated,
                 "graded_at": now_ist().isoformat(),
             }
+
+            raw_legs = meta.get("legs") if isinstance(meta.get("legs"), list) else []
+            option_legs = [
+                leg
+                for leg in raw_legs
+                if isinstance(leg, dict)
+                and str(leg.get("instrument_type") or leg.get("option_type") or "").upper() in ("CE", "PE")
+                and leg.get("instrument_key")
+                and leg.get("side")
+                and _finite_float(leg.get("entry_price")) is not None
+                and isinstance(leg.get("quantity"), int)
+                and int(leg["quantity"]) > 0
+            ]
+            if (
+                self._option_candles_fetcher is not None
+                and expiry_date is not None
+                and trading_date >= expiry_date
+                and option_legs
+                and len(option_legs) == len(raw_legs)
+            ):
+                leg_exit_prices: dict[str, float] = {}
+                round_trips: list[OptionLegRoundTrip] = []
+                missing_leg = False
+                for leg in option_legs:
+                    leg_key = str(leg["instrument_key"])
+                    try:
+                        leg_bars = await self._option_candles_fetcher(leg_key, expiry_date)
+                    except (UpstoxAPIError, DataValidationError) as exc:
+                        logger.warning("Missing option candles for F&O grading %s (%s): %s", sig.id, leg_key, exc)
+                        missing_leg = True
+                        break
+                    valid_bars = sorted(
+                        (b for b in leg_bars if to_ist(b.timestamp).date() == expiry_date),
+                        key=lambda b: b.timestamp,
+                    )
+                    if not valid_bars:
+                        missing_leg = True
+                        break
+                    exit_close = float(valid_bars[-1].close)
+                    leg_exit_prices[leg_key] = exit_close
+                    round_trips.append(
+                        OptionLegRoundTrip(
+                            side_at_entry=str(leg["side"]).upper(),
+                            entry_price=float(leg["entry_price"]),
+                            exit_price=exit_close,
+                            quantity=int(leg["quantity"]),
+                            exchange=infer_exchange_from_instrument_key(leg_key),
+                        )
+                    )
+                if not missing_leg and round_trips:
+                    basket_bd = calculate_option_basket_charges(
+                        round_trips,
+                        rates=charges_rates_from_settings(self._settings),
+                    )
+                    details.update(
+                        {
+                            "thesis_scope": "option_basket_eod_close",
+                            "basket_profit_inferred": True,
+                            "basket_pnl_source": "option_eod_close",
+                            "gross_pnl_inr": float(round_inr(basket_bd.gross_pnl)),
+                            "charges_inr": float(round_inr(basket_bd.total_charges)),
+                            "net_pnl_inr": float(round_inr(basket_bd.net_pnl)),
+                            "exit_prices": leg_exit_prices,
+                        }
+                    )
+                else:
+                    details["missing_option_leg_candles"] = True
+
             updated = await self._repo.update_signal_grade(sig.id, outcome, details)
             if updated:
                 counts["graded"] += 1
@@ -974,6 +1076,11 @@ class SignalGrader:
         avg_r_str = f"{overall_day['avg_r']:+.2f}R" if overall_day["avg_r"] is not None else "N/A"
         missing_part = f" | MissingData={missing_data_count}" if missing_data_count > 0 else ""
         not_sent_part = f" | NotSent={not_sent_count}" if not_sent_count > 0 else ""
+        version_note_part = ""
+        if rolling_30d_stats.get("mixed_grading_versions"):
+            version_note_part = f" | 30d: {rolling_30d_stats['grading_version_note']}"
+        elif daily_stats.get("mixed_grading_versions"):
+            version_note_part = f" | Day: {daily_stats['grading_version_note']}"
         report_text = (
             f"Daily Report ({trading_date.isoformat()} 15:50 IST): "
             f"Intraday={intraday_count}, Swing={swing_count}, F&O={fno_count} | "
@@ -983,6 +1090,7 @@ class SignalGrader:
             f"WinRate={win_rate_str} | AvgR={avg_r_str} | NetR={overall_day['total_net_r']:+.2f}R"
             f"{missing_part}{not_sent_part} | "
             f"Taken={taken_count}, Ignored={ignored_count} | Active={len(active_trades)}"
+            f"{version_note_part}"
         )
 
         return {

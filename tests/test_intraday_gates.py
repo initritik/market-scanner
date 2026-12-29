@@ -164,6 +164,21 @@ def test_gate_stop_atr() -> None:
     assert check_stop_atr(100.0, 103.0, 10.0)[0] is True
     assert check_stop_atr(100.0, 107.0, 10.0)[0] is False
     assert check_stop_atr(100.0, 97.0, None)[0] is None
+    # Chased entry vs trigger_entry_price: min bound uses trigger risk, max bound uses entry risk.
+    # Bullish min fail: trigger risk = 1.4 (0.14 ATR < 0.15), chased entry risk = 2.5 (0.25 ATR)
+    passed_b_min, val_b_min, reason_b_min = check_stop_atr(101.1, 98.6, 10.0, trigger_entry_price=100.0)
+    assert passed_b_min is False and val_b_min == pytest.approx(0.14) and "trigger_stop" in reason_b_min
+    # Bullish max fail: trigger risk = 5.5 (0.55 ATR <= 0.60), chased entry risk = 6.5 (0.65 ATR > 0.60)
+    passed_b_max, val_b_max, reason_b_max = check_stop_atr(101.0, 94.5, 10.0, trigger_entry_price=100.0)
+    assert passed_b_max is False and val_b_max == pytest.approx(0.65) and "above" in reason_b_max
+    # Bullish pass when both bounds satisfied
+    assert check_stop_atr(100.8, 97.0, 10.0, trigger_entry_price=100.0)[0] is True
+    # Bearish mirror: min fail on trigger risk, max fail on chased entry risk, and pass
+    passed_s_min, val_s_min, reason_s_min = check_stop_atr(98.9, 101.4, 10.0, trigger_entry_price=100.0)
+    assert passed_s_min is False and val_s_min == pytest.approx(0.14) and "trigger_stop" in reason_s_min
+    passed_s_max, val_s_max, reason_s_max = check_stop_atr(99.0, 105.5, 10.0, trigger_entry_price=100.0)
+    assert passed_s_max is False and val_s_max == pytest.approx(0.65) and "above" in reason_s_max
+    assert check_stop_atr(99.2, 103.0, 10.0, trigger_entry_price=100.0)[0] is True
 
 
 def test_gate_atr_room() -> None:
@@ -341,17 +356,29 @@ def test_spread_freshness_uses_common_clock_not_alert_ts(monkeypatch: pytest.Mon
 
 
 def test_gate_event_block_and_loader(tmp_path: Path) -> None:
+    from scanners.intraday_gates import load_event_blocklist_with_status
+
     missing = tmp_path / "nope.json"
     assert load_event_blocklist(missing, _DAY) is None
+    assert load_event_blocklist_with_status(missing, _DAY) == (None, "missing_file")
     assert check_event_block("TCS", _DAY, None)[0] is None
 
     bl_path = tmp_path / "events.json"
-    bl_path.write_text(json.dumps({"events": {"2026-12-21": ["tcs", "INFY"]}}), encoding="utf-8")
+    bl_path.write_text(
+        json.dumps({"events": {"2026-12-21": ["tcs", "INFY"], "2026-12-23": []}}),
+        encoding="utf-8",
+    )
     blocked = load_event_blocklist(bl_path, _DAY)
     assert blocked == frozenset({"TCS", "INFY"})
     assert check_event_block("TCS", _DAY, blocked)[0] is False
     assert check_event_block("HDFCBANK", _DAY, blocked)[0] is True
-    assert load_event_blocklist(bl_path, date(2026, 12, 22)) == frozenset()
+    # Missing date key returns None (unknown -> N/A); explicit empty list returns frozenset() (passes).
+    assert load_event_blocklist(bl_path, date(2026, 12, 22)) is None
+    assert load_event_blocklist_with_status(bl_path, date(2026, 12, 22)) == (None, "missing_date")
+    assert check_event_block("HDFCBANK", date(2026, 12, 22), None)[0] is None
+    assert load_event_blocklist(bl_path, date(2026, 12, 23)) == frozenset()
+    assert load_event_blocklist_with_status(bl_path, date(2026, 12, 23)) == (frozenset(), "ok")
+    assert check_event_block("HDFCBANK", date(2026, 12, 23), frozenset())[0] is True
 
 
 @pytest.mark.asyncio
@@ -921,5 +948,77 @@ async def test_phase3_sector_cap_skips_fallback_and_unknown_but_daily_cap_applie
         assert sig_b1 is not None and r_b1 is None
         assert sig_b2 is not None and r_b2 is None
         assert sig_b3 is None and r_b3 == "sector_direction_cap"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_pre_midday_signal_cap_default_and_enforcement(tmp_path: Path) -> None:
+    from datetime import time as _time
+
+    from common.models import Section, Signal
+
+    db = Database(tmp_path / "caps_midday.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    midday = _time(11, 30)
+    try:
+        def _mk(sym: str, hh: int, mm: int, sector: str) -> Signal:
+            return Signal(
+                id=f"md-{sym}",
+                timestamp=datetime(2026, 12, 21, hh, mm, tzinfo=IST),
+                trading_day=_DAY,
+                section=Section.INTRADAY,
+                symbol=sym,
+                instrument_key=f"NSE_EQ|{sym}",
+                direction=Direction.BULLISH,
+                timeframe="1m",
+                score=5,
+                entry_price=100.0,
+                stop_loss=98.0,
+                target_1=104.0,
+                suggested_qty=10,
+                metadata={"alert_key": f"2026-12-21:INTRADAY:{sym}", "nifty_sector_name": sector},
+            )
+
+        # Default max_before_midday=0 places no extra morning limit (all 3 morning alerts pass under daily cap 5).
+        for idx, (sym, mm, sec) in enumerate([("D1", 35, "S1"), ("D2", 40, "S2"), ("D3", 45, "S3")]):
+            sig, reason = await repo.insert_intraday_signal_if_allowed(
+                _mk(sym, 9, mm, sec),
+                max_per_day=5,
+                max_before_midday=0,
+                midday_start=midday,
+                max_per_sector_direction=2,
+            )
+            assert sig is not None and reason is None
+
+        # Switch to a fresh trading day for cap=2 enforcement.
+        db2 = Database(tmp_path / "caps_midday_enforced.db")
+        await db2.initialize()
+        repo2 = ScannerRepository(db2)
+        try:
+            assert (await repo2.insert_intraday_signal_if_allowed(
+                _mk("M1", 9, 35, "S1"), max_per_day=3, max_before_midday=2, midday_start=midday, max_per_sector_direction=2
+            ))[1] is None
+            assert (await repo2.insert_intraday_signal_if_allowed(
+                _mk("M2", 10, 15, "S2"), max_per_day=3, max_before_midday=2, midday_start=midday, max_per_sector_direction=2
+            ))[1] is None
+            # 3rd morning alert (< 11:30) blocked by pre_midday_signal_cap.
+            sig_m3, r_m3 = await repo2.insert_intraday_signal_if_allowed(
+                _mk("M3", 11, 29, "S3"), max_per_day=3, max_before_midday=2, midday_start=midday, max_per_sector_direction=2
+            )
+            assert sig_m3 is None and r_m3 == "pre_midday_signal_cap"
+            # Afternoon alert (>= 13:30) is allowed using the reserved daily slot.
+            sig_a1, r_a1 = await repo2.insert_intraday_signal_if_allowed(
+                _mk("A1", 13, 35, "S4"), max_per_day=3, max_before_midday=2, midday_start=midday, max_per_sector_direction=2
+            )
+            assert sig_a1 is not None and r_a1 is None
+            # Daily cap (3) still blocks a 4th alert in the afternoon.
+            sig_a2, r_a2 = await repo2.insert_intraday_signal_if_allowed(
+                _mk("A2", 14, 10, "S5"), max_per_day=3, max_before_midday=2, midday_start=midday, max_per_sector_direction=2
+            )
+            assert sig_a2 is None and r_a2 == "daily_signal_cap"
+        finally:
+            await db2.close()
     finally:
         await db.close()

@@ -1,4 +1,4 @@
-"""Grade all logged intraday_candidates using the exact live grading function and compare passed vs failed per gate.
+"""Grade all logged intraday_candidates using the exact live grading function and simulate enforce mode per gate.
 
 Run via:
     .venv\\Scripts\\python.exe tools\\candidate_report.py --db storage\\scanner.db
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
@@ -31,8 +32,7 @@ from jobs.grading import (
 )
 from jobs.premarket import _MAX_1M_HISTORY_RANGE_DAYS
 from risk.charges import charges_rates_from_settings
-from storage.db import Database
-from storage.repositories import ScannerRepository
+from storage.repositories import _deserialize_json_dict, _parse_aware_timestamp
 from upstox.candles import get_current_day_candles, get_intraday_candles
 from upstox.rest_client import UpstoxRestClient
 
@@ -49,6 +49,7 @@ _CONFIRM_5M_CORE_GATES: tuple[str, ...] = (
     "MIN_STOP_PCT",
     "CHASE_LIMIT",
 )
+_CAPS_NOT_SIMULATED_NOTE = "Daily and sector signal caps are not simulated in this report."
 
 
 def _passes_gates(cand: Mapping[str, Any], gate_keys: Sequence[str]) -> bool:
@@ -82,13 +83,17 @@ def _extract_breakout_age_minutes(cand: Mapping[str, Any]) -> float | None:
     return age if math.isfinite(age) and age >= 0.0 else None
 
 
+def _setup_key(cand: Mapping[str, Any]) -> tuple[date, str, str]:
+    direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
+    return (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
+
+
 def _group_setups(
     candidates: Sequence[Mapping[str, Any]],
 ) -> dict[tuple[date, str, str], list[Mapping[str, Any]]]:
     groups: dict[tuple[date, str, str], list[Mapping[str, Any]]] = {}
     for cand in candidates:
-        direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
-        key = (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
+        key = _setup_key(cand)
         groups.setdefault(key, []).append(cand)
     for key in groups:
         groups[key].sort(key=lambda c: (to_ist(c["timestamp"]), str(c.get("id") or "")))
@@ -109,23 +114,31 @@ def _select_one_row_per_setup(candidates: Sequence[Mapping[str, Any]]) -> list[M
     return selected
 
 
-def _select_confirm_5m_enforce_rows(
-    candidates: Sequence[Mapping[str, Any]],
+def _select_gate_enforce_rows(
+    groups: Mapping[tuple[date, str, str], Sequence[Mapping[str, Any]]],
+    gate_name: str,
     *,
-    max_breakout_age_minutes: int,
+    max_confirm_5m_age_minutes: int,
 ) -> dict[tuple[date, str, str], Mapping[str, Any]]:
-    """Simulate CONFIRM_5M enforce mode: per setup, pick the first row passing CONFIRM_5M,
-    the other core gates except FRESH_BREAKOUT, and breakout age <= max_breakout_age_minutes.
+    """Simulate enforce mode for any quality gate across grouped setup rows.
+
+    For ``CONFIRM_5M``, retains the special freshness rule (all core gates except
+    ``FRESH_BREAKOUT``, plus ``breakout_age_minutes <= max_confirm_5m_age_minutes``).
+    For all other quality gates, selects the first row passing all 5 core gates
+    and ``gate_name``.
     """
-    groups = _group_setups(candidates)
     chosen: dict[tuple[date, str, str], Mapping[str, Any]] = {}
     for key in sorted(groups):
         for row in groups[key]:
-            if not _passes_gates(row, ("CONFIRM_5M", *_CONFIRM_5M_CORE_GATES)):
-                continue
-            age = _extract_breakout_age_minutes(row)
-            if age is None or age > max_breakout_age_minutes:
-                continue
+            if gate_name == "CONFIRM_5M":
+                if not _passes_gates(row, ("CONFIRM_5M", *_CONFIRM_5M_CORE_GATES)):
+                    continue
+                age = _extract_breakout_age_minutes(row)
+                if age is None or age > max_confirm_5m_age_minutes:
+                    continue
+            else:
+                if not _passes_gates(row, (*_CORE_SETUP_GATES, gate_name)):
+                    continue
             chosen[key] = row
             break
     return chosen
@@ -167,6 +180,12 @@ def _candidate_to_signal(cand: Mapping[str, Any], *, alert_delay_seconds: float)
     )
 
 
+def _diff_opt(a: float | None, b: float | None) -> float | None:
+    if a is None or b is None:
+        return None
+    return round(a - b, 4)
+
+
 def evaluate_candidates_report(
     *,
     settings: Settings,
@@ -174,13 +193,11 @@ def evaluate_candidates_report(
     intraday_1m_by_key: Mapping[str, Sequence[Candle]],
     alert_delay_seconds: float = 3.0,
 ) -> dict[str, Any]:
-    """Deduplicate to one setup per (trading_day, symbol, direction), grade with ``grade_intraday_signal_bars``, and compare net R per gate."""
+    """Compare quality gates over alertable setups using enforce-mode simulation and live grading."""
     raw_row_count = len(candidates)
+    groups = _group_setups(candidates)
     setups = _select_one_row_per_setup(candidates)
     charges_rates = charges_rates_from_settings(settings)
-    def _setup_key(cand: Mapping[str, Any]) -> tuple[date, str, str]:
-        direction = cand["direction"] if isinstance(cand["direction"], Direction) else Direction(str(cand["direction"]))
-        return (cand["trading_day"], str(cand["symbol"]).strip().upper(), direction.value)
 
     def _grade_rows(rows: Sequence[Mapping[str, Any]]) -> tuple[list[tuple[Mapping[str, Any], Signal]], int, int]:
         entries: list[tuple[Mapping[str, Any], Signal]] = []
@@ -218,10 +235,14 @@ def evaluate_candidates_report(
             entries.append((cand, graded_sig))
         return entries, skipped, missing
 
-    groups = _group_setups(candidates)
     alertable_keys = {
         key for key, rows in groups.items() if any(_passes_all_core_gates(row) for row in rows)
     }
+    alertable_normal_by_key: dict[tuple[date, str, str], Mapping[str, Any]] = {
+        key: next(row for row in groups[key] if _passes_all_core_gates(row))
+        for key in sorted(alertable_keys)
+    }
+
     graded_entries, skipped_invalid, missing_data = _grade_rows(setups)
     alertable_normal_entries = [
         (cand, sig) for cand, sig in graded_entries if _setup_key(cand) in alertable_keys
@@ -230,119 +251,217 @@ def evaluate_candidates_report(
         [sig for _, sig in alertable_normal_entries], market_open=settings.market_open
     )["overall"]
 
-    max_c5_age = settings.intraday_confirm_5m_max_breakout_age_minutes
-    c5_chosen_map = _select_confirm_5m_enforce_rows(candidates, max_breakout_age_minutes=max_c5_age)
-    shared_keys = sorted(alertable_keys & set(c5_chosen_map))
-    sim_only_keys = sorted(set(c5_chosen_map) - alertable_keys)
-    rejected_alertable_keys = sorted(alertable_keys - set(c5_chosen_map))
-
-    c5_alertable_entries, c5_skipped_invalid, c5_missing_data = _grade_rows(
-        [c5_chosen_map[k] for k in shared_keys]
-    )
-    c5_signals = [sig for _, sig in c5_alertable_entries]
-    c5_overall = build_performance_stats(c5_signals, market_open=settings.market_open)["overall"]
-    shared_key_set = set(shared_keys)
-    matched_normal_signals = [
-        sig for cand, sig in alertable_normal_entries if _setup_key(cand) in shared_key_set
-    ]
-    matched_normal_overall = build_performance_stats(
-        matched_normal_signals, market_open=settings.market_open
-    )["overall"]
-
-    sim_only_entries, sim_only_skipped, sim_only_missing = _grade_rows(
-        [c5_chosen_map[k] for k in sim_only_keys]
-    )
-    sim_only_overall = build_performance_stats(
-        [sig for _, sig in sim_only_entries], market_open=settings.market_open
-    )["overall"]
-
     all_signals = [sig for _, sig in graded_entries]
     overall = build_performance_stats(all_signals, market_open=settings.market_open)["overall"]
-    c5_delta_net_r: float | None = None
-    if c5_overall["expectancy_net_r"] is not None and alertable_normal_overall["expectancy_net_r"] is not None:
-        c5_delta_net_r = round(c5_overall["expectancy_net_r"] - alertable_normal_overall["expectancy_net_r"], 4)
-    c5_timing_delta_net_r: float | None = None
-    if c5_overall["expectancy_net_r"] is not None and matched_normal_overall["expectancy_net_r"] is not None:
-        c5_timing_delta_net_r = round(c5_overall["expectancy_net_r"] - matched_normal_overall["expectancy_net_r"], 4)
     alerted_sigs = [sig for cand, sig in graded_entries if cand.get("alerted")]
     not_alerted_sigs = [sig for cand, sig in graded_entries if not cand.get("alerted")]
 
-    gate_names = sorted(
+    max_c5_age = settings.intraday_confirm_5m_max_breakout_age_minutes
+    quality_gate_names = sorted(
         {
             str(gate_name)
-            for cand, _ in graded_entries
-            for gate_name in (cand.get("gates") or {})
+            for key in alertable_keys
+            for row in groups[key]
+            for gate_name in (row.get("gates") or {})
+            if str(gate_name) not in _CORE_SETUP_GATES
         }
     )
-    by_gate: dict[str, dict[str, Any]] = {}
-    for gate_name in gate_names:
-        passed_sigs: list[Signal] = []
-        failed_sigs: list[Signal] = []
-        missing_sigs: list[Signal] = []
-        for cand, sig in graded_entries:
-            gate_entry = (cand.get("gates") or {}).get(gate_name)
-            if not isinstance(gate_entry, Mapping):
-                missing_sigs.append(sig)
-                continue
-            status = gate_entry.get("passed")
-            if status is True:
-                passed_sigs.append(sig)
-            elif status is False:
-                failed_sigs.append(sig)
-            else:
-                missing_sigs.append(sig)
 
-        passed_stats = build_performance_stats(passed_sigs, market_open=settings.market_open)["overall"]
-        failed_stats = build_performance_stats(failed_sigs, market_open=settings.market_open)["overall"]
-        missing_stats = build_performance_stats(missing_sigs, market_open=settings.market_open)["overall"]
-        delta_net_r: float | None = None
-        if passed_stats["expectancy_net_r"] is not None and failed_stats["expectancy_net_r"] is not None:
-            delta_net_r = round(passed_stats["expectancy_net_r"] - failed_stats["expectancy_net_r"], 4)
-        by_gate[gate_name] = {
-            "passed": passed_stats,
-            "failed": failed_stats,
-            "missing": missing_stats,
+    def _simulate_gate(gate_name: str) -> dict[str, Any]:
+        chosen_map = _select_gate_enforce_rows(
+            groups, gate_name, max_confirm_5m_age_minutes=max_c5_age
+        )
+        shared_keys = sorted(alertable_keys & set(chosen_map))
+        removed_keys = sorted(alertable_keys - set(chosen_map))
+        sim_only_keys = sorted(set(chosen_map) - alertable_keys)
+        shared_key_set = set(shared_keys)
+        delayed_setups = sum(
+            1 for k in shared_keys if str(chosen_map[k].get("id")) != str(alertable_normal_by_key[k].get("id"))
+        )
+
+        sim_entries, sim_skipped, sim_missing = _grade_rows([chosen_map[k] for k in shared_keys])
+        sim_stats = build_performance_stats(
+            [sig for _, sig in sim_entries], market_open=settings.market_open
+        )["overall"]
+        matched_normal_sigs = [
+            sig for cand, sig in alertable_normal_entries if _setup_key(cand) in shared_key_set
+        ]
+        matched_normal_stats = build_performance_stats(
+            matched_normal_sigs, market_open=settings.market_open
+        )["overall"]
+        removed_normal_sigs = [
+            sig for cand, sig in alertable_normal_entries if _setup_key(cand) not in shared_key_set
+        ]
+        removed_normal_stats = build_performance_stats(
+            removed_normal_sigs, market_open=settings.market_open
+        )["overall"]
+
+        sim_only_entries, sim_only_skipped, sim_only_missing = _grade_rows(
+            [chosen_map[k] for k in sim_only_keys]
+        )
+        sim_only_stats = build_performance_stats(
+            [sig for _, sig in sim_only_entries], market_open=settings.market_open
+        )["overall"]
+
+        delta_net_r = _diff_opt(sim_stats["expectancy_net_r"], alertable_normal_overall["expectancy_net_r"])
+        delta_total_net_r = round(sim_stats["total_net_r"] - alertable_normal_overall["total_net_r"], 4)
+        removal_delta_net_r = _diff_opt(
+            matched_normal_stats["expectancy_net_r"], alertable_normal_overall["expectancy_net_r"]
+        )
+        removal_delta_total_net_r = round(
+            matched_normal_stats["total_net_r"] - alertable_normal_overall["total_net_r"], 4
+        )
+        timing_delta_net_r = _diff_opt(sim_stats["expectancy_net_r"], matched_normal_stats["expectancy_net_r"])
+        timing_delta_total_net_r = round(
+            sim_stats["total_net_r"] - matched_normal_stats["total_net_r"], 4
+        )
+
+        triggered = int(sim_stats["triggered"])
+        baseline_triggered = int(alertable_normal_overall["triggered"])
+        sample_too_small = triggered < MIN_SIGNIFICANT_SAMPLE
+        if sample_too_small or baseline_triggered < MIN_SIGNIFICANT_SAMPLE:
+            recommendation = "sample too small - do not act"
+        elif (
+            delta_net_r is not None
+            and delta_net_r > 0
+            and isinstance(sim_stats["expectancy_ci_95"], list)
+            and len(sim_stats["expectancy_ci_95"]) == 2
+            and sim_stats["expectancy_ci_95"][0] > 0
+        ):
+            recommendation = "candidate for holdout check"
+        elif delta_net_r is not None and delta_net_r > 0:
+            recommendation = "inconclusive (CI includes <= 0)"
+        else:
+            recommendation = "do not enforce"
+
+        return {
+            "total_setups": len(alertable_keys),
+            "setups_kept": len(shared_keys),
+            "setups_removed": len(removed_keys),
+            "delayed_setups": delayed_setups,
+            "matched_setups": len(shared_keys),
+            "rejected_setups": len(removed_keys),
+            "graded_setups": len(sim_entries),
+            "skipped_invalid": sim_skipped,
+            "missing_data": sim_missing,
+            "triggered": triggered,
+            "expectancy_net_r": sim_stats["expectancy_net_r"],
+            "expectancy_ci_95": sim_stats["expectancy_ci_95"],
+            "total_net_r": sim_stats["total_net_r"],
+            "normal": alertable_normal_overall,
+            "simulated": sim_stats,
+            "matched_normal": matched_normal_stats,
+            "removed_normal": removed_normal_stats,
             "delta_net_r": delta_net_r,
+            "delta_total_net_r": delta_total_net_r,
+            "removal_delta_net_r": removal_delta_net_r,
+            "removal_delta_total_net_r": removal_delta_total_net_r,
+            "timing_delta_net_r": timing_delta_net_r,
+            "timing_delta_total_net_r": timing_delta_total_net_r,
+            "sample_too_small": sample_too_small,
+            "recommendation": recommendation,
+            "simulation_only": {
+                "setups": len(sim_only_keys),
+                "graded_setups": len(sim_only_entries),
+                "skipped_invalid": sim_only_skipped,
+                "missing_data": sim_only_missing,
+                "stats": sim_only_stats,
+                "keys": [
+                    {"trading_day": d.isoformat(), "symbol": sym, "direction": direc}
+                    for d, sym, direc in sim_only_keys
+                ],
+            },
         }
+
+    by_gate: dict[str, dict[str, Any]] = {
+        gate_name: _simulate_gate(gate_name) for gate_name in quality_gate_names
+    }
+    c5_sim = by_gate["CONFIRM_5M"] if "CONFIRM_5M" in by_gate else _simulate_gate("CONFIRM_5M")
 
     return {
         "raw_row_count": raw_row_count,
         "setup_count": len(setups),
+        "alertable_setups": len(alertable_keys),
         "total_candidates": len(setups),
         "graded_candidates": len(graded_entries),
         "skipped_invalid": skipped_invalid,
         "missing_data": missing_data,
+        "caps_simulated": False,
+        "caps_note": _CAPS_NOT_SIMULATED_NOTE,
+        "alertable_baseline": alertable_normal_overall,
         "overall": overall,
         "alerted": build_performance_stats(alerted_sigs, market_open=settings.market_open)["overall"],
         "not_alerted": build_performance_stats(not_alerted_sigs, market_open=settings.market_open)["overall"],
         "by_gate": by_gate,
         "confirm_5m_enforce": {
             "max_breakout_age_minutes": max_c5_age,
-            "total_setups": len(alertable_keys),
-            "matched_setups": len(shared_keys),
-            "rejected_setups": len(rejected_alertable_keys),
-            "graded_setups": len(c5_alertable_entries),
-            "skipped_invalid": c5_skipped_invalid,
-            "missing_data": c5_missing_data,
-            "normal": alertable_normal_overall,
-            "simulated": c5_overall,
-            "delta_net_r": c5_delta_net_r,
-            "delta_total_net_r": round(c5_overall["total_net_r"] - alertable_normal_overall["total_net_r"], 4),
-            "matched_normal": matched_normal_overall,
-            "timing_delta_net_r": c5_timing_delta_net_r,
-            "simulation_only": {
-                "setups": len(sim_only_keys),
-                "graded_setups": len(sim_only_entries),
-                "skipped_invalid": sim_only_skipped,
-                "missing_data": sim_only_missing,
-                "stats": sim_only_overall,
-                "keys": [
-                    {"trading_day": d.isoformat(), "symbol": sym, "direction": direc}
-                    for d, sym, direc in sim_only_keys
-                ],
-            },
+            **c5_sim,
         },
     }
+
+
+def load_candidates_readonly(
+    db_path: Path,
+    *,
+    start_day: date | None = None,
+    end_day: date | None = None,
+) -> list[dict[str, Any]]:
+    """Read ``intraday_candidates`` strictly read-only without creating files or changing PRAGMAs."""
+    resolved = db_path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Database file not found: {resolved}")
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start_day is not None:
+            clauses.append("trading_day >= ?")
+            params.append(start_day.isoformat())
+        if end_day is not None:
+            clauses.append("trading_day <= ?")
+            params.append(end_day.isoformat())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            f"""
+            SELECT * FROM intraday_candidates
+            {where_sql}
+            ORDER BY trading_day ASC, timestamp ASC, id ASC
+            """,
+            tuple(params),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        raw_score = row["score"]
+        score: int | float = int(raw_score) if isinstance(raw_score, float) and raw_score.is_integer() else raw_score
+        results.append(
+            {
+                "id": str(row["id"]),
+                "timestamp": _parse_aware_timestamp(str(row["timestamp"])),
+                "signal_candle_time": _parse_aware_timestamp(str(row["signal_candle_time"])),
+                "trading_day": date.fromisoformat(str(row["trading_day"])),
+                "symbol": str(row["symbol"]),
+                "instrument_key": str(row["instrument_key"]),
+                "direction": Direction(str(row["direction"])),
+                "score": score,
+                "entry_price": float(row["entry_price"]) if row["entry_price"] is not None else None,
+                "trigger_level": float(row["trigger_level"]) if row["trigger_level"] is not None else None,
+                "stop_loss": float(row["stop_loss"]) if row["stop_loss"] is not None else None,
+                "target_1": float(row["target_1"]) if row["target_1"] is not None else None,
+                "suggested_qty": int(row["suggested_qty"]),
+                "sector": str(row["sector"]) if row["sector"] is not None else None,
+                "features": _deserialize_json_dict(row["features_json"]),
+                "gates": _deserialize_json_dict(row["gates_json"]),
+                "alerted": bool(row["alerted"]),
+                "skip_reason": str(row["skip_reason"]) if row["skip_reason"] is not None else None,
+                "signal_id": str(row["signal_id"]) if row["signal_id"] is not None else None,
+            }
+        )
+    return results
 
 
 async def _fetch_1m_for_candidates(
@@ -378,15 +497,8 @@ async def run_candidate_report_from_db(
     end_day: date | None = None,
     alert_delay_seconds: float = 3.0,
 ) -> dict[str, Any]:
-    """Load ``intraday_candidates`` from ``db_path``, fetch 1m bars via Upstox, and evaluate."""
-    db = Database(db_path)
-    await db.connect()
-    try:
-        repo = ScannerRepository(db)
-        candidates = await repo.get_intraday_candidates(start_day=start_day, end_day=end_day)
-    finally:
-        await db.close()
-
+    """Load ``intraday_candidates`` read-only from ``db_path``, fetch 1m bars via Upstox, and evaluate."""
+    candidates = load_candidates_readonly(db_path, start_day=start_day, end_day=end_day)
     if not candidates:
         return evaluate_candidates_report(
             settings=settings,
@@ -435,44 +547,72 @@ def _fmt_exp(stats: Mapping[str, Any]) -> str:
     return f"trig={trig} WR={wr_str} expR={exp_str}"
 
 
+def _fmt_opt_r(value: float | None) -> str:
+    return f"{value:+.4f}R" if value is not None else "N/A"
+
+
+def _fmt_ci(ci: Any) -> str:
+    if isinstance(ci, list) and len(ci) == 2:
+        return f"[{ci[0]:+.4f},{ci[1]:+.4f}]"
+    return "N/A"
+
+
 def format_candidate_report(report: Mapping[str, Any]) -> str:
-    """Format candidate report comparing passed vs failed expectancy per gate."""
+    """Format enforce-mode gate comparison over alertable setups with timing splits."""
     ov = report["overall"]
+    base = report.get("alertable_baseline", ov)
     lines = [
         (
             f"Candidates: raw_rows={report['raw_row_count']} setups={report['setup_count']} "
+            f"alertable={report.get('alertable_setups', report['setup_count'])} "
             f"graded={report['graded_candidates']} "
             f"skipped_invalid={report['skipped_invalid']} missing_data={report['missing_data']}"
         ),
+        f"NOTE: {report.get('caps_note', _CAPS_NOT_SIMULATED_NOTE)}",
     ]
-    if ov["triggered"] < MIN_SIGNIFICANT_SAMPLE:
-        lines.append(f"SAMPLE TOO SMALL ({ov['triggered']} triggered < {MIN_SIGNIFICANT_SAMPLE})")
-    lines.append(f"Overall: {_fmt_exp(ov)}")
+    if base["triggered"] < MIN_SIGNIFICANT_SAMPLE:
+        lines.append(
+            f"SAMPLE TOO SMALL ({base['triggered']} alertable triggered < {MIN_SIGNIFICANT_SAMPLE}) - do not act on gate comparisons"
+        )
+    lines.append(
+        f"Alertable baseline: {_fmt_exp(base)} CI95={_fmt_ci(base.get('expectancy_ci_95'))} "
+        f"totalNetR={base['total_net_r']:+.2f}R"
+    )
+    lines.append(f"Overall (all setups): {_fmt_exp(ov)}")
     lines.append(f"Alerted: {_fmt_exp(report['alerted'])}")
     lines.append(f"Not alerted: {_fmt_exp(report['not_alerted'])}")
-    lines.append("By Gate (passed vs failed):")
+    lines.append("By Gate (enforce simulation over alertable setups only):")
     for gate_name, g in report.get("by_gate", {}).items():
-        delta = g.get("delta_net_r")
-        delta_str = f"{delta:+.4f}R" if delta is not None else "N/A"
+        small_tag = " [SAMPLE TOO SMALL]" if g.get("sample_too_small") else ""
         lines.append(
-            f"  {gate_name}: PASS[{_fmt_exp(g['passed'])}] | "
-            f"FAIL[{_fmt_exp(g['failed'])}] | MISS[{_fmt_exp(g['missing'])}] | delta={delta_str}"
+            f"  {gate_name}: kept={g['setups_kept']} removed={g['setups_removed']} delayed={g['delayed_setups']} | "
+            f"{_fmt_exp(g['simulated'])} CI95={_fmt_ci(g.get('expectancy_ci_95'))} "
+            f"totalNetR={g['total_net_r']:+.2f}R | "
+            f"delta={_fmt_opt_r(g.get('delta_net_r'))} (total {g['delta_total_net_r']:+.2f}R) | "
+            f"{g['recommendation']}{small_tag}"
+        )
+        lines.append(
+            f"    split: removal={_fmt_opt_r(g.get('removal_delta_net_r'))} "
+            f"(total {g['removal_delta_total_net_r']:+.2f}R) | "
+            f"timing={_fmt_opt_r(g.get('timing_delta_net_r'))} "
+            f"(total {g['timing_delta_total_net_r']:+.2f}R)"
         )
     c5 = report.get("confirm_5m_enforce")
     if isinstance(c5, Mapping):
-        d_str = f"{c5['delta_net_r']:+.4f}R" if c5.get("delta_net_r") is not None else "N/A"
-        td_str = f"{c5['timing_delta_net_r']:+.4f}R" if c5.get("timing_delta_net_r") is not None else "N/A"
         lines.append(f"CONFIRM_5M Enforce Simulation (max_age<={c5['max_breakout_age_minutes']}m, vs alertable setups only):")
         lines.append(
             f"  alertable_matched={c5['matched_setups']}/{c5['total_setups']} "
-            f"rejected={c5['rejected_setups']} graded={c5['graded_setups']}"
+            f"rejected={c5['rejected_setups']} delayed={c5['delayed_setups']} graded={c5['graded_setups']}"
         )
         lines.append(f"  Normal (alertable): {_fmt_exp(c5['normal'])} totalNetR={c5['normal']['total_net_r']:+.2f}R")
         lines.append(
             f"  Simulated (alertable): {_fmt_exp(c5['simulated'])} "
-            f"totalNetR={c5['simulated']['total_net_r']:+.2f}R delta={d_str}"
+            f"totalNetR={c5['simulated']['total_net_r']:+.2f}R delta={_fmt_opt_r(c5.get('delta_net_r'))}"
         )
-        lines.append(f"  Normal (matched only): {_fmt_exp(c5['matched_normal'])} timing_delta={td_str}")
+        lines.append(
+            f"  Normal (matched only): {_fmt_exp(c5['matched_normal'])} "
+            f"timing_delta={_fmt_opt_r(c5.get('timing_delta_net_r'))}"
+        )
         sim_only = c5.get("simulation_only")
         if isinstance(sim_only, Mapping):
             so_stats = sim_only.get("stats") or {}
@@ -485,7 +625,7 @@ def format_candidate_report(report: Mapping[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Grade logged intraday_candidates and compare net R per gate.")
+    parser = argparse.ArgumentParser(description="Grade logged intraday_candidates and simulate enforce mode per gate.")
     parser.add_argument("--db", default="", help="SQLite database containing intraday_candidates (default: DATABASE_PATH).")
     parser.add_argument("--from", dest="from_date", default="", help="Optional start trading date (YYYY-MM-DD).")
     parser.add_argument("--to", dest="to_date", default="", help="Optional end trading date (YYYY-MM-DD).")

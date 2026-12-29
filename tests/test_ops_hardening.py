@@ -41,6 +41,29 @@ def _settings(tmp_path: Path, *, expires_at: str = "2027-01-20T03:30:00+05:30", 
     )
 
 
+@pytest.mark.asyncio
+async def test_fetch_historical_1m_v2_fallback() -> None:
+    from main import _fetch_historical_1m_with_v2_fallback
+
+    calls: list[str] = []
+
+    class FakeClient:
+        async def get_json(self, path: str, params: Any = None) -> dict[str, Any]:
+            calls.append(path)
+            if path.startswith("/v3/"):
+                return {"status": "success", "data": {"candles": []}}
+            return {
+                "status": "success",
+                "data": {"candles": [["2026-12-29T15:29:00+05:30", 100.0, 101.0, 99.5, 100.5, 1234]]},
+            }
+
+    bars = await _fetch_historical_1m_with_v2_fallback(FakeClient(), "NSE_EQ|TEST", date(2026, 12, 29))  # type: ignore[arg-type]
+    assert len(calls) == 2
+    assert calls[0].startswith("/v3/historical-candle/")
+    assert calls[1].startswith("/v2/historical-candle/") and "/1minute/2026-12-29/2026-12-29" in calls[1]
+    assert len(bars) == 1 and bars[0].close == 100.5
+
+
 def test_format_readiness_message_ok_and_issues_never_leaks_token() -> None:
     ok_msg = format_readiness_message(
         trading_day=_DAY,
@@ -94,6 +117,9 @@ async def test_readiness_job_and_job_failure_alert_dedup(tmp_path: Path) -> None
         await ctx.scheduler._run_readiness_check()
         assert len(sent) == 1
         assert "READINESS CHECK (2026-12-21 09:12 IST)" in sent[0]
+        assert "Intraday Caps: max_day=" in sent[0]
+        assert "Intraday Gates: enforce=" in sent[0]
+        assert "F&amp;O / Expiry: fno_max_lot_risk=" in sent[0]
         assert "ISSUES:" in sent[0]
         assert "super-secret-upstox-tok" not in sent[0]
 

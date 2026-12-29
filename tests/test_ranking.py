@@ -268,10 +268,10 @@ async def test_digest_only_if_new_and_intraday_scanner_populates_projected_metad
         assert sig.metadata["projected_charges_at_target"] > 0
         assert sig.metadata["projected_net_loss_at_stop"] > 0
 
-        # 3. Digest with only_if_new=True emits once, then suppresses until a new signal arrives.
+        # 3. Digest with only_if_new=True emits once (within valid_until 09:45), then suppresses until a new signal arrives.
         r1 = await build_top_opportunities_report(
             trading_day=_DAY,
-            now_dt=datetime(2026, 12, 21, 9, 45, tzinfo=IST),
+            now_dt=datetime(2026, 12, 21, 9, 40, tzinfo=IST),
             settings=settings,
             repository=repo,
             price_provider=lambda _k: 105.2,
@@ -282,7 +282,7 @@ async def test_digest_only_if_new_and_intraday_scanner_populates_projected_metad
 
         r2 = await build_top_opportunities_report(
             trading_day=_DAY,
-            now_dt=datetime(2026, 12, 21, 10, 0, tzinfo=IST),
+            now_dt=datetime(2026, 12, 21, 9, 42, tzinfo=IST),
             settings=settings,
             repository=repo,
             price_provider=lambda _k: 105.2,
@@ -290,18 +290,119 @@ async def test_digest_only_if_new_and_intraday_scanner_populates_projected_metad
         )
         assert r2["has_new_signals"] is False and r2["items"] == []
 
-        # /top (only_if_new=False) STILL returns ALPHA even though already seen by digest!
+        # /top (only_if_new=False) STILL returns ALPHA while within valid_until (09:45)...
         r_cmd = await build_top_opportunities_report(
             trading_day=_DAY,
-            now_dt=datetime(2026, 12, 21, 10, 5, tzinfo=IST),
+            now_dt=datetime(2026, 12, 21, 9, 44, tzinfo=IST),
             settings=settings,
             repository=repo,
             price_provider=lambda _k: 105.2,
             only_if_new=False,
         )
         assert [i["symbol"] for i in r_cmd["items"]] == ["ALPHA"]
+
+        # ...and excludes ALPHA once valid_until has passed!
+        r_expired = await build_top_opportunities_report(
+            trading_day=_DAY,
+            now_dt=datetime(2026, 12, 21, 9, 46, tzinfo=IST),
+            settings=settings,
+            repository=repo,
+            price_provider=lambda _k: 105.2,
+            only_if_new=False,
+        )
+        assert r_expired["items"] == []
     finally:
         await db.close()
+
+
+def test_rank_excludes_expired_valid_until_and_ignores_shadow_gates_before_rvol() -> None:
+    settings = _settings()
+    now_dt = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+
+    # Expired at 09:52 (must be excluded even though price is favorable/unchanged).
+    expired_sig = Signal(
+        id="exp-1",
+        timestamp=datetime(2026, 12, 21, 9, 42, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="EXPIRED",
+        instrument_key="NSE_EQ|EXPIRED",
+        direction=Direction.BEARISH,
+        timeframe="1m",
+        score=-4,
+        entry_price=100.0,
+        stop_loss=102.0,
+        target_1=96.0,
+        suggested_qty=50,
+        metadata={"valid_until": datetime(2026, 12, 21, 9, 52, tzinfo=IST).isoformat(), "rvol": 3.0},
+    )
+    # Expired but TAKEN -> stays visible.
+    taken_expired = Signal(
+        id="exp-taken",
+        timestamp=datetime(2026, 12, 21, 9, 42, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="TAKENEXP",
+        instrument_key="NSE_EQ|TAKENEXP",
+        direction=Direction.BULLISH,
+        timeframe="1m",
+        score=4,
+        entry_price=100.0,
+        stop_loss=98.0,
+        target_1=104.0,
+        suggested_qty=50,
+        status=SignalStatus.TAKEN,
+        metadata={"valid_until": datetime(2026, 12, 21, 9, 52, tzinfo=IST).isoformat(), "rvol": 2.0},
+    )
+    # Low RVOL (0.34x) with 9 passed SHADOW gates must NOT beat high RVOL (2.46x) with 6 passed SHADOW gates.
+    low_vol_shadow = Signal(
+        id="sh-low",
+        timestamp=datetime(2026, 12, 21, 9, 55, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="LOWVOL",
+        instrument_key="NSE_EQ|LOWVOL",
+        direction=Direction.BEARISH,
+        timeframe="1m",
+        score=-4,
+        entry_price=100.0,
+        stop_loss=102.0,
+        target_1=96.0,
+        suggested_qty=50,
+        metadata={
+            "valid_until": datetime(2026, 12, 21, 10, 5, tzinfo=IST).isoformat(),
+            "rvol": 0.34,
+            "gates": {f"G{i}": {"passed": i < 9, "mode": "shadow"} for i in range(12)},
+        },
+    )
+    high_vol_shadow = Signal(
+        id="sh-high",
+        timestamp=datetime(2026, 12, 21, 9, 55, tzinfo=IST),
+        trading_day=_DAY,
+        section=Section.INTRADAY,
+        symbol="HIGHVOL",
+        instrument_key="NSE_EQ|HIGHVOL",
+        direction=Direction.BULLISH,
+        timeframe="1m",
+        score=4,
+        entry_price=100.0,
+        stop_loss=98.0,
+        target_1=104.0,
+        suggested_qty=50,
+        metadata={
+            "valid_until": datetime(2026, 12, 21, 10, 5, tzinfo=IST).isoformat(),
+            "rvol": 2.46,
+            "gates": {f"G{i}": {"passed": i < 6, "mode": "shadow"} for i in range(12)},
+        },
+    )
+    ranked = rank_top_opportunities(
+        [expired_sig, low_vol_shadow, taken_expired, high_vol_shadow],
+        settings=settings,
+        price_provider=lambda _k: 100.0,
+        now_dt=now_dt,
+        limit=10,
+    )
+    assert [r["symbol"] for r in ranked] == ["HIGHVOL", "TAKENEXP", "LOWVOL"]
 
 
 def test_rank_measures_chase_from_trigger_level_entry_with_legacy_fallback() -> None:

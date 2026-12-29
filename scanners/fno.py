@@ -29,6 +29,8 @@ _current_skip_reason: contextvars.ContextVar[str | None] = contextvars.ContextVa
 
 _FNO_START = time(9, 20)
 _FNO_END = time(15, 0)
+_RANGE_EXPIRY_MIN_TIME = time(9, 45)
+_IC_MIN_CREDIT_WIDTH_RATIO = 0.25
 _MIN_IV_HISTORY_OBS = 20
 _MAX_IV_HISTORY_OBS = 252
 _MIN_ROLLOVER_HISTORY_MONTHS = 3
@@ -608,8 +610,15 @@ class FNOScanner:
             return REGIME_HIGH_IV
 
         # Regime 3: Range-bound / actual contract expiry day
+        # Wait past opening volatility (09:45 IST when current_time is provided) and skip breakouts.
+        current_time = market_data.get("current_time")
+        after_opening_stabilization = (
+            not isinstance(current_time, time) or current_time >= _RANGE_EXPIRY_MIN_TIME
+        )
         if (
             is_expiry_day
+            and after_opening_stabilization
+            and not level_breakout
             and spot is not None
             and max_put_strike is not None
             and max_call_strike is not None
@@ -1019,14 +1028,71 @@ class FNOScanner:
             self._set_skip_reason("stale_or_missing_spot")
             return None
 
-        lot_size = int(ctx.get("lot_size") or underlying.lot_size)
-        for opt in option_chain:
-            if opt.get("lot_size"):
-                lot_size = int(opt["lot_size"])
-                break
-        if lot_size <= 0:
+        # Enrich option chain legs from today's cached contract metadata (Upstox /v2/option/chain
+        # omits both trading_symbol and lot_size) and NEVER fall back to cash/index underlying.lot_size.
+        expiry_iso = expiry_date.isoformat()
+        cached_contracts = (
+            self._contracts_cache.get(underlying.instrument_key, ())
+            if self._contracts_cache_day == trading_day
+            else ()
+        )
+        contracts_by_key: dict[str, dict[str, Any]] = {}
+        cached_expiry_lot_size: int | None = None
+        for contract in cached_contracts:
+            c_key = contract.get("instrument_key")
+            c_exp = str(contract.get("expiry") or "")
+            if isinstance(c_key, str) and c_key:
+                contracts_by_key[c_key] = contract
+            if c_exp == expiry_iso and cached_expiry_lot_size is None:
+                c_lot = contract.get("lot_size")
+                if isinstance(c_lot, int) and not isinstance(c_lot, bool) and c_lot > 0:
+                    cached_expiry_lot_size = c_lot
+
+        if contracts_by_key:
+            enriched_chain: list[dict[str, Any]] = []
+            for opt in option_chain:
+                c_meta = contracts_by_key.get(opt.get("instrument_key"))
+                if c_meta is not None and (not opt.get("trading_symbol") or not opt.get("lot_size")):
+                    updated_opt = dict(opt)
+                    if not updated_opt.get("trading_symbol") and c_meta.get("trading_symbol"):
+                        updated_opt["trading_symbol"] = c_meta["trading_symbol"]
+                    if not updated_opt.get("lot_size") and c_meta.get("lot_size"):
+                        updated_opt["lot_size"] = c_meta["lot_size"]
+                    enriched_chain.append(updated_opt)
+                else:
+                    enriched_chain.append(opt)
+            option_chain = enriched_chain
+
+        resolved_lot_size: int | None = None
+        raw_ctx_lot = ctx.get("lot_size")
+        if isinstance(raw_ctx_lot, int) and not isinstance(raw_ctx_lot, bool) and raw_ctx_lot > 0:
+            resolved_lot_size = raw_ctx_lot
+        if resolved_lot_size is None:
+            for opt in option_chain:
+                opt_lot = opt.get("lot_size")
+                if (
+                    str(opt.get("expiry") or "") == expiry_iso
+                    and isinstance(opt_lot, int)
+                    and not isinstance(opt_lot, bool)
+                    and opt_lot > 0
+                ):
+                    resolved_lot_size = opt_lot
+                    break
+        if resolved_lot_size is None:
+            resolved_lot_size = cached_expiry_lot_size
+        # Reject missing or spot-like lot_size=1 for NSE options to prevent 30x-65x sizing errors.
+        if resolved_lot_size is None or resolved_lot_size <= 0 or (
+            underlying.segment in ("NSE_INDEX", "NSE_EQ") and resolved_lot_size <= 1
+        ):
+            logger.warning(
+                "Skipping F&O signal for %s (%s): missing or invalid option lot_size=%r.",
+                symbol_upper,
+                expiry_iso,
+                resolved_lot_size,
+            )
             self._set_skip_reason("invalid_lot_size")
             return None
+        lot_size = resolved_lot_size
 
         pcr = self.calculate_pcr(option_chain)
         walls = self.calculate_oi_walls(option_chain)
@@ -1064,6 +1130,7 @@ class FNOScanner:
             "futures_symbol": fut_state.get("trading_symbol") or ctx.get("futures_symbol"),
             "oi_writing_evidence": oi_writing_evidence,
             "is_expiry_day": is_expiry_day,
+            "current_time": current_ist.timetz().replace(tzinfo=None),
             "expiry": expiry_date.isoformat(),
             **walls,
         }
@@ -1094,6 +1161,50 @@ class FNOScanner:
         if not legs:
             self._set_skip_reason("no_valid_legs")
             return None
+
+        strategy_extras: dict[str, Any] = {}
+        if strategy["name"] == "IRON_CONDOR":
+            net_credit_per_unit = sum(
+                float(leg["entry_price"]) if leg["side"] == "SELL" else -float(leg["entry_price"])
+                for leg in legs
+            )
+            call_strikes = [float(leg["strike_price"]) for leg in legs if leg["instrument_type"] == "CE"]
+            put_strikes = [float(leg["strike_price"]) for leg in legs if leg["instrument_type"] == "PE"]
+            call_width = (max(call_strikes) - min(call_strikes)) if len(call_strikes) >= 2 else 0.0
+            put_width = (max(put_strikes) - min(put_strikes)) if len(put_strikes) >= 2 else 0.0
+            wing_width = max(call_width, put_width)
+            credit_ratio = (net_credit_per_unit / wing_width) if wing_width > 0 else 0.0
+            if net_credit_per_unit <= 0 or credit_ratio < _IC_MIN_CREDIT_WIDTH_RATIO:
+                logger.info(
+                    "Skipping IRON_CONDOR for %s: credit/width=%.1f%% < min=%.1f%% (credit=%.2f, width=%.2f).",
+                    symbol_upper,
+                    credit_ratio * 100.0,
+                    _IC_MIN_CREDIT_WIDTH_RATIO * 100.0,
+                    net_credit_per_unit,
+                    wing_width,
+                )
+                self._set_skip_reason("ic_credit_ratio_too_low")
+                return None
+            short_put = next(
+                (float(leg["strike_price"]) for leg in legs if leg["instrument_type"] == "PE" and leg["side"] == "SELL"),
+                None,
+            )
+            short_call = next(
+                (float(leg["strike_price"]) for leg in legs if leg["instrument_type"] == "CE" and leg["side"] == "SELL"),
+                None,
+            )
+            strategy_extras = {
+                "net_credit_per_unit": round(net_credit_per_unit, 2),
+                "wing_width": round(wing_width, 2),
+                "credit_to_width_pct": round(credit_ratio * 100.0, 2),
+                "max_profit_per_lot": round(net_credit_per_unit * lot_size, 2),
+                "breakeven_low": round(short_put - net_credit_per_unit, 2) if short_put is not None else None,
+                "breakeven_high": round(short_call + net_credit_per_unit, 2) if short_call is not None else None,
+                "management_rule": (
+                    "Exit if spot breaches a short strike or basket loss reaches 1.5x credit received; "
+                    "exit before 15:00 IST on expiry day (NSE settles on 15:00-15:30 avg)."
+                ),
+            }
 
         max_loss_per_lot = calculate_defined_strategy_max_loss(legs, spot, lot_size)
         if max_loss_per_lot is None or not math.isfinite(max_loss_per_lot) or max_loss_per_lot <= 0:
@@ -1168,9 +1279,11 @@ class FNOScanner:
             },
             "legs": scaled_legs,
             "max_loss_per_lot": max_loss_per_lot,
+            "total_max_loss": round(max_loss_per_lot * lots, 2),
             "suggested_lots": lots,
             "lot_size": lot_size,
             "manual_execution_required": True,
+            **strategy_extras,
         }
 
         signal = Signal(

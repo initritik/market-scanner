@@ -6,14 +6,14 @@ import json
 import math
 import sqlite3
 from collections.abc import Collection, Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, time
 from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
 import aiosqlite
 
-from common.clock import now_ist
+from common.clock import now_ist, to_ist
 from common.errors import DataValidationError
 from common.models import (
     ActiveTrade,
@@ -686,11 +686,14 @@ class ScannerRepository:
         *,
         max_per_day: int | None = None,
         max_per_sector_direction: int | None = None,
+        max_before_midday: int | None = None,
+        midday_start: time | None = None,
     ) -> tuple[Signal | None, str | None]:
-        """Atomically enforce duplicate key, daily cap, and sector+direction cap, then insert.
+        """Atomically enforce duplicate key, daily cap, pre-midday cap, and sector+direction cap, then insert.
 
         Returns ``(signal, None)`` when inserted, or ``(None, reason)`` where ``reason`` is
-        ``"duplicate_alert"``, ``"daily_signal_cap"``, or ``"sector_direction_cap"``.
+        ``"duplicate_alert"``, ``"daily_signal_cap"``, ``"pre_midday_signal_cap"``, or
+        ``"sector_direction_cap"``.
         """
         alert_key = _build_alert_key(signal)
         trading_day_iso = signal.trading_day.isoformat()
@@ -715,6 +718,25 @@ class ScannerRepository:
                     row = await cursor.fetchone()
                 if row is not None and int(row[0]) >= max_per_day:
                     return None, "daily_signal_cap"
+
+            if (
+                max_before_midday is not None
+                and max_before_midday > 0
+                and midday_start is not None
+                and to_ist(signal.timestamp).timetz().replace(tzinfo=None) < midday_start
+            ):
+                async with conn.execute(
+                    "SELECT timestamp FROM signals_log WHERE trading_day = ? AND section = ?",
+                    (trading_day_iso, Section.INTRADAY.value),
+                ) as cursor:
+                    existing_ts_rows = await cursor.fetchall()
+                pre_midday_count = 0
+                for ts_row in existing_ts_rows:
+                    parsed_ts = to_ist(_parse_aware_timestamp(str(ts_row["timestamp"])))
+                    if parsed_ts.timetz().replace(tzinfo=None) < midday_start:
+                        pre_midday_count += 1
+                if pre_midday_count >= max_before_midday:
+                    return None, "pre_midday_signal_cap"
 
             if (
                 max_per_sector_direction is not None

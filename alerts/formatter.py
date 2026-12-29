@@ -278,6 +278,19 @@ def format_intraday_alert(
     alert_time_raw = meta.get("alert_time")
     alert_time_str = _fmt_hhmm_ist(alert_time_raw) if alert_time_raw else to_ist(signal.timestamp).strftime("%H:%M IST")
     breakout_time_str = _fmt_hhmm_ist(meta.get("breakout_time"))
+    timing_line = f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)}"
+    if alert_time_raw and isinstance(meta.get("breakout_time"), str):
+        try:
+            a_dt = to_ist(parse_exchange_timestamp(str(alert_time_raw).strip()))
+            b_dt = to_ist(parse_exchange_timestamp(str(meta["breakout_time"]).strip()))
+            lag_mins = int(round((a_dt - b_dt).total_seconds() / 60.0))
+            if lag_mins >= 2:
+                timing_line = (
+                    f"Alert Time (score crossed): {_esc(alert_time_str)} | "
+                    f"First Breakout: {_esc(breakout_time_str)} (+{lag_mins}m lag)"
+                )
+        except Exception:
+            pass
 
     sector_conc = meta.get("sector_concentration")
     nifty_sector_name = meta.get("nifty_sector_name")
@@ -379,7 +392,7 @@ def format_intraday_alert(
 
     lines = [
         f"{icon} <b>{label}: {_esc(signal.symbol)}</b> (Score: {_fmt_score(signal.score)})",
-        f"Alert Time: {_esc(alert_time_str)} | Breakout Time: {_esc(breakout_time_str)}",
+        timing_line,
         f"<b>Nifty Sector: {_esc(nifty_sector_name)} ({_esc(sector_status)})</b>",
         "",
         f"Current Price: {_fmt_inr(meta.get('current_price'))} ({dist_r_str} past breakout level)",
@@ -406,34 +419,27 @@ def format_intraday_alert(
 
     gates = meta.get("gates")
     if isinstance(gates, dict) and gates:
-        passed_gates = [
-            _esc(name)
-            for name, info in gates.items()
-            if isinstance(info, dict) and info.get("passed") is True
+        passed_count = sum(
+            1 for info in gates.values() if isinstance(info, dict) and info.get("passed") is True
+        )
+        failed_count = sum(
+            1 for info in gates.values() if isinstance(info, dict) and info.get("passed") is False
+        )
+        na_count = sum(
+            1 for info in gates.values() if not isinstance(info, dict) or info.get("passed") is None
+        )
+        enforced_gates = [
+            info for info in gates.values() if isinstance(info, dict) and info.get("mode") == "enforce"
         ]
-        failed_gates = [
-            _esc(name)
-            for name, info in gates.items()
-            if isinstance(info, dict) and info.get("passed") is False
-        ]
-        missing_gates = [
-            _esc(name)
-            for name, info in gates.items()
-            if not isinstance(info, dict) or info.get("passed") is None
-        ]
+        if enforced_gates:
+            enforced_passed = sum(1 for info in enforced_gates if info.get("passed") is True)
+            suffix = f" ({enforced_passed}/{len(enforced_gates)} enforced passed)"
+        else:
+            suffix = " (informational)"
         lines.append("")
         lines.append(
-            f"<b>Gates Passed ({len(passed_gates)}):</b> "
-            + (", ".join(passed_gates) if passed_gates else "None")
+            f"Checks: {passed_count} passed, {failed_count} failed, {na_count} N/A{suffix}"
         )
-        lines.append(
-            f"<b>Gates Failed ({len(failed_gates)}):</b> "
-            + (", ".join(failed_gates) if failed_gates else "None")
-        )
-        if missing_gates:
-            lines.append(
-                f"<i>Gates N/A ({len(missing_gates)}):</i> " + ", ".join(missing_gates)
-            )
 
     if isinstance(sector_conc, dict) and sector_conc.get("warning") and sector_conc.get("message"):
         lines.extend(["", f"⚠️ {_esc(sector_conc['message'])}"])
@@ -580,6 +586,12 @@ def format_fno_alert(signal: Signal) -> str:
         ),
     )
 
+    is_expiry_day = bool((meta.get("regime_reasons") or {}).get("is_expiry_day"))
+    iv_line = (
+        f"IV (0DTE ATM): {_fmt_num(meta.get('iv'), 2, '%')} (inflated near expiry vs VIX)"
+        if is_expiry_day
+        else f"IV: {_fmt_num(meta.get('iv'), 2, '%')}"
+    )
     lines = [
         f"<b>F&amp;O MARKET REGIME:</b> {_esc(meta.get('regime'))}",
         f"Underlying: <b>{_esc(signal.symbol)}</b>",
@@ -588,7 +600,7 @@ def format_fno_alert(signal: Signal) -> str:
         f"Expiry: {_esc(meta.get('expiry'))}",
         f"PCR: {_fmt_num(meta.get('pcr'))}",
         f"India VIX: {_fmt_num((meta.get('regime_reasons') or {}).get('india_vix'))}",
-        f"IV: {_fmt_num(meta.get('iv'), 2, '%')}",
+        iv_line,
         f"IV Rank: {_fmt_num(meta.get('iv_rank'), 2, '%')}",
         f"Max Call OI Wall: {_fmt_num(meta.get('max_call_oi_strike'), 2)} (OI {_fmt_int(meta.get('max_call_oi'))})",
         f"Max Put OI Wall: {_fmt_num(meta.get('max_put_oi_strike'), 2)} (OI {_fmt_int(meta.get('max_put_oi'))})",
@@ -614,11 +626,27 @@ def format_fno_alert(signal: Signal) -> str:
                 f"Delta {_fmt_signed_num(leg.get('delta'), 2)}"
             )
 
-    lines.extend(
+    summary_lines = [
+        "",
+        f"Maximum Risk: {_fmt_inr(meta.get('max_loss_per_lot'))} / lot",
+        f"Suggested Lots: {_fmt_int(meta.get('suggested_lots'))}",
+    ]
+    if _is_finite(meta.get("total_max_loss")):
+        summary_lines.append(f"Total Max Risk: {_fmt_inr(meta.get('total_max_loss'))}")
+    if _is_finite(meta.get("max_profit_per_lot")):
+        credit_pct = _fmt_num(meta.get("credit_to_width_pct"), 1, "%")
+        summary_lines.append(
+            f"Max Profit (Credit): {_fmt_inr(meta.get('max_profit_per_lot'))} / lot "
+            f"(credit/width {credit_pct})"
+        )
+    if _is_finite(meta.get("breakeven_low")) and _is_finite(meta.get("breakeven_high")):
+        summary_lines.append(
+            f"Breakevens: {_fmt_num(meta.get('breakeven_low'), 2)} – {_fmt_num(meta.get('breakeven_high'), 2)}"
+        )
+    if isinstance(meta.get("management_rule"), str) and meta["management_rule"].strip():
+        summary_lines.append(f"Risk Rule: {_esc(meta['management_rule'])}")
+    summary_lines.extend(
         [
-            "",
-            f"Maximum Risk: {_fmt_inr(meta.get('max_loss_per_lot'))} / lot",
-            f"Suggested Lots: {_fmt_int(meta.get('suggested_lots'))}",
             "Kite Product: NRML",
             "Kite Basket Instructions: Place all BUY hedge legs first, confirm fills, then execute SELL legs.",
             "",
@@ -627,6 +655,7 @@ def format_fno_alert(signal: Signal) -> str:
             "• No order has been placed.",
         ]
     )
+    lines.extend(summary_lines)
     return "\n".join(lines)
 
 

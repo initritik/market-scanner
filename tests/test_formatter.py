@@ -348,6 +348,65 @@ def test_format_fno_alert_buy_first_and_message_splitting() -> None:
     assert "Verify margin requirements on Kite." in text
     assert "No order has been placed." in text
 
+    # 0DTE expiry Iron Condor metadata renders clarified IV label, total max risk, breakevens, and risk rule
+    ic_sig = Signal(
+        id="sig-fno-ic",
+        timestamp=datetime(2026, 12, 29, 10, 0, tzinfo=IST),
+        trading_day=date(2026, 12, 29),
+        section=Section.FNO,
+        symbol="BANKNIFTY",
+        instrument_key="NSE_INDEX|Nifty Bank",
+        direction=Direction.BULLISH,
+        timeframe="5m",
+        score=1,
+        entry_price=63247.85,
+        metadata={
+            "regime": "RANGE_BOUND_EXPIRY_DECAY",
+            "strategy_name": "IRON_CONDOR",
+            "expiry": "2026-12-29",
+            "regime_reasons": {"is_expiry_day": True, "india_vix": 13.09},
+            "iv": 26.38,
+            "max_loss_per_lot": 6637.50,
+            "total_max_loss": 6637.50,
+            "suggested_lots": 1,
+            "max_profit_per_lot": 2362.50,
+            "credit_to_width_pct": 26.25,
+            "breakeven_low": 62721.25,
+            "breakeven_high": 63678.75,
+            "management_rule": "Exit if spot breaches a short strike.",
+            "legs": [],
+        },
+    )
+    ic_text = format_fno_alert(ic_sig)
+    assert "IV (0DTE ATM): 26.38% (inflated near expiry vs VIX)" in ic_text
+    assert "Total Max Risk: ₹6,637.50" in ic_text
+    assert "credit/width 26.2%" in ic_text or "credit/width 26.3%" in ic_text
+    assert "Breakevens: 62721.25 – 63678.75" in ic_text
+    assert "Risk Rule: Exit if spot breaches a short strike." in ic_text
+
+    # Intraday alert with >= 2m breakout-to-alert lag clarifies score-crossed vs first breakout time
+    lagged = Signal(
+        id="sig-intra-lag",
+        timestamp=datetime(2026, 12, 29, 10, 11, tzinfo=IST),
+        trading_day=date(2026, 12, 29),
+        section=Section.INTRADAY,
+        symbol="BOSCHLTD",
+        instrument_key="NSE_EQ|BOSCH",
+        direction=Direction.BULLISH,
+        timeframe="1m",
+        score=4,
+        entry_price=2865.0,
+        stop_loss=2820.0,
+        target_1=2955.0,
+        suggested_qty=17,
+        metadata={
+            "alert_time": "2026-12-29T10:11:00+05:30",
+            "breakout_time": "2026-12-29T10:07:00+05:30",
+        },
+    )
+    lagged_text = format_intraday_alert(lagged)
+    assert "Alert Time (score crossed): 10:11 IST | First Breakout: 10:07 IST (+4m lag)" in lagged_text
+
     # Safe splitting for oversized message
     long_text = "\n".join(f"Line {i}: " + ("X" * 80) for i in range(100))
     chunks = split_telegram_message(long_text, max_length=1000)
@@ -477,9 +536,11 @@ def test_format_intraday_alert_shows_passed_failed_and_na_gates() -> None:
         },
     )
     text = format_intraday_alert(sig)
-    assert "<b>Gates Passed (2):</b> MARKET_TREND, DAILY_TREND" in text
-    assert "<b>Gates Failed (1):</b> GAP" in text
-    assert "<i>Gates N/A (1):</i> SPREAD" in text
+    assert "Checks: 2 passed, 1 failed, 1 N/A (informational)" in text
+    assert "Gates Passed" not in text
+    assert "Gates Failed" not in text
+    assert "Gates N/A" not in text
+    assert "MARKET_TREND" not in text
 
     import dataclasses
 
@@ -495,6 +556,23 @@ def test_format_intraday_alert_shows_passed_failed_and_na_gates() -> None:
         },
     )
     text_fail = format_intraday_alert(sig_all_failed)
-    assert "<b>Gates Passed (0):</b> None" in text_fail
-    assert "<b>Gates Failed (1):</b> GAP" in text_fail
-    assert "Gates N/A" not in text_fail
+    assert "Checks: 0 passed, 1 failed, 0 N/A (informational)" in text_fail
+    assert "Gates Passed" not in text_fail
+    assert "Gates Failed" not in text_fail
+
+    sig_enforced = dataclasses.replace(
+        sig,
+        id="sig-intra-gates-enforced",
+        metadata={
+            "atp": 3990.0,
+            "rvol": 2.1,
+            "gates": {
+                "MARKET_TREND": {"passed": True, "value": 0.4, "reason": "ok", "mode": "enforce"},
+                "DAILY_TREND": {"passed": False, "value": {}, "reason": "fail", "mode": "enforce"},
+                "GAP": {"passed": True, "value": 0.2, "reason": "ok", "mode": "shadow"},
+                "SPREAD": {"passed": None, "value": None, "reason": "missing", "mode": "shadow"},
+            },
+        },
+    )
+    text_enforced = format_intraday_alert(sig_enforced)
+    assert "Checks: 2 passed, 1 failed, 1 N/A (1/2 enforced passed)" in text_enforced

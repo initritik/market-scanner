@@ -312,3 +312,178 @@ async def test_scan_underlying_ban_isolation_and_sizing(tmp_path: Path) -> None:
         assert len(iv_hist) == 1
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_scan_underlying_uses_contracts_cache_lot_size_and_symbol_never_underlying_one(
+    tmp_path: Path,
+) -> None:
+    """Mirror live Upstox /v2/option/chain omitting lot_size & trading_symbol with index lot_size=1."""
+    db = Database(tmp_path / "fno_live_schema.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    settings = _settings(FNO_MAX_LOT_RISK_INR="2000")
+    early_dt = datetime(2026, 12, 29, 9, 35, tzinfo=IST)
+    trading_dt = datetime(2026, 12, 29, 10, 0, tzinfo=IST)
+    expiry = date(2026, 12, 29)
+    expiry_iso = expiry.isoformat()
+
+    # Exact Nifty Bank / Nifty 50 shape from Upstox BOD: lot_size=1 on NSE_INDEX row.
+    banknifty = Instrument(
+        instrument_key="NSE_INDEX|Nifty Bank",
+        segment="NSE_INDEX",
+        instrument_type="INDEX",
+        exchange="NSE",
+        trading_symbol="BANKNIFTY",
+        name="Nifty Bank",
+        lot_size=1,
+    )
+
+    def _live_opt(key: str, strike: float, otype: str, bid: float, ask: float, delta: float) -> dict[str, Any]:
+        return {
+            "instrument_key": key,
+            "trading_symbol": None,
+            "expiry": expiry_iso,
+            "strike_price": strike,
+            "instrument_type": otype,
+            "lot_size": None,
+            "market_data": {
+                "ltp": round((bid + ask) / 2.0, 2),
+                "volume": 100_000,
+                "oi": 1_000_000,
+                "prev_oi": 900_000,
+                "bid_price": bid,
+                "ask_price": ask,
+            },
+            "option_greeks": {"iv": 26.0, "delta": delta, "theta": -1.0, "gamma": 0.001, "vega": 2.0},
+        }
+
+    # Exact Dec 29 BANKNIFTY chain: credit=63.10 / 300 = 21.0% (< 25% min credit/width).
+    low_credit_chain = [
+        _live_opt("NSE_FO|59928", 62500.0, "PE", 15.50, 15.60, -0.07),
+        _live_opt("NSE_FO|59934", 62800.0, "PE", 44.00, 44.15, -0.17),
+        _live_opt("NSE_FO|59947", 63600.0, "CE", 50.35, 50.60, 0.20),
+        _live_opt("NSE_FO|59953", 63900.0, "CE", 15.55, 15.65, 0.07),
+    ]
+    # Passing credit/width chain: credit = (52.00 + 58.00) - (15.60 + 15.65) = 78.75 / 300 = 26.25%.
+    # Real max loss/lot = (300 - 78.75) * 30 = 6637.50.
+    live_chain = [
+        _live_opt("NSE_FO|59928", 62500.0, "PE", 15.50, 15.60, -0.07),
+        _live_opt("NSE_FO|59934", 62800.0, "PE", 52.00, 52.15, -0.17),
+        _live_opt("NSE_FO|59947", 63600.0, "CE", 58.00, 58.25, 0.20),
+        _live_opt("NSE_FO|59953", 63900.0, "CE", 15.55, 15.65, 0.07),
+    ]
+    contracts_with_real_lot = [
+        {"instrument_key": "NSE_FO|59928", "trading_symbol": "BANKNIFTY 62500 PE 29 DEC 26", "expiry": expiry_iso, "instrument_type": "PE", "lot_size": 30},
+        {"instrument_key": "NSE_FO|59934", "trading_symbol": "BANKNIFTY 62800 PE 29 DEC 26", "expiry": expiry_iso, "instrument_type": "PE", "lot_size": 30},
+        {"instrument_key": "NSE_FO|59947", "trading_symbol": "BANKNIFTY 63600 CE 29 DEC 26", "expiry": expiry_iso, "instrument_type": "CE", "lot_size": 30},
+        {"instrument_key": "NSE_FO|59953", "trading_symbol": "BANKNIFTY 63900 CE 29 DEC 26", "expiry": expiry_iso, "instrument_type": "CE", "lot_size": 30},
+    ]
+
+    async def fake_vix() -> float:
+        return 13.09
+
+    async def fake_chain(client, underlying_key: str, exp: str) -> list[dict[str, Any]]:
+        return live_chain
+
+    async def fake_low_credit_chain(client, underlying_key: str, exp: str) -> list[dict[str, Any]]:
+        return low_credit_chain
+
+    async def fake_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
+        return contracts_with_real_lot
+
+    risk_mgr = PortfolioRiskManager(repo, settings, trading_day_provider=lambda: trading_dt.date())
+    scanner = FNOScanner(
+        settings,
+        repo,
+        risk_mgr,
+        india_vix_provider=fake_vix,
+        futures_state_provider=lambda u: {"ltp": 63260.0, "spot": 63247.85, "oi": 100000, "previous_oi": 90000},
+        market_context_provider=lambda u: {"spot": 63247.85},
+        option_contracts_fetcher=fake_contracts,
+        option_chain_fetcher=fake_chain,
+        clock=lambda: trading_dt,
+    )
+    try:
+        # Before 09:45 stabilization -> blocked (regime_none).
+        scanner_early = FNOScanner(
+            settings,
+            repo,
+            risk_mgr,
+            india_vix_provider=fake_vix,
+            futures_state_provider=lambda u: {"ltp": 63260.0, "spot": 63247.85, "oi": 100000, "previous_oi": 90000},
+            market_context_provider=lambda u: {"spot": 63247.85},
+            option_contracts_fetcher=fake_contracts,
+            option_chain_fetcher=fake_chain,
+            clock=lambda: early_dt,
+        )
+        assert await scanner_early.poll_all([banknifty]) == []
+        assert scanner_early.last_poll_summary["skipped_by_reason"].get("regime_none") == 1
+
+        # Credit/width 21.0% (< 25%) -> blocked (ic_credit_ratio_too_low).
+        scanner_low_cr = FNOScanner(
+            _settings(FNO_MAX_LOT_RISK_INR="10000"),
+            repo,
+            PortfolioRiskManager(repo, _settings(FNO_MAX_LOT_RISK_INR="10000"), trading_day_provider=lambda: trading_dt.date()),
+            india_vix_provider=fake_vix,
+            futures_state_provider=lambda u: {"ltp": 63260.0, "spot": 63247.85, "oi": 100000, "previous_oi": 90000},
+            market_context_provider=lambda u: {"spot": 63247.85},
+            option_contracts_fetcher=fake_contracts,
+            option_chain_fetcher=fake_low_credit_chain,
+            clock=lambda: trading_dt,
+        )
+        assert await scanner_low_cr.poll_all([banknifty]) == []
+        assert scanner_low_cr.last_poll_summary["skipped_by_reason"].get("ic_credit_ratio_too_low") == 1
+
+        # Budget Rs 2,000 cannot cover real max loss Rs 6,637.50/lot -> MUST be skipped (zero_lots).
+        sigs = await scanner.poll_all([banknifty])
+        assert sigs == []
+        assert scanner.last_poll_summary is not None
+        assert scanner.last_poll_summary["skipped_by_reason"].get("zero_lots") == 1
+
+        # With Rs 10,000 budget: real lot_size=30, max_loss_per_lot=6637.50, suggested_lots=1, real trading symbols!
+        rich_settings = _settings(FNO_MAX_LOT_RISK_INR="10000")
+        scanner_rich = FNOScanner(
+            rich_settings,
+            repo,
+            PortfolioRiskManager(repo, rich_settings, trading_day_provider=lambda: trading_dt.date()),
+            india_vix_provider=fake_vix,
+            futures_state_provider=lambda u: {"ltp": 63260.0, "spot": 63247.85, "oi": 100000, "previous_oi": 90000},
+            market_context_provider=lambda u: {"spot": 63247.85},
+            option_contracts_fetcher=fake_contracts,
+            option_chain_fetcher=fake_chain,
+            clock=lambda: trading_dt,
+        )
+        sigs_rich = await scanner_rich.poll_all([banknifty])
+        assert len(sigs_rich) == 1
+        meta = sigs_rich[0].metadata
+        assert meta["lot_size"] == 30
+        assert meta["suggested_lots"] == 1
+        assert meta["max_loss_per_lot"] == pytest.approx(6637.50, abs=0.01)
+        assert meta["total_max_loss"] == pytest.approx(6637.50, abs=0.01)
+        assert meta["credit_to_width_pct"] == pytest.approx(26.25, abs=0.01)
+        assert meta["breakeven_low"] == pytest.approx(62721.25, abs=0.01)
+        assert meta["breakeven_high"] == pytest.approx(63678.75, abs=0.01)
+        assert "management_rule" in meta
+        assert all(leg["lot_size"] == 30 and leg["quantity"] == 30 for leg in meta["legs"])
+        assert all("BANKNIFTY" in leg["trading_symbol"] for leg in meta["legs"])
+
+        # Missing lot_size in both chain and contracts cache -> fail closed (invalid_lot_size), never use 1.
+        async def no_lot_contracts(client, underlying_key: str) -> list[dict[str, Any]]:
+            return [{"instrument_key": "NSE_FO|59928", "expiry": expiry_iso}]
+
+        scanner_missing = FNOScanner(
+            rich_settings,
+            repo,
+            PortfolioRiskManager(repo, rich_settings, trading_day_provider=lambda: trading_dt.date()),
+            india_vix_provider=fake_vix,
+            futures_state_provider=lambda u: {"ltp": 63260.0, "spot": 63247.85, "oi": 100000, "previous_oi": 90000},
+            market_context_provider=lambda u: {"spot": 63247.85},
+            option_contracts_fetcher=no_lot_contracts,
+            option_chain_fetcher=fake_chain,
+            clock=lambda: trading_dt,
+        )
+        assert await scanner_missing.poll_all([banknifty]) == []
+        assert scanner_missing.last_poll_summary["skipped_by_reason"].get("invalid_lot_size") == 1
+    finally:
+        await db.close()

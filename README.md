@@ -194,7 +194,7 @@ All market jobs skip weekends and NSE trading holidays fetched from `GET /v2/mar
 - **Configuration JSONs (`settings/`):**
   - [`settings/universe.json`](settings/universe.json) — Nifty 50 CSV (`ind_nifty50list.csv`), Nifty 500 sector CSV (`ind_nifty500list.csv`), NSE F&O ban CSV/reports URLs, benchmark/sector index names & aliases, and `max_stream_subscriptions: 2000`.
   - [`settings/sector_map.json`](settings/sector_map.json) — `industry_to_sector_index` and explicit `fno_symbol_overrides` (`default_sector_index: null`; falls back to `Nifty 50 (fallback)` when `SECTOR_FALLBACK_TO_BENCHMARK=true`, else `"UNKNOWN"`).
-  - [`settings/event_blocklist.json`](settings/event_blocklist.json) — manual per-date (`YYYY-MM-DD` IST) list of NSE symbols blocked by the `EVENT_BLOCK` quality gate (earnings, board meetings, corporate actions).
+  - [`settings/event_blocklist.json`](settings/event_blocklist.json) — manual per-date (`YYYY-MM-DD` IST) event blocklist for the `EVENT_BLOCK` quality gate (`{"events": {"YYYY-MM-DD": ["SYMBOL", ...]}}`). An explicit empty list (`"2026-12-29": []`) means the date was checked with no events to block (passes). A missing date key returns `None` (`N/A` in shadow mode) and logs one warning per trading day when `EVENT_BLOCK` is not `off`. **Warning:** in `enforce` mode, a missing date rejects every signal for that day.
 - **REST Client ([`upstox/rest_client.py`](upstox/rest_client.py)):** `httpx.AsyncClient` with read-only Analytics Token (no OAuth login/refresh), shared priority `AsyncRateLimiter`, bounded retries on `429`/`5xx`/transport errors honoring `Retry-After`, immediate `UpstoxAuthenticationError` on `401`, and secret-safe logging.
 - **Data Clients:** [`upstox/candles.py`](upstox/candles.py) (V3 historical daily, historical intraday `1m`, and current-day `1m`/`days/1` candles), [`upstox/options.py`](upstox/options.py) (V2 option contracts & flattened option chain with bid/ask/qty/OI/Greeks), [`upstox/quotes.py`](upstox/quotes.py) (V3 `/v3/market-quote/ltp`, up to 500 keys/request).
 - **WebSocket V3 ([`upstox/stream_manager.py`](upstox/stream_manager.py)):** Single `upstox_client.MarketDataStreamerV3` connection in `full` mode with SDK auto-reconnect disabled, thread-safe `asyncio.Queue` marshaling, exponential backoff (`2, 4, 8, 16, 32, 60s`), and a 1s heartbeat emitting one critical stale alert after `5s` during market hours.
@@ -372,6 +372,7 @@ See [`.env.example`](.env.example) for the complete starter template. All defaul
 | `INTRADAY_ENTRY_VALID_MINUTES` | `10` | Entry trigger validity window (minutes) |
 | `INTRADAY_MAX_BREAKOUT_AGE_MINUTES` | `5` | Max age since day's first breakout close |
 | `INTRADAY_MAX_SIGNALS_PER_DAY` | `5` | Atomic daily intraday signal cap |
+| `INTRADAY_MAX_SIGNALS_BEFORE_MIDDAY` | `0` | Optional cap on alerts before `MIDDAY_START` (`0` = disabled; must be `<=` daily cap) |
 | `INTRADAY_MAX_SIGNALS_PER_SECTOR_DIRECTION` | `2` | Atomic sector+direction cap (excludes `UNKNOWN`/`(fallback)`) |
 | `INTRADAY_GRADING_RETRY_DAYS` | `5` | Retries ungraded delivered intraday signals over N trading days |
 | `SECTOR_FALLBACK_TO_BENCHMARK` | `true` | Uses `Nifty 50 (fallback)` when no dedicated sector index exists |

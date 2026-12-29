@@ -14,6 +14,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import quote
+
 from alerts.telegram_bot import ScannerTelegramBot
 from common.clock import current_trading_date, now_ist, to_ist
 from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
@@ -37,12 +39,12 @@ from risk.ranking import build_top_opportunities_report
 from scanners.expiry import ExpiryManager, ExpiryRepository
 from scanners.fno import FNOScanner
 from scanners.intraday import IntradayScanner
-from scanners.intraday_gates import load_event_blocklist
+from scanners.intraday_gates import gate_modes_from_settings, load_event_blocklist_with_status
 from scanners.swing import SwingScanner
 from storage.backup import backup_database
 from storage.db import Database
 from storage.repositories import ScannerRepository
-from upstox.candles import get_current_day_candles, get_daily_candles, get_intraday_candles
+from upstox.candles import _parse_candle_rows, get_current_day_candles, get_daily_candles, get_intraday_candles
 from upstox.instruments import select_near_and_next_futures, select_nearest_futures
 from upstox.quotes import get_ltp_quotes
 from upstox.rest_client import UpstoxRestClient
@@ -95,6 +97,7 @@ def format_readiness_message(
     baseline_count: int,
     stream_connected: bool,
     version: str = "unknown",
+    active_config: dict[str, Any] | None = None,
 ) -> str:
     """Format the 09:12 IST trading-day readiness summary (never includes tokens)."""
     issues: list[str] = []
@@ -128,6 +131,21 @@ def format_readiness_message(
         f"Daily Baselines: {baseline_count}",
         f"Stream Connected: {stream_connected}",
     ]
+    if isinstance(active_config, dict):
+        lines.append(
+            f"Intraday Caps: max_day={active_config.get('max_day')}, "
+            f"max_sector_dir={active_config.get('max_sector_dir')}, "
+            f"max_pos=₹{active_config.get('max_pos')}, risk=₹{active_config.get('risk')}"
+        )
+        lines.append(
+            f"Intraday Gates: enforce={active_config.get('gates_enforce', 0)}, "
+            f"shadow={active_config.get('gates_shadow', 0)}, off={active_config.get('gates_off', 0)}"
+        )
+        lines.append(
+            f"F&O / Expiry: fno_max_lot_risk=₹{active_config.get('fno_max_lot_risk')}, "
+            f"expiry_enabled={active_config.get('expiry_enabled')}, "
+            f"expiry_shadow={active_config.get('expiry_shadow')}"
+        )
     if issues:
         lines.append("ISSUES:")
         for issue in issues:
@@ -260,6 +278,21 @@ def _is_poll_quote_fresh(
         return False
     age_seconds = (to_ist(now_ts) - to_ist(quote_ts)).total_seconds()
     return age_seconds <= max_age_seconds
+
+
+async def _fetch_historical_1m_with_v2_fallback(
+    upstox_client: UpstoxRestClient,
+    instrument_key: str,
+    day: date,
+) -> list[Candle]:
+    """Fetch historical 1m candles via Upstox V3, falling back to V2 when V3 lags overnight."""
+    candles = await get_intraday_candles(upstox_client, instrument_key, "minutes", 1, day, day)
+    if candles:
+        return candles
+    encoded_key = quote(instrument_key.strip(), safe="")
+    path = f"/v2/historical-candle/{encoded_key}/1minute/{day.isoformat()}/{day.isoformat()}"
+    payload = await upstox_client.get_json(path)
+    return _parse_candle_rows(payload, instrument_key.strip(), "1m")
 
 
 def _derive_fno_eligible_symbols(
@@ -1058,7 +1091,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
         # Upstox serves the current trading day only from the V3 intraday endpoint.
         if day == _today():
             return await get_current_day_candles(upstox_client, sig.instrument_key, "minutes", 1)
-        return await get_intraday_candles(upstox_client, sig.instrument_key, "minutes", 1, day, day)
+        return await _fetch_historical_1m_with_v2_fallback(upstox_client, sig.instrument_key, day)
+
+    async def _fetch_grading_option_1m_candles(instrument_key: str, day: date) -> list[Candle]:
+        if day == _today():
+            return await get_current_day_candles(upstox_client, instrument_key, "minutes", 1)
+        return await _fetch_historical_1m_with_v2_fallback(upstox_client, instrument_key, day)
 
     async def _fetch_grading_daily_candles(sig: Signal, start: date, end: date) -> list[Candle]:
         if end >= _today():
@@ -1070,6 +1108,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         repository,
         intraday_1m_fetcher=_fetch_grading_1m_candles,
         daily_candles_fetcher=_fetch_grading_daily_candles,
+        option_candles_fetcher=_fetch_grading_option_1m_candles,
     )
 
     # 9. Scheduler job callbacks.
@@ -1333,6 +1372,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         "mtime": None,
         "checked_mono": 0.0,
         "symbols": None,
+        "warned_missing_days": set(),
     }
 
     def _get_event_blocked_symbols(trading_day: date) -> frozenset[str] | None:
@@ -1351,7 +1391,21 @@ async def build_application(settings: Settings) -> ApplicationContext:
             )
             return None
         if blocklist_cache["trading_day"] != trading_day or blocklist_cache["mtime"] != mtime:
-            symbols = load_event_blocklist(path, trading_day)
+            symbols, bl_status = load_event_blocklist_with_status(path, trading_day)
+            if (
+                bl_status == "missing_date"
+                and settings.intraday_gate_event_block != "off"
+                and trading_day not in blocklist_cache["warned_missing_days"]
+            ):
+                blocklist_cache["warned_missing_days"].add(trading_day)
+                logger.warning(
+                    "Event blocklist %s has no entry for %s (EVENT_BLOCK=%s); treating as unknown (N/A). "
+                    "Add '%s': [] if checked with no events; in enforce mode a missing date rejects every signal.",
+                    path,
+                    trading_day.isoformat(),
+                    settings.intraday_gate_event_block,
+                    trading_day.isoformat(),
+                )
             blocklist_cache.update(
                 {"trading_day": trading_day, "mtime": mtime, "checked_mono": now_mono, "symbols": symbols}
             )
@@ -1772,6 +1826,19 @@ async def build_application(settings: Settings) -> ApplicationContext:
         ban_status = await repository.get_fno_ban_status(trading_day)
         baseline_count = await repository.count_daily_baselines(trading_day)
         stream_connected = stream_manager.is_connected()
+        modes = gate_modes_from_settings(settings)
+        active_config = {
+            "max_day": settings.intraday_max_signals_per_day,
+            "max_sector_dir": settings.intraday_max_signals_per_sector_direction,
+            "max_pos": int(settings.intraday_max_position_value_inr),
+            "risk": int(settings.intraday_risk_inr),
+            "gates_enforce": sum(1 for m in modes.values() if m == "enforce"),
+            "gates_shadow": sum(1 for m in modes.values() if m == "shadow"),
+            "gates_off": sum(1 for m in modes.values() if m == "off"),
+            "fno_max_lot_risk": int(settings.fno_max_lot_risk_inr),
+            "expiry_enabled": settings.expiry_alerts_enabled,
+            "expiry_shadow": settings.expiry_shadow_mode,
+        }
         message = format_readiness_message(
             trading_day=trading_day,
             token_days_left=days_left,
@@ -1781,6 +1848,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             baseline_count=baseline_count,
             stream_connected=stream_connected,
             version=str(runtime_state.get("version") or "unknown"),
+            active_config=active_config,
         )
         logger.info(message.replace("\n", " | "))
         await telegram_bot.send_notification(message)

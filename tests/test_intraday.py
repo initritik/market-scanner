@@ -684,3 +684,114 @@ async def test_candidate_log_failure_does_not_lose_alert_and_reraises_cancelled(
             )
     finally:
         await db.close()
+
+
+def test_resolve_index_state_deadband_and_intraday_open_alignment() -> None:
+    from scanners.intraday import _resolve_index_state
+
+    # Tiny noise around previous close (Dec 29 whipsaw: +0.014% / -0.014%) must be FLAT.
+    assert _resolve_index_state({"ltp": 25394.15, "previous_close": 25390.65}) == "FLAT"
+    assert _resolve_index_state({"ltp": 25387.00, "previous_close": 25390.65}) == "FLAT"
+    # Even -0.049% when above/flat vs open -> FLAT.
+    assert _resolve_index_state({"ltp": 25378.15, "previous_close": 25390.65, "open": 25370.00}) == "FLAT"
+    # Above previous close (+0.10%) but BELOW intraday open -> FLAT (no bullish tailwind).
+    assert _resolve_index_state({"ltp": 25416.0, "previous_close": 25390.65, "open": 25420.0}) == "FLAT"
+    # Below previous close (-0.20%) but ABOVE intraday open -> FLAT (no bearish tailwind).
+    assert _resolve_index_state({"ltp": 25340.0, "previous_close": 25390.65, "open": 25330.0}) == "FLAT"
+    # True GREEN / RED agree with both previous close (beyond deadband) and intraday open.
+    assert _resolve_index_state({"ltp": 25420.0, "previous_close": 25390.65, "open": 25401.30}) == "GREEN"
+    assert _resolve_index_state({"ltp": 25330.0, "previous_close": 25390.65, "open": 25401.30}) == "RED"
+
+
+@pytest.mark.asyncio
+async def test_min_stop_pct_uses_trigger_level_and_ignores_price_chase(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    db = Database(tmp_path / "intra_min_stop_chase.db")
+    await db.initialize()
+    repo = ScannerRepository(db)
+    trading_day = date(2026, 12, 21)
+    settings = _settings(INTRADAY_MIN_STOP_PCT="0.5", INTRADAY_MAX_CHASE_R="0.3")
+    scanner = IntradayScanner(settings, repo, PortfolioRiskManager(repo, settings, trading_day_provider=lambda: trading_day))
+    bull_idx = {"ltp": 24100.0, "open": 24000.0, "previous_close": 24000.0}
+    bull_sec = {"ltp": 52200.0, "open": 52000.0, "previous_close": 52000.0}
+    bull_fut = {"ltp": 1005.0, "previous_close": 1000.0, "oi": 105000, "previous_oi": 100000}
+    bear_idx = {"ltp": 23900.0, "open": 24000.0, "previous_close": 24000.0}
+    bear_sec = {"ltp": 51800.0, "open": 52000.0, "previous_close": 52000.0}
+    bear_fut = {"ltp": 995.0, "previous_close": 1000.0, "oi": 105000, "previous_oi": 100000}
+    t0934 = datetime(2026, 12, 21, 9, 34, tzinfo=IST)
+    t0925 = datetime(2026, 12, 21, 9, 25, tzinfo=IST)
+    try:
+        # 1. Bullish exact prompt example: trigger_entry=1000.05, stop=995.30 (0.475% < 0.5%), chased entry=1001.25 (0.594%).
+        inst_b_tight = Instrument("NSE_EQ|BTIGHT", "NSE_EQ", "EQ", "NSE", "BTIGHT", "BTIGHT", lot_size=1, tick_size=0.05, sector="IT")
+        b_tight_bar = Candle(inst_b_tight.instrument_key, t0934, "1m", 1000.0, 1001.3, 999.8, 1001.25, 500, vwap=996.0)
+        b_tight_low = Candle(inst_b_tight.instrument_key, t0925, "1m", 996.0, 996.5, 995.35, 996.0, 300)
+        b_bl = {"orh": 999.0, "orl": 990.0, "pdh": 1000.0, "pdl": 989.0, "cumulative_volume": 6000.0, "tod_rvol_baseline_volume": 3000.0}
+        skips_bt: list[str] = []
+        with caplog.at_level(logging.INFO, logger="scanners.intraday"):
+            assert (
+                await scanner.evaluate_completed_candle(
+                    inst_b_tight, b_tight_bar, b_bl, bull_idx, bull_sec, bull_fut,
+                    recent_1m_bars=[b_tight_low, b_tight_bar], current_price=1001.25, on_skip=skips_bt.append,
+                )
+                is None
+            )
+        assert skips_bt == ["stop_too_tight"]
+        assert any("0.475%" in r.getMessage() for r in caplog.records)
+
+        # 2. Bullish wide structural stop passes even when chased; alert metadata uses entry_price risk.
+        inst_b_ok = Instrument("NSE_EQ|BOK", "NSE_EQ", "EQ", "NSE", "BOK", "BOK", lot_size=1, tick_size=0.05, sector="IT")
+        b_ok_bar = Candle(inst_b_ok.instrument_key, t0934, "1m", 1000.0, 1001.3, 999.8, 1001.25, 500, vwap=996.0)
+        b_ok_low = Candle(inst_b_ok.instrument_key, t0925, "1m", 996.0, 996.5, 995.00, 996.0, 300)
+        sig_b_ok = await scanner.evaluate_completed_candle(
+            inst_b_ok, b_ok_bar, b_bl, bull_idx, bull_sec, bull_fut,
+            recent_1m_bars=[b_ok_low, b_ok_bar], current_price=1001.25,
+        )
+        assert sig_b_ok is not None
+        assert sig_b_ok.entry_price == pytest.approx(1001.25)
+        assert sig_b_ok.stop_loss == pytest.approx(994.95)
+        assert sig_b_ok.metadata["stop_distance_pct"] == pytest.approx(round((1001.25 - 994.95) / 1001.25 * 100, 2))
+
+        # 3. Bearish mirror: trigger_entry=1000.00, stop=1004.75 (0.475% < 0.5%), chased entry=998.80 (0.596%).
+        inst_s_tight = Instrument("NSE_EQ|STIGHT", "NSE_EQ", "EQ", "NSE", "STIGHT", "STIGHT", lot_size=1, tick_size=0.05, sector="IT")
+        s_tight_bar = Candle(inst_s_tight.instrument_key, t0934, "1m", 1000.0, 1000.2, 998.7, 998.80, 500, vwap=1004.0)
+        s_tight_high = Candle(inst_s_tight.instrument_key, t0925, "1m", 1004.0, 1004.70, 1003.5, 1004.0, 300)
+        s_bl = {"orh": 1010.0, "orl": 1001.0, "pdh": 1011.0, "pdl": 1000.05, "cumulative_volume": 6000.0, "tod_rvol_baseline_volume": 3000.0}
+        skips_st: list[str] = []
+        assert (
+            await scanner.evaluate_completed_candle(
+                inst_s_tight, s_tight_bar, s_bl, bear_idx, bear_sec, bear_fut,
+                recent_1m_bars=[s_tight_high, s_tight_bar], current_price=998.80, on_skip=skips_st.append,
+            )
+            is None
+        )
+        assert skips_st == ["stop_too_tight"]
+
+        # 4. Bearish wide structural stop passes even when chased.
+        inst_s_ok = Instrument("NSE_EQ|SOK", "NSE_EQ", "EQ", "NSE", "SOK", "SOK", lot_size=1, tick_size=0.05, sector="IT")
+        s_ok_bar = Candle(inst_s_ok.instrument_key, t0934, "1m", 1000.0, 1000.2, 998.7, 998.80, 500, vwap=1004.0)
+        s_ok_high = Candle(inst_s_ok.instrument_key, t0925, "1m", 1004.0, 1005.00, 1003.5, 1004.0, 300)
+        sig_s_ok = await scanner.evaluate_completed_candle(
+            inst_s_ok, s_ok_bar, s_bl, bear_idx, bear_sec, bear_fut,
+            recent_1m_bars=[s_ok_high, s_ok_bar], current_price=998.80,
+        )
+        assert sig_s_ok is not None
+        assert sig_s_ok.entry_price == pytest.approx(998.80)
+        assert sig_s_ok.stop_loss == pytest.approx(1005.05)
+        assert sig_s_ok.metadata["stop_distance_pct"] == pytest.approx(round((1005.05 - 998.80) / 998.80 * 100, 2))
+
+        cands = {c["symbol"]: c for c in await repo.get_intraday_candidates(start_day=trading_day, end_day=trading_day)}
+        assert cands["BTIGHT"]["features"]["trigger_stop_distance_pct"] == pytest.approx(0.475, abs=0.001)
+        assert cands["BTIGHT"]["features"]["stop_distance_pct"] == pytest.approx(0.5943, abs=0.001)
+        assert cands["BTIGHT"]["gates"]["MIN_STOP_PCT"]["passed"] is False
+        assert "0.475%" in cands["BTIGHT"]["gates"]["MIN_STOP_PCT"]["reason"]
+        assert cands["STIGHT"]["features"]["trigger_stop_distance_pct"] == pytest.approx(0.475, abs=0.001)
+        assert cands["STIGHT"]["features"]["stop_distance_pct"] == pytest.approx(0.5957, abs=0.001)
+        assert cands["STIGHT"]["gates"]["MIN_STOP_PCT"]["passed"] is False
+        assert "0.475%" in cands["STIGHT"]["gates"]["MIN_STOP_PCT"]["reason"]
+        assert cands["BOK"]["features"]["trigger_stop_distance_pct"] >= 0.5
+        assert cands["SOK"]["features"]["trigger_stop_distance_pct"] >= 0.5
+    finally:
+        await db.close()

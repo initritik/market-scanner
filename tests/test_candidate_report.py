@@ -40,7 +40,14 @@ def test_candidate_report_matches_live_grading_and_compares_gates() -> None:
         "target_1": 104.0,
         "suggested_qty": 100,
         "sector": "Nifty IT",
-        "gates": {"MOCK_GATE": {"passed": True, "value": 1.0, "reason": "ok"}},
+        "gates": {
+            "SCORE_THRESHOLD": {"passed": True, "value": 5, "reason": "ok"},
+            "ORB_BREAKOUT": {"passed": True, "value": 1, "reason": "ok"},
+            "FRESH_BREAKOUT": {"passed": True, "value": 1.0, "reason": "ok"},
+            "MIN_STOP_PCT": {"passed": True, "value": 2.0, "reason": "ok"},
+            "CHASE_LIMIT": {"passed": True, "value": 0.05, "reason": "ok"},
+            "MOCK_GATE": {"passed": True, "value": 1.0, "reason": "ok"},
+        },
         "alerted": True,
         "skip_reason": None,
     }
@@ -59,7 +66,14 @@ def test_candidate_report_matches_live_grading_and_compares_gates() -> None:
         "target_1": 104.0,
         "suggested_qty": 100,
         "sector": "Nifty Bank",
-        "gates": {"MOCK_GATE": {"passed": False, "value": 0.1, "reason": "fail"}},
+        "gates": {
+            "SCORE_THRESHOLD": {"passed": True, "value": 4, "reason": "ok"},
+            "ORB_BREAKOUT": {"passed": True, "value": 1, "reason": "ok"},
+            "FRESH_BREAKOUT": {"passed": True, "value": 1.0, "reason": "ok"},
+            "MIN_STOP_PCT": {"passed": True, "value": 2.0, "reason": "ok"},
+            "CHASE_LIMIT": {"passed": True, "value": 0.05, "reason": "ok"},
+            "MOCK_GATE": {"passed": False, "value": 0.1, "reason": "fail"},
+        },
         "alerted": False,
         "skip_reason": "mock_fail",
     }
@@ -105,14 +119,26 @@ def test_candidate_report_matches_live_grading_and_compares_gates() -> None:
     live_res = grade_intraday_signal_bars(live_sig, bars["NSE_EQ|WINCO"], settings)
     assert live_res is not None
     _, live_details = live_res
-    assert report["by_gate"]["MOCK_GATE"]["passed"]["expectancy_net_r"] == pytest.approx(live_details["net_r"])
-    assert report["by_gate"]["MOCK_GATE"]["failed"]["expectancy_net_r"] < 0
-    assert report["by_gate"]["MOCK_GATE"]["delta_net_r"] > 2.5
+    mock_g = report["by_gate"]["MOCK_GATE"]
+    assert mock_g["setups_kept"] == 1
+    assert mock_g["setups_removed"] == 1
+    assert mock_g["triggered"] == 1
+    assert mock_g["expectancy_net_r"] == pytest.approx(live_details["net_r"])
+    assert mock_g["total_net_r"] == pytest.approx(live_details["net_r"])
+    assert mock_g["expectancy_ci_95"] is None  # single trade -> no CI
+    assert mock_g["delta_net_r"] is not None and mock_g["delta_net_r"] > 0
+    assert mock_g["removal_delta_net_r"] == pytest.approx(mock_g["delta_net_r"])
+    assert mock_g["timing_delta_net_r"] == pytest.approx(0.0)
+    assert mock_g["sample_too_small"] is True
+    assert "do not act" in mock_g["recommendation"]
+    assert report["caps_simulated"] is False
 
     text = format_candidate_report(report)
     assert "SAMPLE TOO SMALL" in text
+    assert "Daily and sector signal caps are not simulated" in text
     assert "MOCK_GATE:" in text
-    assert "PASS[" in text and "FAIL[" in text
+    assert "kept=1 removed=1 delayed=0" in text
+    assert "split: removal=" in text and "timing=" in text
 
 
 def test_candidate_report_groups_one_setup_per_day_symbol_direction() -> None:
@@ -179,10 +205,10 @@ def test_candidate_report_groups_one_setup_per_day_symbol_direction() -> None:
             Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
         ],
         "NSE_EQ|BETA": [
-            # 09:35 triggers and hits SL (b-1 loses).
-            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
-            # 09:36+ hits target (so if b-2 were wrongly picked, BETA would win).
-            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+            # 09:36 (first full bar after b-1 at 09:35:03) triggers and hits SL (b-1 loses).
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:37+ hits target (so if b-2 at 09:36 were wrongly picked, BETA would win).
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
         ],
     }
 
@@ -282,18 +308,23 @@ def test_candidate_report_simulates_confirm_5m_enforce_mode() -> None:
 
     bars = {
         "NSE_EQ|ALPHA": [
-            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 31, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
-            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
-            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
+            # 09:32 (first full bar after a1 at 09:31:03) hits SL -> normal entry loses.
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 32, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:37+ (first full bar after a3 at 09:36:03) hits target -> simulated entry wins.
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
+            Candle("NSE_EQ|ALPHA", datetime(2026, 12, 21, 9, 38, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
         ],
         "NSE_EQ|BETA": [
-            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 31, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
-            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 41, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:32 (first full bar after b1 at 09:31:03) wins.
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 32, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+            Candle("NSE_EQ|BETA", datetime(2026, 12, 21, 9, 42, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
         ],
         "NSE_EQ|GAMMA": [
-            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 35, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
-            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
-            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
+            # 09:36 (after g1 at 09:35:03) hits SL if g1 were wrongly picked.
+            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:37+ (after g2 at 09:36:03) hits target -> g2 wins.
+            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 37, tzinfo=IST), "1m", 100.0, 100.5, 99.5, 100.2, 1000),
+            Candle("NSE_EQ|GAMMA", datetime(2026, 12, 21, 9, 38, tzinfo=IST), "1m", 100.5, 104.5, 100.0, 104.2, 1000),
         ],
     }
 
@@ -330,3 +361,106 @@ def test_candidate_report_simulates_confirm_5m_enforce_mode() -> None:
     assert "alertable_matched=1/2" in text
     assert "rejected=1" in text
     assert "Simulation-only (not normally alertable): setups=1" in text
+
+
+@pytest.mark.asyncio
+async def test_candidate_report_excludes_non_alertable_and_simulates_delayed_gate_pass(tmp_path: Path) -> None:
+    from pathlib import Path as _Path
+
+    from storage.db import Database
+    from storage.repositories import ScannerRepository
+    from tools.candidate_report import load_candidates_readonly
+
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "INTRADAY_SLIPPAGE_BPS_PER_SIDE": "0.0",
+        }
+    )
+    day = date(2026, 12, 21)
+
+    def _row(cid: str, sym: str, minute: int, *, core_ok: bool, mock_ok: bool) -> dict[str, Any]:
+        return {
+            "id": cid,
+            "timestamp": datetime(2026, 12, 21, 9, minute, tzinfo=IST),
+            "signal_candle_time": datetime(2026, 12, 21, 9, minute - 1, tzinfo=IST),
+            "trading_day": day,
+            "symbol": sym,
+            "instrument_key": f"NSE_EQ|{sym}",
+            "direction": Direction.BULLISH,
+            "score": 5 if core_ok else 3,
+            "entry_price": 100.0,
+            "trigger_level": 99.95,
+            "stop_loss": 98.0,
+            "target_1": 104.0,
+            "suggested_qty": 100,
+            "sector": "Nifty IT",
+            "gates": {
+                "SCORE_THRESHOLD": {"passed": core_ok, "value": 5 if core_ok else 3, "reason": "ok"},
+                "ORB_BREAKOUT": {"passed": True, "value": 1, "reason": "ok"},
+                "FRESH_BREAKOUT": {"passed": True, "value": 1.0, "reason": "ok"},
+                "MIN_STOP_PCT": {"passed": True, "value": 2.0, "reason": "ok"},
+                "CHASE_LIMIT": {"passed": True, "value": 0.05, "reason": "ok"},
+                "MOCK_GATE": {"passed": mock_ok, "value": 1.0 if mock_ok else 0.0, "reason": "ok" if mock_ok else "fail"},
+            },
+            "alerted": False,
+            "skip_reason": None if core_ok else "below_threshold",
+        }
+
+    # Non-alertable setup (never passes SCORE_THRESHOLD) must be excluded from baseline and by_gate.
+    non_alert = _row("na-1", "NOALERT", 35, core_ok=False, mock_ok=True)
+    # Alertable setup: fails MOCK_GATE at minute 35 (normal entry loses at 09:36), passes at minute 37 (wins at 09:38).
+    late_1 = _row("lt-1", "LATEPASS", 35, core_ok=True, mock_ok=False)
+    late_2 = _row("lt-2", "LATEPASS", 36, core_ok=True, mock_ok=False)
+    late_3 = _row("lt-3", "LATEPASS", 37, core_ok=True, mock_ok=True)
+
+    bars = {
+        "NSE_EQ|NOALERT": [
+            Candle("NSE_EQ|NOALERT", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+        ],
+        "NSE_EQ|LATEPASS": [
+            # 09:36 (after lt-1 at 09:35:03): hits SL -> normal baseline loses.
+            Candle("NSE_EQ|LATEPASS", datetime(2026, 12, 21, 9, 36, tzinfo=IST), "1m", 100.0, 100.2, 97.5, 98.0, 1000),
+            # 09:38 (after lt-3 at 09:37:03): hits target -> enforce simulation wins.
+            Candle("NSE_EQ|LATEPASS", datetime(2026, 12, 21, 9, 38, tzinfo=IST), "1m", 100.0, 104.5, 99.5, 104.2, 1000),
+        ],
+    }
+
+    report = evaluate_candidates_report(
+        settings=settings,
+        candidates=[non_alert, late_1, late_2, late_3],
+        intraday_1m_by_key=bars,
+        alert_delay_seconds=3.0,
+    )
+    assert report["alertable_setups"] == 1
+    assert report["alertable_baseline"]["losses"] == 1
+    assert report["alertable_baseline"]["wins"] == 0
+
+    mg = report["by_gate"]["MOCK_GATE"]
+    assert mg["setups_kept"] == 1
+    assert mg["setups_removed"] == 0
+    assert mg["delayed_setups"] == 1
+    assert mg["simulated"]["wins"] == 1
+    assert mg["simulated"]["losses"] == 0
+    assert mg["matched_normal"]["losses"] == 1
+    assert mg["removal_delta_net_r"] == pytest.approx(0.0)
+    assert mg["timing_delta_net_r"] is not None and mg["timing_delta_net_r"] > 2.5
+    assert mg["delta_net_r"] == pytest.approx(mg["timing_delta_net_r"])
+
+    # Verify read-only loader reads candidates without altering the SQLite database file.
+    db_file: _Path = tmp_path / "ro_candidates.db"
+    db = Database(db_file)
+    await db.initialize()
+    try:
+        repo = ScannerRepository(db)
+        assert await repo.record_intraday_candidate({**late_3, "features": {}, "signal_id": None}) is True
+    finally:
+        await db.close()
+    stat_before = (db_file.stat().st_size, db_file.stat().st_mtime_ns)
+    loaded = load_candidates_readonly(db_file, start_day=day, end_day=day)
+    stat_after = (db_file.stat().st_size, db_file.stat().st_mtime_ns)
+    assert len(loaded) == 1 and loaded[0]["symbol"] == "LATEPASS"
+    assert stat_after == stat_before

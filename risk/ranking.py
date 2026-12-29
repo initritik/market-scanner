@@ -111,14 +111,46 @@ def compute_historical_score_stats(
     }
 
 
+def _parse_iso_aware(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    candidate = raw.strip()
+    if candidate.endswith(("Z", "z")):
+        candidate = f"{candidate[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed
+
+
+def _is_entry_expired(signal: Signal, now_dt: datetime | None, settings: Settings) -> bool:
+    if now_dt is None or signal.status == SignalStatus.TAKEN:
+        return False
+    valid_until = _parse_iso_aware(signal.metadata.get("valid_until"))
+    if valid_until is None:
+        base_dt = signal.alert_sent_at or signal.timestamp
+        raw_mins = _finite_float(signal.metadata.get("entry_valid_minutes"))
+        mins = int(raw_mins) if (raw_mins is not None and raw_mins > 0) else settings.intraday_entry_valid_minutes
+        from datetime import timedelta
+        valid_until = base_dt + timedelta(minutes=mins)
+    return now_dt > valid_until
+
+
 def _evaluate_candidate(
     signal: Signal,
     live_price: float | None,
     settings: Settings,
+    *,
+    now_dt: datetime | None = None,
 ) -> dict[str, Any] | None:
     if signal.section != Section.INTRADAY:
         return None
     if signal.status in _EXCLUDED_STATUSES:
+        return None
+    if _is_entry_expired(signal, now_dt, settings):
         return None
     if signal.stop_loss is None or signal.target_1 is None or signal.suggested_qty <= 0:
         return None
@@ -187,6 +219,7 @@ def _evaluate_candidate(
     score_bucket = _score_bucket_label(signal.score)
     gates = signal.metadata.get("gates")
     gates_passed = 0
+    gates_passed_rank = 0
     gates_total = 0
     rs_raw: float | None = None
     if isinstance(gates, dict):
@@ -196,6 +229,8 @@ def _evaluate_candidate(
             gates_total += 1
             if info.get("passed") is True:
                 gates_passed += 1
+                if info.get("mode") != "shadow":
+                    gates_passed_rank += 1
         rs_entry = gates.get("RELATIVE_STRENGTH")
         if isinstance(rs_entry, dict):
             rs_raw = _finite_float(rs_entry.get("value"))
@@ -224,6 +259,7 @@ def _evaluate_candidate(
         "score": signal.score,
         "score_bucket": score_bucket,
         "gates_passed": gates_passed,
+        "gates_passed_rank": gates_passed_rank,
         "gates_total": gates_total,
         "rvol": rvol,
         "relative_strength": rs_raw,
@@ -240,26 +276,29 @@ def rank_top_opportunities(
     settings: Settings,
     price_provider: Callable[[str], float | None] | None = None,
     historical_stats: dict[str, Any] | None = None,
+    now_dt: datetime | None = None,
     limit: int = 3,
 ) -> list[dict[str, Any]]:
     """Filter still-valid intraday signals and return up to ``limit`` ranked entries.
 
-    Sort order: ``abs(score)`` (desc), gates passed (desc), RVOL (desc),
-    relative strength aligned to direction (desc).
+    Excludes signals past ``valid_until`` (unless ``TAKEN``) when ``now_dt`` is given.
+    Sort order: ``abs(score)`` (desc), enforced/active gates passed (desc), RVOL (desc),
+    relative strength aligned to direction (desc), then all gates passed (desc).
     """
     candidates: list[dict[str, Any]] = []
     for sig in signals:
         live_price = price_provider(sig.instrument_key) if price_provider is not None else None
-        item = _evaluate_candidate(sig, live_price, settings)
+        item = _evaluate_candidate(sig, live_price, settings, now_dt=now_dt)
         if item is not None:
             candidates.append(item)
 
     candidates.sort(
         key=lambda item: (
             abs(float(item["score"])),
-            int(item["gates_passed"]),
+            int(item["gates_passed_rank"]),
             item["rvol"] if item["rvol"] is not None else -1.0,
             item["relative_strength_rank"],
+            int(item["gates_passed"]),
         ),
         reverse=True,
     )
@@ -325,6 +364,7 @@ async def build_top_opportunities_report(
         settings=settings,
         price_provider=price_provider,
         historical_stats=hist_stats,
+        now_dt=now_dt,
         limit=limit,
     )
     return {

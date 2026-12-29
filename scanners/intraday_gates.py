@@ -69,39 +69,52 @@ def _pct_change(current: Decimal, reference: Decimal) -> Decimal:
     return ((current - reference) / reference) * _HUNDRED
 
 
+def load_event_blocklist_with_status(path: Path, trading_day: date) -> tuple[frozenset[str] | None, str]:
+    """Load blocked NSE symbols for ``trading_day`` and report load status.
+
+    Status is one of: ``"ok"``, ``"missing_date"``, ``"missing_file"``, or ``"invalid"``.
+    A missing date key returns ``(None, "missing_date")`` so EVENT_BLOCK evaluates as
+    unknown (``N/A``); an explicit empty list ``[]`` returns ``(frozenset(), "ok")``.
+    """
+    try:
+        if not path.is_file():
+            return None, "missing_file"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None, "invalid"
+
+    if not isinstance(raw, dict):
+        return None, "invalid"
+    events_map = raw.get("events") if "events" in raw else raw
+    if not isinstance(events_map, dict):
+        return None, "invalid"
+
+    day_key = trading_day.isoformat()
+    if day_key not in events_map:
+        return None, "missing_date"
+    day_entries = events_map[day_key]
+    if not isinstance(day_entries, list):
+        return None, "invalid"
+    symbols: set[str] = set()
+    for item in day_entries:
+        if not isinstance(item, str):
+            return None, "invalid"
+        cleaned = item.strip().upper()
+        if cleaned:
+            symbols.add(cleaned)
+    return frozenset(symbols), "ok"
+
+
 def load_event_blocklist(path: Path, trading_day: date) -> frozenset[str] | None:
     """Load blocked NSE symbols for ``trading_day`` from JSON.
 
     Accepts either ``{"events": {"YYYY-MM-DD": ["SYM", ...]}}`` or flat
     ``{"YYYY-MM-DD": ["SYM", ...]}``. Returns ``None`` if the file is missing,
-    unreadable, or malformed so callers can distinguish missing data from an empty list.
+    unreadable, malformed, or omits ``trading_day`` so callers can distinguish
+    unknown status from an explicitly checked empty list (``[]``).
     """
-    try:
-        if not path.is_file():
-            return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        return None
-
-    if not isinstance(raw, dict):
-        return None
-    events_map = raw.get("events") if "events" in raw else raw
-    if not isinstance(events_map, dict):
-        return None
-
-    day_entries = events_map.get(trading_day.isoformat())
-    if day_entries is None:
-        return frozenset()
-    if not isinstance(day_entries, list):
-        return None
-    symbols: set[str] = set()
-    for item in day_entries:
-        if not isinstance(item, str):
-            return None
-        cleaned = item.strip().upper()
-        if cleaned:
-            symbols.add(cleaned)
-    return frozenset(symbols)
+    symbols, _ = load_event_blocklist_with_status(path, trading_day)
+    return symbols
 
 
 def check_market_trend(
@@ -235,26 +248,32 @@ def check_stop_atr(
     stop_loss: float | None,
     atr14: float | None,
     *,
+    trigger_entry_price: float | None = None,
     min_atr_multiple: float = 0.15,
     max_atr_multiple: float = 0.60,
 ) -> GateResult:
-    """Both sides: min_atr_multiple * ATR14 <= abs(entry - stop) <= max_atr_multiple * ATR14."""
+    """Test min_atr_multiple against trigger-level risk and max_atr_multiple against actual entry risk."""
     entry = _pos_dec(entry_price)
     stop = _pos_dec(stop_loss)
     atr = _pos_dec(atr14)
     if None in (entry, stop, atr):
         return None, None, "missing_stop_or_atr"
     assert entry is not None and stop is not None and atr is not None
+    trigger_entry = _pos_dec(trigger_entry_price) if trigger_entry_price is not None else entry
+    if trigger_entry is None:
+        return None, None, "missing_stop_or_atr"
 
-    stop_atr = abs(entry - stop) / atr
+    trigger_stop_atr = abs(trigger_entry - stop) / atr
+    entry_stop_atr = abs(entry - stop) / atr
     min_dec = Decimal(str(min_atr_multiple))
     max_dec = Decimal(str(max_atr_multiple))
-    value = round(float(stop_atr), 4)
-    if stop_atr < min_dec:
-        return False, value, f"stop_{value:.2f}atr_below_{min_atr_multiple:.2f}atr"
-    if stop_atr > max_dec:
-        return False, value, f"stop_{value:.2f}atr_above_{max_atr_multiple:.2f}atr"
-    return True, value, "ok"
+    trigger_value = round(float(trigger_stop_atr), 4)
+    entry_value = round(float(entry_stop_atr), 4)
+    if trigger_stop_atr < min_dec:
+        return False, trigger_value, f"trigger_stop_{trigger_value:.2f}atr_below_{min_atr_multiple:.2f}atr"
+    if entry_stop_atr > max_dec:
+        return False, entry_value, f"stop_{entry_value:.2f}atr_above_{max_atr_multiple:.2f}atr"
+    return True, entry_value, "ok"
 
 
 def check_atr_room(
@@ -532,6 +551,7 @@ def evaluate_quality_gates(
     entry_price: float | None,
     stop_loss: float | None,
     target_price: float | None,
+    trigger_entry_price: float | None = None,
     orh: float | None,
     orl: float | None,
     pdh: float | None,
@@ -604,6 +624,7 @@ def evaluate_quality_gates(
             entry_price,
             stop_loss,
             atr14,
+            trigger_entry_price=trigger_entry_price,
             min_atr_multiple=settings.intraday_stop_min_atr,
             max_atr_multiple=settings.intraday_stop_max_atr,
         ),

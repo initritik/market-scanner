@@ -524,9 +524,9 @@ async def test_replay_spread_enforce_never_rejects_and_event_blocklist_applies_p
     prev_day1 = date(2026, 12, 14)  # Monday — non-breakout baseline before day1
     day1 = date(2026, 12, 15)       # Tuesday — blocked by event_blocklist.json
     prev_day2 = date(2026, 12, 21)  # Monday — non-breakout baseline before day2
-    day2 = date(2026, 12, 22)       # Tuesday — allowed
+    day2 = date(2026, 12, 22)       # Tuesday — explicitly checked empty (allowed)
     blocklist_path.write_text(
-        json.dumps({"events": {day1.isoformat(): ["HDFCBANK"]}}),
+        json.dumps({"events": {day1.isoformat(): ["HDFCBANK"], day2.isoformat(): []}}),
         encoding="utf-8",
     )
 
@@ -617,5 +617,77 @@ async def test_replay_spread_enforce_never_rejects_and_event_blocklist_applies_p
             c["skip_reason"] == "gate_event_block" and c["gates"]["EVENT_BLOCK"]["passed"] is False
             for c in day1_cands
         )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_missing_event_blocklist_date_returns_na_and_warns_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    import logging
+
+    live_db = tmp_path / "live_unused_ev2.db"
+    replay_db = tmp_path / "replay_ev2.db"
+    blocklist_path = tmp_path / "event_blocklist_missing.json"
+    prev_day = date(2026, 12, 21)
+    day_missing = date(2026, 12, 22)
+    blocklist_path.write_text(json.dumps({"events": {}}), encoding="utf-8")
+
+    settings = load_settings(
+        {
+            "UPSTOX_ACCESS_TOKEN": "tok",
+            "UPSTOX_TOKEN_EXPIRES_AT": "2027-01-15T03:30:00+05:30",
+            "TELEGRAM_BOT_TOKEN": "123456:ABCDEFGHijklmnopqrstuvwxyz12345",
+            "TELEGRAM_CHAT_ID": "999999",
+            "DATABASE_PATH": str(live_db),
+            "INTRADAY_RVOL_LOOKBACK_SESSIONS": "1",
+            "INTRADAY_MIN_STOP_PCT": "0.5",
+            "INTRADAY_MAX_CHASE_R": "0.3",
+            "INTRADAY_GATE_EVENT_BLOCK": "shadow",
+            "EVENT_BLOCKLIST_PATH": str(blocklist_path),
+        }
+    )
+
+    nifty = Instrument("NSE_INDEX|Nifty 50", "NSE_INDEX", "INDEX", "NSE", "Nifty 50", "Nifty 50")
+    bank = Instrument("NSE_INDEX|Nifty Bank", "NSE_INDEX", "INDEX", "NSE", "Nifty Bank", "Nifty Bank")
+    eq = Instrument(
+        "NSE_EQ|HDFCBANK", "NSE_EQ", "EQ", "NSE", "HDFCBANK", "HDFCBANK",
+        lot_size=1, tick_size=0.05, sector="Nifty Bank", sector_index_key=bank.instrument_key,
+    )
+    daily_by_key = {
+        nifty.instrument_key: [_bar_1d(nifty.instrument_key, prev_day, 24050.0, 23950.0, 24000.0)],
+        bank.instrument_key: [_bar_1d(bank.instrument_key, prev_day, 52050.0, 51950.0, 52000.0)],
+        eq.instrument_key: [_bar_1d(eq.instrument_key, prev_day, 105.0, 99.0, 102.0)],
+    }
+    n_p, b_p, e_p = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, prev_day, breakout=False)
+    n_d, b_d, e_d = _build_session_bars(nifty.instrument_key, bank.instrument_key, eq.instrument_key, day_missing, breakout=True)
+
+    with caplog.at_level(logging.WARNING, logger="tools.replay"):
+        await replay_days(
+            settings=settings,
+            replay_db_path=replay_db,
+            instruments=[nifty, bank, eq],
+            trading_days=[day_missing],
+            daily_bars_by_key=daily_by_key,
+            intraday_1m_by_key={
+                nifty.instrument_key: [*n_p, *n_d],
+                bank.instrument_key: [*b_p, *b_d],
+                eq.instrument_key: [*e_p, *e_d],
+            },
+            benchmark_key=nifty.instrument_key,
+        )
+
+    warnings = [r for r in caplog.records if "has no entry for 2026-12-22" in r.getMessage()]
+    assert len(warnings) == 1
+
+    db = Database(replay_db)
+    await db.initialize()
+    try:
+        repo = ScannerRepository(db)
+        sigs = await repo.get_signals(day_missing, section=Section.INTRADAY.value)
+        assert len(sigs) == 1
+        assert sigs[0].metadata["gates"]["EVENT_BLOCK"]["passed"] is None
     finally:
         await db.close()

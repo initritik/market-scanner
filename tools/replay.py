@@ -36,7 +36,7 @@ from jobs.premarket import (
 )
 from risk.portfolio import PortfolioRiskManager
 from scanners.intraday import IntradayScanner
-from scanners.intraday_gates import load_event_blocklist
+from scanners.intraday_gates import load_event_blocklist_with_status
 from storage.db import Database
 from storage.repositories import ScannerRepository
 from upstox.candles import get_daily_candles, get_intraday_candles
@@ -223,10 +223,27 @@ async def replay_days(
             fut_unavailable += 1
             fut_unavailable_by_reason[reason] = fut_unavailable_by_reason.get(reason, 0) + 1
 
+        warned_missing_event_days: set[date] = set()
         for day in sorted(d for d in trading_days if is_weekday(d)):
             risk_mgr = PortfolioRiskManager(repo, replay_settings, trading_day_provider=lambda d=day: d)
             scanner = IntradayScanner(replay_settings, repo, risk_mgr, feed_is_safe=lambda: True)
-            day_event_blocked = load_event_blocklist(replay_settings.event_blocklist_path, day)
+            day_event_blocked, bl_status = load_event_blocklist_with_status(
+                replay_settings.event_blocklist_path, day
+            )
+            if (
+                bl_status == "missing_date"
+                and replay_settings.intraday_gate_event_block != "off"
+                and day not in warned_missing_event_days
+            ):
+                warned_missing_event_days.add(day)
+                logger.warning(
+                    "Event blocklist %s has no entry for %s (EVENT_BLOCK=%s); treating as unknown (N/A). "
+                    "Add '%s': [] if checked with no events; in enforce mode a missing date rejects every signal.",
+                    replay_settings.event_blocklist_path,
+                    day.isoformat(),
+                    replay_settings.intraday_gate_event_block,
+                    day.isoformat(),
+                )
 
             # 1. Baselines strictly from days < D (zero look-ahead).
             prev_daily_by_key: dict[str, list[Candle]] = {

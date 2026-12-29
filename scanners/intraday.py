@@ -70,23 +70,39 @@ def _finite_float(value: Any) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
-def _resolve_index_state(state: dict[str, Any] | None) -> str:
-    """Classify an index/sector state dict as ``GREEN``, ``RED``, or ``FLAT``."""
+_INDEX_FLAT_DEADBAND_PCT = 0.02
+
+
+def _resolve_index_state(
+    state: dict[str, Any] | None,
+    *,
+    deadband_pct: float = _INDEX_FLAT_DEADBAND_PCT,
+) -> str:
+    """Classify an index/sector state dict as ``GREEN``, ``RED``, or ``FLAT``.
+
+    Applies a small deadband around previous close to prevent +/-0.01% whipsaws,
+    and requires ``ltp`` to agree with intraday ``open`` when ``open`` is available.
+    """
     if not isinstance(state, dict):
         return "UNKNOWN"
+    ltp = _positive_float(state.get("ltp"))
     change_pct = _finite_float(state.get("change_pct"))
     if change_pct is None:
-        ltp = _positive_float(state.get("ltp"))
         prev_close = _positive_float(state.get("previous_close"))
         if ltp is not None and prev_close is not None:
             change_pct = ((ltp - prev_close) / prev_close) * 100.0
     if change_pct is None:
         return "UNKNOWN"
+    if abs(change_pct) < deadband_pct:
+        return "FLAT"
+    day_open = _positive_float(state.get("open"))
     if change_pct > 0:
+        if day_open is not None and ltp is not None and ltp <= day_open:
+            return "FLAT"
         return "GREEN"
-    if change_pct < 0:
-        return "RED"
-    return "FLAT"
+    if day_open is not None and ltp is not None and ltp >= day_open:
+        return "FLAT"
+    return "RED"
 
 
 def _extract_opening_range(baseline: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -367,6 +383,7 @@ class IntradayScanner:
             stop_valid = trigger_level_entry > 0 and entry_price > 0 and stop_loss > trigger_level_entry and stop_loss > entry_price
 
         distance_from_entry_r: float | None = None
+        trigger_stop_distance_pct: float | None = None
         stop_distance_pct: float | None = None
         target_1: float | None = None
         target_distance_pct: float | None = None
@@ -375,7 +392,7 @@ class IntradayScanner:
         chase_ok = False
 
         if stop_valid:
-            # Keep the chase check measured from trigger_level_entry using |trigger_level_entry - stop|.
+            # Keep chase and minimum stop checks anchored to trigger_level_entry so price chase cannot widen a tight stop.
             trigger_risk_dec = abs(Decimal(str(trigger_level_entry)) - Decimal(str(stop_loss)))
             if cand_direction == Direction.BULLISH:
                 distance_from_entry_r = float((Decimal(str(live_price)) - Decimal(str(trigger_level_entry))) / trigger_risk_dec)
@@ -383,12 +400,16 @@ class IntradayScanner:
                 distance_from_entry_r = float((Decimal(str(trigger_level_entry)) - Decimal(str(live_price))) / trigger_risk_dec)
             chase_ok = distance_from_entry_r <= self._settings.intraday_max_chase_r
 
-            # Quantity, target, min target, charges and stop distance use the new entry_price.
+            trigger_stop_distance_pct = float(
+                (trigger_risk_dec / Decimal(str(trigger_level_entry))) * Decimal("100")
+            )
+            min_stop_ok = trigger_stop_distance_pct >= self._settings.intraday_min_stop_pct
+
+            # Quantity, target, min target, charges and alert stop distance use the actual entry_price.
             stop_distance_pct = float(
                 (abs(Decimal(str(entry_price)) - Decimal(str(stop_loss))) / Decimal(str(entry_price)))
                 * Decimal("100")
             )
-            min_stop_ok = stop_distance_pct >= self._settings.intraday_min_stop_pct
             target_1 = calculate_target(entry_price, stop_loss, 2.0, cand_direction)
             target_distance_pct = float(
                 (abs(Decimal(str(target_1)) - Decimal(str(entry_price))) / Decimal(str(entry_price)))
@@ -420,11 +441,15 @@ class IntradayScanner:
             },
             "MIN_STOP_PCT": {
                 "passed": min_stop_ok if stop_valid else False,
-                "value": round(stop_distance_pct, 4) if stop_distance_pct is not None else None,
+                "value": round(trigger_stop_distance_pct, 4) if trigger_stop_distance_pct is not None else None,
                 "reason": (
                     "stop_invalid"
                     if not stop_valid
-                    else ("ok" if min_stop_ok else f"stop {stop_distance_pct:.3f}% < {self._settings.intraday_min_stop_pct:.3f}%")
+                    else (
+                        "ok"
+                        if min_stop_ok
+                        else f"trigger_stop {trigger_stop_distance_pct:.3f}% < {self._settings.intraday_min_stop_pct:.3f}%"
+                    )
                 ),
             },
             "CHASE_LIMIT": {
@@ -455,6 +480,7 @@ class IntradayScanner:
             entry_price=entry_price if stop_valid else None,
             stop_loss=stop_loss if stop_valid else None,
             target_price=target_1,
+            trigger_entry_price=trigger_level_entry if stop_valid else None,
             orh=orh,
             orl=orl,
             pdh=pdh,
@@ -513,6 +539,9 @@ class IntradayScanner:
             "day_low": resolved_day_low,
             "day_high": resolved_day_high,
             "distance_from_entry_r": round(distance_from_entry_r, 4) if distance_from_entry_r is not None else None,
+            "trigger_stop_distance_pct": (
+                round(trigger_stop_distance_pct, 4) if trigger_stop_distance_pct is not None else None
+            ),
             "stop_distance_pct": round(stop_distance_pct, 4) if stop_distance_pct is not None else None,
             "target_distance_pct": round(target_distance_pct, 4) if target_distance_pct is not None else None,
             "stop_lookback_minutes": self._settings.intraday_stop_lookback_minutes,
@@ -625,19 +654,22 @@ class IntradayScanner:
             return None
 
         assert distance_from_entry_r is not None
+        assert trigger_stop_distance_pct is not None
         assert stop_distance_pct is not None
         assert target_1 is not None
         assert target_distance_pct is not None
 
         if not min_stop_ok:
             logger.info(
-                "Skipping intraday %s signal for %s: stop distance %.3f%% < min %.3f%% (entry=%.2f, stop=%.2f).",
+                "Skipping intraday %s signal for %s: trigger stop distance %.3f%% < min %.3f%% (trigger_entry=%.2f, entry=%.2f, stop=%.2f, entry_stop=%.3f%%).",
                 direction.value,
                 symbol_upper,
-                stop_distance_pct,
+                trigger_stop_distance_pct,
                 self._settings.intraday_min_stop_pct,
+                trigger_level_entry,
                 entry_price,
                 stop_loss,
+                stop_distance_pct,
             )
             await _log_candidate(alerted=False, skip_reason="stop_too_tight")
             if on_skip is not None:
@@ -816,21 +848,24 @@ class IntradayScanner:
             graded_outcome=None,
         )
 
-        # Atomically enforce duplicate alert_key, daily cap, and sector+direction cap.
+        # Atomically enforce duplicate alert_key, daily cap, pre-midday cap, and sector+direction cap.
         persisted, reject_reason = await self._repo.insert_intraday_signal_if_allowed(
             signal,
             max_per_day=self._settings.intraday_max_signals_per_day,
             max_per_sector_direction=self._settings.intraday_max_signals_per_sector_direction,
+            max_before_midday=self._settings.intraday_max_signals_before_midday,
+            midday_start=self._settings.midday_start,
         )
         if persisted is None:
             skip_code = reject_reason or "duplicate_alert"
-            if skip_code in ("daily_signal_cap", "sector_direction_cap"):
+            if skip_code in ("daily_signal_cap", "pre_midday_signal_cap", "sector_direction_cap"):
                 logger.info(
-                    "Skipping intraday %s signal for %s: %s reached (day_cap=%d, sector_dir_cap=%d).",
+                    "Skipping intraday %s signal for %s: %s reached (day_cap=%d, pre_midday_cap=%d, sector_dir_cap=%d).",
                     direction.value,
                     symbol_upper,
                     skip_code,
                     self._settings.intraday_max_signals_per_day,
+                    self._settings.intraday_max_signals_before_midday,
                     self._settings.intraday_max_signals_per_sector_direction,
                 )
             await _log_candidate(alerted=False, skip_reason=skip_code)

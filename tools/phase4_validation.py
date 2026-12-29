@@ -23,7 +23,7 @@ import zlib
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ from jobs.premarket import (
 )
 from risk.charges import charges_rates_from_settings
 from scanners.intraday import IntradayScanner
-from scanners.intraday_gates import GATE_NAMES, load_event_blocklist
+from scanners.intraday_gates import GATE_NAMES, load_event_blocklist_with_status
 from storage.db import Database
 from storage.repositories import ScannerRepository
 from tools.replay import (
@@ -90,7 +90,11 @@ class _FastInMemoryRepo:
         self._signals_by_day: dict[date, list[Signal]] = {}
         self._daily_counts: dict[date, int] = {}
         self._sector_dir_counts: dict[tuple[date, str, str], int] = {}
-        self.cap_rejections: dict[str, int] = {"daily_signal_cap": 0, "sector_direction_cap": 0}
+        self.cap_rejections: dict[str, int] = {
+            "daily_signal_cap": 0,
+            "pre_midday_signal_cap": 0,
+            "sector_direction_cap": 0,
+        }
 
     async def record_first_breakout(
         self, trading_day: date, instrument_key: str, direction: Direction | str, breakout_ts: datetime
@@ -125,6 +129,8 @@ class _FastInMemoryRepo:
         *,
         max_per_day: int | None = None,
         max_per_sector_direction: int | None = None,
+        max_before_midday: int | None = None,
+        midday_start: time | None = None,
     ) -> tuple[Signal | None, str | None]:
         alert_key = str(signal.metadata.get("alert_key") or f"{signal.trading_day}:{signal.section.value}:{signal.symbol}")
         if alert_key in self._alert_keys:
@@ -133,6 +139,19 @@ class _FastInMemoryRepo:
             if self._daily_counts.get(signal.trading_day, 0) >= max_per_day:
                 self.cap_rejections["daily_signal_cap"] += 1
                 return None, "daily_signal_cap"
+        if (
+            max_before_midday is not None
+            and max_before_midday > 0
+            and midday_start is not None
+            and to_ist(signal.timestamp).timetz().replace(tzinfo=None) < midday_start
+        ):
+            existing_day = self._signals_by_day.get(signal.trading_day, [])
+            pre_midday_count = sum(
+                1 for s in existing_day if to_ist(s.timestamp).timetz().replace(tzinfo=None) < midday_start
+            )
+            if pre_midday_count >= max_before_midday:
+                self.cap_rejections["pre_midday_signal_cap"] += 1
+                return None, "pre_midday_signal_cap"
         sector_norm = ScannerRepository._extract_signal_sector(signal.metadata)
         if max_per_sector_direction is not None and max_per_sector_direction > 0 and sector_norm is not None:
             sd_key = (signal.trading_day, signal.direction.value, sector_norm)
@@ -523,15 +542,31 @@ async def _run_single_config(
     alert_delay_seconds: float,
     train_days_set: frozenset[date],
     holdout_days_set: frozenset[date],
+    warned_missing_event_days: set[date] | None = None,
 ) -> dict[str, Any]:
     t0 = time_mod.monotonic()
     repo = _FastInMemoryRepo()
     scanner = IntradayScanner(settings, repo, _NoopRiskManager(), feed_is_safe=lambda: True)  # type: ignore[arg-type]
     charges_rates = charges_rates_from_settings(settings)
+    warned_days = warned_missing_event_days if warned_missing_event_days is not None else set()
 
     for stream in day_streams:
         day: date = stream["day"]
-        day_event_blocked = load_event_blocklist(settings.event_blocklist_path, day)
+        day_event_blocked, bl_status = load_event_blocklist_with_status(settings.event_blocklist_path, day)
+        if (
+            bl_status == "missing_date"
+            and settings.intraday_gate_event_block != "off"
+            and day not in warned_days
+        ):
+            warned_days.add(day)
+            logger.warning(
+                "Event blocklist %s has no entry for %s (EVENT_BLOCK=%s); treating as unknown (N/A). "
+                "Add '%s': [] if checked with no events; in enforce mode a missing date rejects every signal.",
+                settings.event_blocklist_path,
+                day.isoformat(),
+                settings.intraday_gate_event_block,
+                day.isoformat(),
+            )
         alerted_today: set[str] = set()
         for (
             alert_ts,
@@ -675,6 +710,7 @@ async def run_phase4_validation(
     futures_by_month = dict(sorted(fut_by_month.items()))
     months_without_futures = [m for m, info in futures_by_month.items() if info["available"] == 0]
 
+    warned_missing_event_days: set[date] = set()
     # 1. Baseline (all gates off, high caps).
     baseline_settings = _settings_with_gates(
         settings,
@@ -690,6 +726,7 @@ async def run_phase4_validation(
         alert_delay_seconds=alert_delay_seconds,
         train_days_set=train_set,
         holdout_days_set=holdout_set,
+        warned_missing_event_days=warned_missing_event_days,
     )
 
     # 2. Single-gate runs (each testable gate alone, high caps).
@@ -713,6 +750,7 @@ async def run_phase4_validation(
             alert_delay_seconds=alert_delay_seconds,
             train_days_set=train_set,
             holdout_days_set=holdout_set,
+            warned_missing_event_days=warned_missing_event_days,
         )
         tr_exp = res["train"]["expectancy_net_r"]
         ho_exp = res["holdout"]["expectancy_net_r"]
@@ -776,6 +814,7 @@ async def run_phase4_validation(
         alert_delay_seconds=alert_delay_seconds,
         train_days_set=train_set,
         holdout_days_set=holdout_set,
+        warned_missing_event_days=warned_missing_event_days,
     )
 
     # 4. Chosen combination ONCE with the real configured caps.
@@ -793,6 +832,7 @@ async def run_phase4_validation(
         alert_delay_seconds=alert_delay_seconds,
         train_days_set=train_set,
         holdout_days_set=holdout_set,
+        warned_missing_event_days=warned_missing_event_days,
     )
 
     return {
