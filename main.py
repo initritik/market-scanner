@@ -20,10 +20,10 @@ from alerts.telegram_bot import ScannerTelegramBot
 from common.clock import current_trading_date, now_ist, to_ist
 from common.errors import DataValidationError, UpstoxAPIError, UpstoxAuthenticationError
 from common.logging_config import configure_logging, redact_secrets
-from common.models import Candle, Instrument, Section, Signal
+from common.models import Candle, Direction, Instrument, Section, Signal
 from common.rate_limiter import AsyncRateLimiter
 from config import PROJECT_ROOT, Settings, load_settings
-from data.aggregator import CandleAggregator, _align_15m_start
+from data.aggregator import CandleAggregator, _align_15m_start, _align_interval_start
 from data.universe import _parse_constituents_csv, load_json_settings, select_stream_subscriptions
 from jobs.grading import SignalGrader
 from jobs.premarket import (
@@ -38,7 +38,7 @@ from risk.portfolio import PortfolioRiskManager
 from risk.ranking import build_top_opportunities_report
 from scanners.expiry import ExpiryManager, ExpiryRepository
 from scanners.fno import FNOScanner
-from scanners.intraday import IntradayScanner
+from scanners.intraday import EvaluatedIntradaySignal, IntradayScanner
 from scanners.intraday_gates import gate_modes_from_settings, load_event_blocklist_with_status
 from scanners.preopen import PreopenService
 from scanners.swing import SwingScanner
@@ -575,10 +575,48 @@ async def build_application(settings: Settings) -> ApplicationContext:
 
     # 4. Risk manager & memory-efficient CandleAggregator.
     risk_manager = PortfolioRiskManager(repository, settings, trading_day_provider=_today)
+    largest_gate_lookback = max(
+        settings.intraday_stop_lookback_minutes,
+        settings.intraday_breakout_vol_lookback + 1,
+        settings.intraday_vwap_slope_minutes + 1,
+        15,
+    )
     aggregator = CandleAggregator(
+        max_1m_bars=max(120, settings.intraday_interval_minutes + largest_gate_lookback),
         market_open=settings.market_open,
         market_close=settings.market_close,
     )
+    if (
+        settings.intraday_alert_active
+        and settings.intraday_interval_minutes > 1
+        and settings.intraday_allow_pre_or_signals
+    ):
+        enforced_gates = sorted(
+            name for name, mode in gate_modes_from_settings(settings).items() if mode == "enforce"
+        )
+        logger.warning(
+            "INTRADAY_ALLOW_PRE_OR_SIGNALS=true with INTRADAY_INTERVAL_MINUTES=%d: "
+            "buckets ending at/before %s IST test PDH/PDL only and do not persist first breakouts. "
+            "Gates lacking pre-OR data (e.g., CONFIRM_5M, MARKET_TREND, RELATIVE_STRENGTH) return None "
+            "and will reject in enforce mode (currently enforced: %s).",
+            settings.intraday_interval_minutes,
+            (
+                datetime.combine(date(2000, 1, 1), settings.market_open) + timedelta(minutes=15)
+            ).strftime("%H:%M"),
+            ", ".join(enforced_gates) if enforced_gates else "none",
+        )
+
+    def _intraday_summary_bucket(ts_ist: datetime) -> datetime:
+        if settings.intraday_interval_minutes > 1:
+            return _align_interval_start(ts_ist, settings.market_open, settings.intraday_interval_minutes)
+        return _align_15m_start(ts_ist, settings.market_open)
+
+    def _needs_1m_eval_queue() -> bool:
+        if settings.fno_alert_active:
+            return True
+        if settings.intraday_alert_active and settings.intraday_interval_minutes == 1:
+            return True
+        return False
 
     # Shared runtime state updated by pre-market job and read by /status.
     token_expired, token_warning, _days_left = _check_token_status(settings, _today())
@@ -787,7 +825,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
     def _ensure_workers_started() -> None:
         if shutting_down:
             return
-        if settings.needs_eval_pipeline or open_trade_keys_cache:
+        if _needs_1m_eval_queue() or open_trade_keys_cache:
             _ensure_eval_worker_started()
             _ensure_alert_worker_started()
         if settings.fno_alert_active:
@@ -869,15 +907,16 @@ async def build_application(settings: Settings) -> ApplicationContext:
     def _on_candles_emitted(candles: list[Candle]) -> None:
         if shutting_down:
             return
-        if not settings.needs_eval_pipeline and not open_trade_keys_cache:
+        needs_1m_eval = _needs_1m_eval_queue()
+        if not needs_1m_eval and not open_trade_keys_cache:
             return
         for bar in candles:
             if bar.interval != "1m":
                 continue
-            if not settings.needs_eval_pipeline and bar.instrument_key not in open_trade_keys_cache:
+            if not needs_1m_eval and bar.instrument_key not in open_trade_keys_cache:
                 continue
             _ensure_eval_worker_started()
-            bar_bucket = _align_15m_start(to_ist(bar.timestamp), settings.market_open)
+            bar_bucket = _intraday_summary_bucket(to_ist(bar.timestamp))
             try:
                 eval_queue.put_nowait(bar)
                 depth = eval_queue.qsize()
@@ -1332,7 +1371,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         if active_keys:
             await stream_manager.subscribe_active_trade_instruments(active_keys)
         if subscription_keys or active_keys:
-            if settings.needs_eval_pipeline or open_trade_keys_cache:
+            if _needs_1m_eval_queue() or open_trade_keys_cache:
                 _ensure_workers_started()
             await stream_manager.start(subscription_keys)
 
@@ -1627,10 +1666,16 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 "alert_full": stats["dropped_alert_full"],
                 "alert_stale": stats["dropped_alert_stale"],
             }
+            summary_label = (
+                f"{settings.intraday_interval_minutes}m"
+                if settings.intraday_interval_minutes > 1
+                else "15m"
+            )
             logger.info(
-                "Intraday 15m summary (%s): evaluated=%d, skipped=%d, signals=%d, "
+                "Intraday %s summary (%s): evaluated=%d, skipped=%d, signals=%d, "
                 "skipped_by_reason=%s, degraded_inputs=%s, max_queue_depth=%s, "
                 "dropped=%s, alert_delay_s=%s.",
+                summary_label,
                 ts.isoformat(),
                 stats["evaluated"],
                 total_skipped,
@@ -1688,10 +1733,313 @@ async def build_application(settings: Settings) -> ApplicationContext:
         latest_price = aggregator.get_latest_price(candle.instrument_key)
         if latest_price is None:
             return
-        summary_bucket = _align_15m_start(to_ist(candle.timestamp), settings.market_open)
+        summary_bucket = _intraday_summary_bucket(to_ist(candle.timestamp))
         actions = await risk_manager.evaluate_trade_actions({candle.instrument_key: latest_price})
         for action in actions:
             _enqueue_alert("trade_action", action, summary_bucket)
+
+    async def _intraday_bucket_handler(bucket_start: datetime, bucket_end: datetime) -> dict[str, Any]:
+        """Evaluate one clock-driven N-minute intraday bucket across all active NSE_EQ instruments."""
+        if shutting_down or not settings.intraday_alert_active or settings.intraday_interval_minutes <= 1:
+            return {"evaluated": 0, "signals": 0, "elapsed_seconds": 0.0}
+
+        start_mono = time_mod.monotonic()
+        bucket_start_ist = to_ist(bucket_start)
+        bucket_end_ist = to_ist(bucket_end)
+        trading_day = bucket_start_ist.date()
+        bucket_end_time = bucket_end_ist.timetz().replace(tzinfo=None)
+        or_end_dt = (
+            datetime.combine(trading_day, settings.market_open, tzinfo=bucket_start_ist.tzinfo)
+            + timedelta(minutes=15)
+        )
+        or_end_time = or_end_dt.timetz().replace(tzinfo=None)
+        pre_or_bucket = bucket_end_time <= or_end_time
+        pre_or_mode = settings.intraday_allow_pre_or_signals and pre_or_bucket
+        in_emit_window = (
+            settings.intraday_start <= bucket_end_time <= settings.intraday_end
+            and (
+                not settings.intraday_midday_pause_enabled
+                or not (settings.midday_start <= bucket_end_time < settings.midday_end)
+            )
+            and (not pre_or_bucket or pre_or_mode)
+        )
+
+        summary_bucket = _intraday_summary_bucket(bucket_start_ist)
+        _flush_intraday_summaries(before=summary_bucket)
+        stats = _get_interval_stats(summary_bucket)
+
+        day_cache = _get_intraday_day_cache(trading_day)
+        inst_cache: dict[str, Instrument] = day_cache["instruments"]
+        baseline_cache: dict[str, dict[str, Any] | None] = day_cache["baselines"]
+        prev_fut_oi_cache: dict[str, dict[str, Any] | None] = day_cache["prev_futures_oi"]
+        tod_rvol_cache: dict[str, dict[str, Any] | None] = day_cache["tod_rvol"]
+
+        active_eq = await repository.get_active_instruments(segment="NSE_EQ")
+        for inst in active_eq:
+            inst_cache[inst.instrument_key] = inst
+
+        stream_safe = stream_manager.is_intraday_safe()
+        if in_emit_window and not stream_safe:
+            _inc_counter(stats["skipped_by_reason"], "stale_feed")
+
+        ban_status = await _load_ban_status_for_day(trading_day) if in_emit_window else None
+        event_blocked = _get_event_blocked_symbols(trading_day) if in_emit_window else None
+        nifty_key, nearest_by_key, nearest_by_symbol, next_by_key, next_by_symbol = (
+            await _get_interval_lookup(summary_bucket, trading_day)
+            if in_emit_window and stream_safe
+            else (None, {}, {}, {}, {})
+        )
+        recent_1m_limit = settings.intraday_interval_minutes + largest_gate_lookback
+
+        evaluated_count = 0
+        signals_emitted = 0
+        pending_candidates: list[EvaluatedIntradaySignal] = []
+
+        for inst in active_eq:
+            bars = aggregator.get_1m_bars_in_window(inst.instrument_key, bucket_start_ist, bucket_end_ist)
+            if not bars:
+                continue
+
+            if inst.instrument_key in baseline_cache:
+                stored_baseline = baseline_cache[inst.instrument_key]
+            else:
+                stored_baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+                if _is_cacheable_baseline(stored_baseline):
+                    baseline_cache[inst.instrument_key] = stored_baseline
+            if (
+                stored_baseline is None
+                or stored_baseline.get("pdh") is None
+                or stored_baseline.get("pdl") is None
+            ):
+                if in_emit_window:
+                    _inc_counter(stats["skipped_by_reason"], "missing_baseline")
+                continue
+
+            pdh = float(stored_baseline["pdh"])
+            pdl = float(stored_baseline["pdl"])
+            opening_range = aggregator.get_opening_range(inst.instrument_key)
+            has_valid_or = opening_range is not None and opening_range.get("trading_day") == trading_day
+
+            first_bull_ts: datetime | None = None
+            first_bear_ts: datetime | None = None
+            if not pre_or_bucket and has_valid_or:
+                assert opening_range is not None
+                orh = float(opening_range["high"])
+                orl = float(opening_range["low"])
+                # Record first breakouts from every 1m bar in the bucket (including midday pause / pre-start).
+                for bar in bars:
+                    b_ts = to_ist(bar.timestamp)
+                    if b_ts < or_end_dt:
+                        continue
+                    if bar.close > orh and bar.close > pdh:
+                        rec_bull = await repository.record_first_breakout(
+                            trading_day, inst.instrument_key, Direction.BULLISH, b_ts
+                        )
+                        if first_bull_ts is None:
+                            first_bull_ts = rec_bull
+                    if bar.close < orl and bar.close < pdl:
+                        rec_bear = await repository.record_first_breakout(
+                            trading_day, inst.instrument_key, Direction.BEARISH, b_ts
+                        )
+                        if first_bear_ts is None:
+                            first_bear_ts = rec_bear
+
+            if not in_emit_window or not stream_safe:
+                continue
+
+            if not pre_or_mode and not has_valid_or:
+                _inc_counter(stats["skipped_by_reason"], "missing_opening_range")
+                continue
+
+            last_bar = bars[-1]
+            last_bar_ts = to_ist(last_bar.timestamp)
+            session_range = aggregator.get_session_range(inst.instrument_key, trading_day=trading_day)
+            baseline = dict(stored_baseline)
+            if pre_or_mode:
+                resolved_open = float(session_range["open"]) if session_range is not None else float(bars[0].open)
+                baseline["today_open"] = resolved_open
+            else:
+                assert opening_range is not None
+                orh = float(opening_range["high"])
+                orl = float(opening_range["low"])
+                resolved_open = float(opening_range["open"])
+                baseline["orh"] = orh
+                baseline["orl"] = orl
+                baseline["today_open"] = resolved_open
+
+            if (
+                ban_status is not None
+                and ban_status["fetched_ok"]
+                and inst.trading_symbol.strip().upper() in ban_status["banned_symbols"]
+            ):
+                baseline["is_banned"] = True
+
+            if inst.instrument_key not in tod_rvol_cache:
+                tod_rvol_cache[inst.instrument_key] = await repository.get_intraday_volume_baseline(
+                    inst.instrument_key, trading_day
+                )
+            tod_row = tod_rvol_cache[inst.instrument_key]
+            minute_key = last_bar_ts.strftime("%H:%M")
+            tod_baseline: float | None = None
+            if tod_row is not None and tod_row.get("is_complete"):
+                tod_baseline = tod_row["cumulative_volume_by_minute"].get(minute_key)
+            if tod_baseline is not None:
+                baseline["tod_rvol_baseline_volume"] = tod_baseline
+            else:
+                _inc_counter(stats["degraded_inputs"], "missing_rvol_baseline")
+            baseline["cumulative_volume"] = aggregator.get_cumulative_volume(inst.instrument_key, last_bar_ts)
+
+            index_state, idx_issue = await _build_live_index_state(
+                nifty_key, trading_day, last_bar_ts, aggregator, repository, baseline_cache=baseline_cache
+            )
+            if idx_issue is not None:
+                _inc_counter(stats["degraded_inputs"], f"index_{idx_issue}")
+
+            sector_state, sec_issue = await _build_live_index_state(
+                inst.sector_index_key, trading_day, last_bar_ts, aggregator, repository, baseline_cache=baseline_cache
+            )
+            if sec_issue is not None:
+                _inc_counter(stats["degraded_inputs"], f"sector_{sec_issue}")
+
+            nearest_fut = nearest_by_key.get(inst.instrument_key) or nearest_by_symbol.get(
+                inst.trading_symbol.strip().upper()
+            )
+            next_fut = next_by_key.get(inst.instrument_key) or next_by_symbol.get(
+                inst.trading_symbol.strip().upper()
+            )
+            futures_state, fut_issue = await _build_live_futures_state(
+                nearest_fut,
+                trading_day,
+                last_bar_ts,
+                aggregator,
+                repository,
+                next_fut=next_fut,
+                prev_futures_oi_cache=prev_fut_oi_cache,
+            )
+            if fut_issue is not None:
+                _inc_counter(stats["degraded_inputs"], f"futures_{fut_issue}")
+
+            # Select the first 1m bar in the bucket that broke out in the signal direction
+            # (or last_bar if the breakout started in an earlier bucket).
+            if pre_or_mode:
+                last_dir: Direction | None = (
+                    Direction.BULLISH if last_bar.close > pdh else (Direction.BEARISH if last_bar.close < pdl else None)
+                )
+                breakout_bar = last_bar
+                if last_dir == Direction.BULLISH:
+                    breakout_bar = next((b for b in bars if b.close > pdh), last_bar)
+                elif last_dir == Direction.BEARISH:
+                    breakout_bar = next((b for b in bars if b.close < pdl), last_bar)
+                first_breakout_override: datetime | None = None
+            else:
+                assert opening_range is not None
+                orh = float(opening_range["high"])
+                orl = float(opening_range["low"])
+                last_dir = (
+                    Direction.BULLISH
+                    if (last_bar.close > orh and last_bar.close > pdh)
+                    else (Direction.BEARISH if (last_bar.close < orl and last_bar.close < pdl) else None)
+                )
+                breakout_bar = last_bar
+                first_breakout_override = None
+                if last_dir is not None:
+                    persisted_first = first_bull_ts if last_dir == Direction.BULLISH else first_bear_ts
+                    first_breakout_override = persisted_first
+                    if persisted_first is not None and to_ist(persisted_first) < bucket_start_ist:
+                        breakout_bar = last_bar
+                    elif last_dir == Direction.BULLISH:
+                        breakout_bar = next(
+                            (b for b in bars if to_ist(b.timestamp) >= or_end_dt and b.close > orh and b.close > pdh),
+                            last_bar,
+                        )
+                    else:
+                        breakout_bar = next(
+                            (b for b in bars if to_ist(b.timestamp) >= or_end_dt and b.close < orl and b.close < pdl),
+                            last_bar,
+                        )
+
+            all_recent = aggregator.get_recent_1m(inst.instrument_key, limit=recent_1m_limit)
+            recent_1m_bars = [b for b in all_recent if to_ist(b.timestamp) <= last_bar_ts]
+            quote_state = aggregator.get_latest_quote(inst.instrument_key)
+            latest_price = aggregator.get_latest_price(inst.instrument_key)
+            skip_reasons: list[str] = []
+            evaluated = await intraday_scanner.evaluate_candidate(
+                instrument=inst,
+                candle=last_bar,
+                baseline=baseline,
+                index_state=index_state,
+                sector_state=sector_state,
+                futures_state=futures_state,
+                recent_1m_bars=recent_1m_bars,
+                current_price=latest_price,
+                today_open=resolved_open,
+                day_low=session_range["low"] if session_range is not None else None,
+                day_high=session_range["high"] if session_range is not None else None,
+                quote_state=quote_state,
+                event_blocked_symbols=event_blocked,
+                on_skip=skip_reasons.append,
+                alert_ts=bucket_end_ist,
+                breakout_candle=breakout_bar,
+                pre_or_mode=pre_or_mode,
+                record_breakout=False,
+                first_breakout_override=first_breakout_override,
+            )
+            evaluated_count += 1
+            stats["evaluated"] += 1
+            for reason in skip_reasons:
+                _inc_counter(stats["skipped_by_reason"], reason)
+            if evaluated is not None:
+                pending_candidates.append(evaluated)
+
+        # Rank before enforcing daily/sector caps: (|score|, gates passed, rvol) descending.
+        pending_candidates.sort(
+            key=lambda item: (-item.rank_key[0], -item.rank_key[1], -item.rank_key[2], item.symbol)
+        )
+        if pending_candidates and not stream_manager.is_intraday_safe():
+            for _ in pending_candidates:
+                _inc_counter(stats["skipped_by_reason"], "stale_feed")
+        else:
+            for cand in pending_candidates:
+                cap_skips: list[str] = []
+                signal = await intraday_scanner.persist_evaluated_signal(cand, on_skip=cap_skips.append)
+                for reason in cap_skips:
+                    _inc_counter(stats["skipped_by_reason"], reason)
+                if signal is not None:
+                    signals_emitted += 1
+                    stats["signals"] += 1
+                    _enqueue_alert("signal", signal, summary_bucket)
+
+        elapsed_s = time_mod.monotonic() - start_mono
+        bucket_age_s = (to_ist(scheduler._clock()) - bucket_end_ist).total_seconds()
+        logger.info(
+            "Intraday %dm bucket %s-%s processed: evaluated=%d, signals=%d, processing_s=%.3f, bucket_age_s=%.3f.",
+            settings.intraday_interval_minutes,
+            bucket_start_ist.strftime("%H:%M"),
+            bucket_end_ist.strftime("%H:%M"),
+            evaluated_count,
+            signals_emitted,
+            elapsed_s,
+            bucket_age_s,
+        )
+        warn_threshold = 0.75 * settings.intraday_max_alert_age_seconds
+        if elapsed_s >= warn_threshold or (in_emit_window and bucket_age_s >= warn_threshold):
+            logger.warning(
+                "Intraday %dm bucket %s-%s approaching INTRADAY_MAX_ALERT_AGE_SECONDS "
+                "(processing_s=%.3f, bucket_age_s=%.3f, max_age_s=%.1f).",
+                settings.intraday_interval_minutes,
+                bucket_start_ist.strftime("%H:%M"),
+                bucket_end_ist.strftime("%H:%M"),
+                elapsed_s,
+                bucket_age_s,
+                settings.intraday_max_alert_age_seconds,
+            )
+        return {
+            "evaluated": evaluated_count,
+            "signals": signals_emitted,
+            "elapsed_seconds": elapsed_s,
+            "bucket_start": bucket_start_ist,
+            "bucket_end": bucket_end_ist,
+        }
 
     async def _intraday_candle_handler(candle: Candle):
         if shutting_down or not settings.intraday_alert_active:
@@ -2166,7 +2514,16 @@ async def build_application(settings: Settings) -> ApplicationContext:
         readiness_check_job=_readiness_check_job,
         backup_job=_daily_backup_job,
         top_opportunities_job=_top_opportunities_job if settings.intraday_alert_active else None,
-        intraday_candle_handler=_intraday_candle_handler if settings.intraday_alert_active else None,
+        intraday_candle_handler=(
+            _intraday_candle_handler
+            if (settings.intraday_alert_active and settings.intraday_interval_minutes == 1)
+            else None
+        ),
+        intraday_bucket_handler=(
+            _intraday_bucket_handler
+            if (settings.intraday_alert_active and settings.intraday_interval_minutes > 1)
+            else None
+        ),
         trade_action_handler=_trade_action_handler,
         has_open_positions_checker=_has_open_positions,
         stream_needed_for_open_positions=bool(open_trade_keys_cache or open_expiry_keys_initial),

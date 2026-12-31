@@ -46,6 +46,46 @@ def _default_holiday_checker(cache_dir: Path) -> Callable[[date], Awaitable[bool
     return _is_holiday
 
 
+def _next_intraday_bucket(
+    now_ist_dt: datetime,
+    *,
+    market_open: time,
+    market_close: time,
+    interval_minutes: int,
+    wake_offset_seconds: float,
+) -> tuple[datetime, datetime, datetime]:
+    """Return ``(bucket_start, bucket_end, wake_at)`` for the next bucket whose wake time is strictly after ``now_ist_dt``."""
+    now_dt = to_ist(now_ist_dt)
+    wake_offset = timedelta(seconds=max(0.0, wake_offset_seconds))
+    step = timedelta(minutes=interval_minutes)
+    day = now_dt.date()
+
+    for _ in range(14):
+        if is_weekday(day):
+            anchor = datetime.combine(day, market_open, tzinfo=IST_ZONE)
+            close_dt = datetime.combine(day, market_close, tzinfo=IST_ZONE)
+            if now_dt < anchor + step + wake_offset:
+                bucket_start = anchor
+                bucket_end = anchor + step
+                if bucket_end <= close_dt:
+                    return bucket_start, bucket_end, bucket_end + wake_offset
+            else:
+                elapsed_s = (now_dt - wake_offset - anchor).total_seconds()
+                k = int(elapsed_s // (interval_minutes * 60)) + 1
+                if k < 1:
+                    k = 1
+                bucket_end = anchor + timedelta(minutes=k * interval_minutes)
+                while bucket_end + wake_offset <= now_dt:
+                    bucket_end += step
+                if bucket_end <= close_dt:
+                    return bucket_end - step, bucket_end, bucket_end + wake_offset
+        day += timedelta(days=1)
+
+    # Defensive fallback (unreachable on calendar with weekdays).
+    anchor = datetime.combine(now_dt.date() + timedelta(days=1), market_open, tzinfo=IST_ZONE)
+    return anchor, anchor + step, anchor + step + wake_offset
+
+
 class ScannerScheduler:
     """Coordinates scheduled jobs and event-driven 1m intraday scanning in IST."""
 
@@ -68,6 +108,7 @@ class ScannerScheduler:
         backup_job: Callable[[], Awaitable[Any]] | None = None,
         top_opportunities_job: Callable[[], Awaitable[Any]] | None = None,
         intraday_candle_handler: Callable[[Candle], Awaitable[Signal | None]] | None = None,
+        intraday_bucket_handler: Callable[[datetime, datetime], Awaitable[dict[str, Any]]] | None = None,
         trade_action_handler: Callable[[Candle], Awaitable[None]] | None = None,
         has_open_positions_checker: Callable[[], Awaitable[bool]] | None = None,
         stream_needed_for_open_positions: bool = False,
@@ -95,6 +136,7 @@ class ScannerScheduler:
         self._backup_job = backup_job
         self._top_opportunities_job = top_opportunities_job
         self._intraday_candle_handler = intraday_candle_handler
+        self._intraday_bucket_handler = intraday_bucket_handler
         self._trade_action_handler = trade_action_handler
         self._has_open_positions_checker = has_open_positions_checker
         self._stream_needed_for_open_positions = bool(stream_needed_for_open_positions)
@@ -119,6 +161,8 @@ class ScannerScheduler:
         self._configured = False
         self._fno_poll_task: asyncio.Task[None] | None = None
         self._fno_poll_lock = asyncio.Lock()
+        self._intraday_bucket_task: asyncio.Task[None] | None = None
+        self._processed_intraday_buckets: set[tuple[date, datetime]] = set()
 
     def _cron(self, hour: int, minute: int) -> CronTrigger:
         return CronTrigger(
@@ -177,7 +221,7 @@ class ScannerScheduler:
                 misfire_grace_time=self._misfire_grace_time,
             )
 
-        if self._settings.intraday_alert_active:
+        if self._settings.intraday_alert_active and self._settings.intraday_interval_minutes == 1:
             self._scheduler.add_job(
                 self._run_top_opportunities,
                 trigger=CronTrigger(
@@ -210,9 +254,19 @@ class ScannerScheduler:
             self.configure()
         if not self._scheduler.running:
             self._scheduler.start()
+        if (
+            self._settings.intraday_alert_active
+            and self._settings.intraday_interval_minutes > 1
+            and self._intraday_bucket_handler is not None
+            and (self._intraday_bucket_task is None or self._intraday_bucket_task.done())
+        ):
+            self._intraday_bucket_task = asyncio.create_task(
+                self._intraday_bucket_loop(), name="intraday-bucket-loop"
+            )
 
     async def shutdown(self) -> None:
-        """Stop F&O polling, shut down scheduler cleanly, and checkpoint SQLite."""
+        """Stop bucket loop and F&O polling, shut down scheduler cleanly, and checkpoint SQLite."""
+        await self._stop_intraday_bucket_loop()
         await self._stop_fno_polling()
 
         if self._scheduler.running:
@@ -340,7 +394,11 @@ class ScannerScheduler:
             except Exception as exc:
                 logger.exception("Trade action candle handler failed: %s", redact_secrets(str(exc)))
 
-        if not self._settings.intraday_alert_active or self._intraday_candle_handler is None:
+        if (
+            not self._settings.intraday_alert_active
+            or self._settings.intraday_interval_minutes > 1
+            or self._intraday_candle_handler is None
+        ):
             return None
 
         try:
@@ -348,6 +406,112 @@ class ScannerScheduler:
         except Exception as exc:
             logger.exception("Intraday candle handler failed: %s", redact_secrets(str(exc)))
             return None
+
+    # ------------------------------------------------------------------
+    # Clock-driven Intraday Bucket Loop (active when N > 1)
+    # ------------------------------------------------------------------
+
+    async def _stop_intraday_bucket_loop(self) -> None:
+        task = self._intraday_bucket_task
+        self._intraday_bucket_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    def _is_bucket_emit_window(self, bucket_end: datetime) -> bool:
+        bucket_end_time = to_ist(bucket_end).timetz().replace(tzinfo=None)
+        if bucket_end_time < self._settings.intraday_start or bucket_end_time > self._settings.intraday_end:
+            return False
+        if (
+            self._settings.intraday_midday_pause_enabled
+            and self._settings.midday_start <= bucket_end_time < self._settings.midday_end
+        ):
+            return False
+        or_end_time = (
+            datetime.combine(bucket_end.date(), self._settings.market_open, tzinfo=IST_ZONE)
+            + timedelta(minutes=15)
+        ).timetz().replace(tzinfo=None)
+        if bucket_end_time <= or_end_time and not self._settings.intraday_allow_pre_or_signals:
+            return False
+        return True
+
+    async def _intraday_bucket_loop(self) -> None:
+        if not self._settings.intraday_alert_active or self._settings.intraday_interval_minutes <= 1:
+            return
+        interval_minutes = self._settings.intraday_interval_minutes
+        wake_offset_seconds = max(0.0, float(self._settings.candle_close_grace_seconds)) + 2.0
+
+        while True:
+            now_dt = to_ist(self._clock())
+            bucket_start, bucket_end, wake_at = _next_intraday_bucket(
+                now_dt,
+                market_open=self._settings.market_open,
+                market_close=self._settings.market_close,
+                interval_minutes=interval_minutes,
+                wake_offset_seconds=wake_offset_seconds,
+            )
+            bucket_key = (bucket_end.date(), bucket_end)
+            if bucket_key in self._processed_intraday_buckets:
+                step_dt = bucket_end + timedelta(seconds=wake_offset_seconds + 0.001)
+                bucket_start, bucket_end, wake_at = _next_intraday_bucket(
+                    step_dt,
+                    market_open=self._settings.market_open,
+                    market_close=self._settings.market_close,
+                    interval_minutes=interval_minutes,
+                    wake_offset_seconds=wake_offset_seconds,
+                )
+                bucket_key = (bucket_end.date(), bucket_end)
+
+            sleep_seconds = max(0.0, (wake_at - now_dt).total_seconds())
+            if sleep_seconds > 0:
+                await self._sleep(sleep_seconds)
+
+            cur_dt = to_ist(self._clock())
+            if cur_dt < wake_at:
+                # Guard against early wakeups without re-running or skipping buckets.
+                continue
+            if bucket_key in self._processed_intraday_buckets:
+                continue
+            self._processed_intraday_buckets.add(bucket_key)
+            # Prune prior-day keys to keep memory bounded.
+            today_key_day = bucket_end.date()
+            if len(self._processed_intraday_buckets) > 512:
+                self._processed_intraday_buckets = {
+                    item for item in self._processed_intraday_buckets if item[0] == today_key_day
+                }
+
+            if not is_weekday(bucket_end.date()) or await self._holiday_checker(bucket_end.date()):
+                continue
+
+            if self._intraday_bucket_handler is not None:
+                try:
+                    await self._intraday_bucket_handler(bucket_start, bucket_end)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception(
+                        "Intraday bucket handler failed (%s-%s): %s",
+                        bucket_start.strftime("%H:%M"),
+                        bucket_end.strftime("%H:%M"),
+                        redact_secrets(str(exc)),
+                    )
+
+            if self._is_bucket_emit_window(bucket_end):
+                await self._run_top_opportunities_for_bucket(bucket_end)
+
+    async def _run_top_opportunities_for_bucket(self, bucket_end: datetime) -> Any:
+        if not self._settings.intraday_alert_active or self._top_opportunities_job is None:
+            return None
+        trading_day = to_ist(bucket_end).date()
+        slot = to_ist(bucket_end).strftime("%H%M")
+        return await self.run_job_with_guard(
+            "TOP_OPPORTUNITIES_DIGEST",
+            self._top_opportunities_job,
+            run_key=f"TOP_OPPORTUNITIES_DIGEST:{trading_day.isoformat()}:{slot}",
+        )
 
     # ------------------------------------------------------------------
     # F&O Polling Task (09:20-15:00 IST, non-overlapping)
@@ -536,7 +700,10 @@ class ScannerScheduler:
         if current_time < self._settings.intraday_start or current_time > self._settings.intraday_end:
             return None
         # Keep 11:30 so signals from 11:15..11:29 are summarized; skip ticks inside midday pause.
-        if self._settings.midday_start < current_time <= self._settings.midday_end:
+        if (
+            self._settings.intraday_midday_pause_enabled
+            and self._settings.midday_start < current_time <= self._settings.midday_end
+        ):
             return None
         slot = current_time.strftime("%H%M")
         return await self.run_job_with_guard(

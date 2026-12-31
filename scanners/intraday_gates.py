@@ -565,6 +565,7 @@ def evaluate_quality_gates(
     recent_1m_bars: Sequence[Candle] | None,
     quote_state: Mapping[str, Any] | None,
     blocked_symbols: frozenset[str] | set[str] | None,
+    breakout_candle: Candle | None = None,
     now_ts: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Evaluate all configured (non-off) quality gates and return JSON-safe results."""
@@ -573,6 +574,10 @@ def evaluate_quality_gates(
     bt = to_ist(breakout_ts)
     if not any(to_ist(b.timestamp) == bt for b in bars_with_current):
         bars_with_current.append(candle)
+    eff_breakout_candle = breakout_candle if breakout_candle is not None else candle
+    eff_breakout_ts = to_ist(eff_breakout_candle.timestamp) if breakout_candle is not None else bt
+    if breakout_candle is not None and not any(to_ist(b.timestamp) == eff_breakout_ts for b in bars_with_current):
+        bars_with_current.append(eff_breakout_candle)
 
     results: dict[str, dict[str, Any]] = {}
 
@@ -644,16 +649,16 @@ def evaluate_quality_gates(
         "CANDLE_QUALITY",
         lambda: check_candle_quality(
             direction,
-            candle,
+            eff_breakout_candle,
             close_pct=settings.intraday_candle_quality_close_pct,
         ),
     )
     _run(
         "BREAKOUT_VOLUME",
         lambda: check_breakout_volume(
-            candle.volume,
+            eff_breakout_candle.volume,
             bars_with_current,
-            breakout_ts,
+            eff_breakout_ts,
             multiplier=settings.intraday_breakout_vol_multiplier,
             lookback=settings.intraday_breakout_vol_lookback,
             min_bars=settings.intraday_breakout_vol_min_bars,

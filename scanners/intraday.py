@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any
@@ -153,6 +154,29 @@ def _extract_futures_changes(futures_state: dict[str, Any] | None) -> tuple[floa
     return price_change, oi_change
 
 
+@dataclass(frozen=True, slots=True)
+class EvaluatedIntradaySignal:
+    """Pre-cap evaluated intraday signal ready for bucket ranking and persistence."""
+
+    signal: Signal
+    rank_key: tuple[int, int, float]
+    trading_day: Any
+    breakout_ts: datetime
+    alert_ts: datetime
+    symbol: str
+    instrument_key: str
+    direction: Direction
+    score: int
+    entry_price: float
+    trigger_level: float
+    stop_loss: float
+    target_1: float
+    suggested_qty: int
+    sector: str | None
+    features: dict[str, Any]
+    gates: dict[str, dict[str, Any]]
+
+
 class IntradayScanner:
     """Evaluates completed 1-minute candles and persists valid intraday breakout signals."""
 
@@ -174,11 +198,78 @@ class IntradayScanner:
     def _is_within_trading_window(self, alert_time: time) -> bool:
         if alert_time < self._settings.intraday_start or alert_time > self._settings.intraday_end:
             return False
-        if self._settings.midday_start <= alert_time < self._settings.midday_end:
+        if (
+            self._settings.intraday_midday_pause_enabled
+            and self._settings.midday_start <= alert_time < self._settings.midday_end
+        ):
             return False
         return True
 
-    async def evaluate_completed_candle(
+    async def _record_candidate_row(self, payload: dict[str, Any]) -> None:
+        try:
+            await self._repo.record_intraday_candidate(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Failed to record intraday candidate for %s (%s, alerted=%s): %s",
+                payload.get("symbol"),
+                payload.get("direction").value if isinstance(payload.get("direction"), Direction) else payload.get("direction"),
+                payload.get("alerted"),
+                exc,
+            )
+
+    async def persist_evaluated_signal(
+        self,
+        evaluated: EvaluatedIntradaySignal,
+        *,
+        on_skip: Callable[[str], None] | None = None,
+    ) -> Signal | None:
+        """Persist a ranked intraday candidate via atomic cap checks and log candidate row."""
+        persisted, reject_reason = await self._repo.insert_intraday_signal_if_allowed(
+            evaluated.signal,
+            max_per_day=self._settings.intraday_max_signals_per_day,
+            max_per_sector_direction=self._settings.intraday_max_signals_per_sector_direction,
+            max_before_midday=self._settings.intraday_max_signals_before_midday,
+            midday_start=self._settings.midday_start,
+        )
+        base_payload = {
+            "timestamp": evaluated.alert_ts,
+            "signal_candle_time": evaluated.breakout_ts,
+            "trading_day": evaluated.trading_day,
+            "symbol": evaluated.symbol,
+            "instrument_key": evaluated.instrument_key,
+            "direction": evaluated.direction,
+            "score": evaluated.score,
+            "entry_price": evaluated.entry_price,
+            "trigger_level": evaluated.trigger_level,
+            "stop_loss": evaluated.stop_loss,
+            "target_1": evaluated.target_1,
+            "suggested_qty": evaluated.suggested_qty,
+            "sector": evaluated.sector,
+            "features": evaluated.features,
+            "gates": evaluated.gates,
+        }
+        if persisted is None:
+            skip_code = reject_reason or "duplicate_alert"
+            if skip_code in ("daily_signal_cap", "pre_midday_signal_cap", "sector_direction_cap"):
+                logger.info(
+                    "Skipping intraday %s signal for %s: %s reached (day_cap=%d, pre_midday_cap=%d, sector_dir_cap=%d).",
+                    evaluated.direction.value,
+                    evaluated.symbol,
+                    skip_code,
+                    self._settings.intraday_max_signals_per_day,
+                    self._settings.intraday_max_signals_before_midday,
+                    self._settings.intraday_max_signals_per_sector_direction,
+                )
+            await self._record_candidate_row({**base_payload, "alerted": False, "skip_reason": skip_code, "signal_id": None})
+            if on_skip is not None and skip_code != "duplicate_alert":
+                on_skip(skip_code)
+            return None
+        await self._record_candidate_row({**base_payload, "alerted": True, "skip_reason": None, "signal_id": persisted.id})
+        return persisted
+
+    async def evaluate_candidate(
         self,
         instrument: Instrument,
         candle: Candle,
@@ -195,8 +286,13 @@ class IntradayScanner:
         quote_state: dict[str, Any] | None = None,
         event_blocked_symbols: frozenset[str] | set[str] | None = None,
         on_skip: Callable[[str], None] | None = None,
-    ) -> Signal | None:
-        """Evaluate a completed 1m candle; persist and return a Signal if triggered."""
+        alert_ts: datetime | None = None,
+        breakout_candle: Candle | None = None,
+        pre_or_mode: bool = False,
+        record_breakout: bool = True,
+        first_breakout_override: datetime | None = None,
+    ) -> EvaluatedIntradaySignal | None:
+        """Evaluate a completed 1m candle up to (excluding) cap persistence."""
         # Reject wrong intervals or explicitly incomplete candle/baseline data.
         if candle.interval != "1m":
             return None
@@ -210,21 +306,30 @@ class IntradayScanner:
             return None
 
         breakout_ts = to_ist(candle.timestamp)
-        alert_ts = breakout_ts + timedelta(minutes=1)
-        if alert_ts.date() != breakout_ts.date():
+        eff_alert_ts = to_ist(alert_ts) if alert_ts is not None else (breakout_ts + timedelta(minutes=1))
+        if eff_alert_ts.date() != breakout_ts.date():
             return None
         trading_day = breakout_ts.date()
-        alert_time = alert_ts.timetz().replace(tzinfo=None)
+        alert_time = eff_alert_ts.timetz().replace(tzinfo=None)
 
         # Record first 1m breakout close after opening range closes (09:30 IST),
         # including during the midday pause so midday breakouts cannot alert later.
+        # Pre-OR mode never reads or writes intraday_breakouts so later OR breakouts stay fresh.
         pdh = _positive_float(baseline.get("pdh"))
         pdl = _positive_float(baseline.get("pdl"))
-        orh, orl = _extract_opening_range(baseline)
+        orh, orl = (None, None) if pre_or_mode else _extract_opening_range(baseline)
         or_end_dt = datetime.combine(trading_day, self._settings.market_open, tzinfo=breakout_ts.tzinfo) + timedelta(minutes=15)
         first_bull_breakout: datetime | None = None
         first_bear_breakout: datetime | None = None
-        if pdh is not None and pdl is not None and orh is not None and orl is not None and breakout_ts >= or_end_dt:
+        if (
+            not pre_or_mode
+            and record_breakout
+            and pdh is not None
+            and pdl is not None
+            and orh is not None
+            and orl is not None
+            and breakout_ts >= or_end_dt
+        ):
             if candle.close > orh and candle.close > pdh:
                 first_bull_breakout = await self._repo.record_first_breakout(
                     trading_day, instrument.instrument_key, Direction.BULLISH, breakout_ts
@@ -252,7 +357,9 @@ class IntradayScanner:
 
         # Required baseline levels and ATP proxy.
         atp = _positive_float(candle.vwap)
-        if pdh is None or pdl is None or orh is None or orl is None or atp is None:
+        if pdh is None or pdl is None or atp is None:
+            return None
+        if not pre_or_mode and (orh is None or orl is None):
             return None
 
         # 1. Index and sector alignment (+1 / -1 / 0)
@@ -265,13 +372,22 @@ class IntradayScanner:
         else:
             score_index_sector = 0
 
-        # 2. Opening range + PDH/PDL breakout (+1 / -1 / 0)
-        if candle.close > orh and candle.close > pdh:
-            score_orb = 1
-        elif candle.close < orl and candle.close < pdl:
-            score_orb = -1
+        # 2. Opening range + PDH/PDL breakout (or PDH/PDL only in pre-OR mode) (+1 / -1 / 0)
+        if pre_or_mode:
+            if candle.close > pdh:
+                score_orb = 1
+            elif candle.close < pdl:
+                score_orb = -1
+            else:
+                score_orb = 0
         else:
-            score_orb = 0
+            assert orh is not None and orl is not None
+            if candle.close > orh and candle.close > pdh:
+                score_orb = 1
+            elif candle.close < orl and candle.close < pdl:
+                score_orb = -1
+            else:
+                score_orb = 0
 
         # 3. VWAP (ATP) deviation (+1 / -1 / 0)
         vwap_deviation = (candle.close - atp) / atp
@@ -329,22 +445,38 @@ class IntradayScanner:
         orb_ok = (score_orb == 1) if cand_direction == Direction.BULLISH else (score_orb == -1)
 
         # Enforce freshness against the day's FIRST breakout close (not the current candle).
-        first_breakout_ts = first_bull_breakout if cand_direction == Direction.BULLISH else first_bear_breakout
-        if first_breakout_ts is None:
-            first_breakout_ts = await self._repo.get_first_breakout(
-                trading_day, instrument.instrument_key, cand_direction
+        # In pre-OR mode, do not read persisted OR breakouts; anchor to the bucket's breakout bar.
+        if pre_or_mode:
+            first_breakout_ts = (
+                to_ist(breakout_candle.timestamp) if breakout_candle is not None else breakout_ts
             )
-        if first_breakout_ts is None:
-            first_breakout_ts = breakout_ts
-        breakout_age_minutes = (alert_ts - to_ist(first_breakout_ts)).total_seconds() / 60.0
+        else:
+            if first_breakout_override is not None:
+                first_breakout_ts = to_ist(first_breakout_override)
+            else:
+                first_breakout_ts = (
+                    first_bull_breakout if cand_direction == Direction.BULLISH else first_bear_breakout
+                )
+                if first_breakout_ts is None:
+                    first_breakout_ts = await self._repo.get_first_breakout(
+                        trading_day, instrument.instrument_key, cand_direction
+                    )
+            if first_breakout_ts is None:
+                first_breakout_ts = breakout_ts
+        breakout_age_minutes = (eff_alert_ts - to_ist(first_breakout_ts)).total_seconds() / 60.0
         # When CONFIRM_5M is enforced, explicitly allow enough freshness for the 5m bar to close.
-        effective_max_breakout_age_minutes = (
+        base_effective_max_age = (
             max(
                 self._settings.intraday_max_breakout_age_minutes,
                 self._settings.intraday_confirm_5m_max_breakout_age_minutes,
             )
             if self._settings.intraday_gate_confirm_5m == "enforce"
             else self._settings.intraday_max_breakout_age_minutes
+        )
+        effective_max_breakout_age_minutes = (
+            max(base_effective_max_age, self._settings.intraday_interval_minutes)
+            if self._settings.intraday_interval_minutes > 1
+            else base_effective_max_age
         )
         fresh_ok = breakout_age_minutes <= effective_max_breakout_age_minutes
 
@@ -368,14 +500,14 @@ class IntradayScanner:
         live_price = _positive_float(current_price) or candle.close
 
         if cand_direction == Direction.BULLISH:
-            trigger_level = max(orh, pdh)
+            trigger_level = pdh if pre_or_mode else max(orh, pdh)  # type: ignore[type-var]
             trigger_level_entry = ceil_to_tick(float(Decimal(str(trigger_level)) + tick_dec), tick_size)
             stop_loss = floor_to_tick(float(Decimal(str(min(atp, stop_ref_low))) - tick_dec), tick_size)
             live_price_tick = ceil_to_tick(live_price, tick_size)
             entry_price = float(max(Decimal(str(trigger_level_entry)), Decimal(str(live_price_tick))))
             stop_valid = stop_loss > 0 and stop_loss < trigger_level_entry and stop_loss < entry_price
         else:
-            trigger_level = min(orl, pdl)
+            trigger_level = pdl if pre_or_mode else min(orl, pdl)  # type: ignore[type-var]
             trigger_level_entry = floor_to_tick(float(Decimal(str(trigger_level)) - tick_dec), tick_size)
             stop_loss = ceil_to_tick(float(Decimal(str(max(atp, stop_ref_high))) + tick_dec), tick_size)
             live_price_tick = floor_to_tick(live_price, tick_size)
@@ -473,7 +605,7 @@ class IntradayScanner:
             trading_day=trading_day,
             candle=candle,
             breakout_ts=breakout_ts,
-            alert_ts=alert_ts,
+            alert_ts=eff_alert_ts,
             today_open=resolved_today_open,
             day_low=resolved_day_low,
             day_high=resolved_day_high,
@@ -494,6 +626,7 @@ class IntradayScanner:
             recent_1m_bars=recent_1m_bars,
             quote_state=quote_state,
             blocked_symbols=event_blocked_symbols,
+            breakout_candle=breakout_candle,
         )
         candidate_gates.update(quality_gates)
 
@@ -571,39 +704,28 @@ class IntradayScanner:
         }
 
         async def _log_candidate(*, alerted: bool, skip_reason: str | None, signal_id: str | None = None) -> None:
-            try:
-                await self._repo.record_intraday_candidate(
-                    {
-                        "timestamp": alert_ts,
-                        "signal_candle_time": breakout_ts,
-                        "trading_day": trading_day,
-                        "symbol": symbol_upper,
-                        "instrument_key": instrument.instrument_key,
-                        "direction": cand_direction,
-                        "score": total_score,
-                        "entry_price": entry_price if stop_valid else None,
-                        "trigger_level": trigger_level,
-                        "stop_loss": stop_loss if stop_valid else None,
-                        "target_1": target_1,
-                        "suggested_qty": suggested_qty,
-                        "sector": instrument.sector,
-                        "features": candidate_features,
-                        "gates": candidate_gates,
-                        "alerted": alerted,
-                        "skip_reason": skip_reason,
-                        "signal_id": signal_id,
-                    }
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Failed to record intraday candidate for %s (%s, alerted=%s): %s",
-                    symbol_upper,
-                    cand_direction.value,
-                    alerted,
-                    exc,
-                )
+            await self._record_candidate_row(
+                {
+                    "timestamp": eff_alert_ts,
+                    "signal_candle_time": breakout_ts,
+                    "trading_day": trading_day,
+                    "symbol": symbol_upper,
+                    "instrument_key": instrument.instrument_key,
+                    "direction": cand_direction,
+                    "score": total_score,
+                    "entry_price": entry_price if stop_valid else None,
+                    "trigger_level": trigger_level,
+                    "stop_loss": stop_loss if stop_valid else None,
+                    "target_1": target_1,
+                    "suggested_qty": suggested_qty,
+                    "sector": instrument.sector,
+                    "features": candidate_features,
+                    "gates": candidate_gates,
+                    "alerted": alerted,
+                    "skip_reason": skip_reason,
+                    "signal_id": signal_id,
+                }
+            )
 
         if not score_ok:
             await _log_candidate(alerted=False, skip_reason="below_threshold")
@@ -612,20 +734,22 @@ class IntradayScanner:
         if not orb_ok:
             if cand_direction == Direction.BULLISH:
                 logger.info(
-                    "Skipping intraday BULLISH candidate for %s (score=%d): no OR+PDH breakout close (close=%.2f, orh=%.2f, pdh=%.2f).",
+                    "Skipping intraday BULLISH candidate for %s (score=%d): no %s breakout close (close=%.2f, orh=%s, pdh=%.2f).",
                     symbol_upper,
                     total_score,
+                    "PDH" if pre_or_mode else "OR+PDH",
                     candle.close,
-                    orh,
+                    f"{orh:.2f}" if orh is not None else "None",
                     pdh,
                 )
             else:
                 logger.info(
-                    "Skipping intraday BEARISH candidate for %s (score=%d): no OR+PDL breakdown close (close=%.2f, orl=%.2f, pdl=%.2f).",
+                    "Skipping intraday BEARISH candidate for %s (score=%d): no %s breakdown close (close=%.2f, orl=%s, pdl=%.2f).",
                     symbol_upper,
                     total_score,
+                    "PDL" if pre_or_mode else "OR+PDL",
                     candle.close,
-                    orl,
+                    f"{orl:.2f}" if orl is not None else "None",
                     pdl,
                 )
             await _log_candidate(alerted=False, skip_reason="no_orb_breakout")
@@ -758,7 +882,7 @@ class IntradayScanner:
             else None
         )
 
-        valid_until_ts = alert_ts + timedelta(minutes=self._settings.intraday_entry_valid_minutes)
+        valid_until_ts = eff_alert_ts + timedelta(minutes=self._settings.intraday_entry_valid_minutes)
         candidate_features.update(
             {
                 "min_target": min_target_val,
@@ -776,7 +900,7 @@ class IntradayScanner:
         alert_key = f"{trading_day.isoformat()}:{Section.INTRADAY.value}:{symbol_upper}"
         metadata: dict[str, Any] = {
             "alert_key": alert_key,
-            "alert_time": alert_ts.isoformat(),
+            "alert_time": eff_alert_ts.isoformat(),
             "breakout_time": to_ist(first_breakout_ts).isoformat(),
             "signal_candle_time": breakout_ts.isoformat(),
             "entry_valid_minutes": self._settings.intraday_entry_valid_minutes,
@@ -827,10 +951,12 @@ class IntradayScanner:
             },
             "sector_concentration": concentration_info,
         }
+        if pre_or_mode:
+            metadata["pre_or_signal"] = True
 
         signal = Signal(
             id=f"sig-intra-{uuid4().hex}",
-            timestamp=alert_ts,
+            timestamp=eff_alert_ts,
             trading_day=trading_day,
             section=Section.INTRADAY,
             symbol=symbol_upper,
@@ -848,29 +974,63 @@ class IntradayScanner:
             graded_outcome=None,
         )
 
-        # Atomically enforce duplicate alert_key, daily cap, pre-midday cap, and sector+direction cap.
-        persisted, reject_reason = await self._repo.insert_intraday_signal_if_allowed(
-            signal,
-            max_per_day=self._settings.intraday_max_signals_per_day,
-            max_per_sector_direction=self._settings.intraday_max_signals_per_sector_direction,
-            max_before_midday=self._settings.intraday_max_signals_before_midday,
-            midday_start=self._settings.midday_start,
+        gates_passed = sum(1 for g in quality_gates.values() if g.get("passed") is True)
+        rank_rvol = rvol if (rvol is not None and math.isfinite(rvol)) else -1.0
+        return EvaluatedIntradaySignal(
+            signal=signal,
+            rank_key=(abs(total_score), gates_passed, rank_rvol),
+            trading_day=trading_day,
+            breakout_ts=breakout_ts,
+            alert_ts=eff_alert_ts,
+            symbol=symbol_upper,
+            instrument_key=instrument.instrument_key,
+            direction=direction,
+            score=total_score,
+            entry_price=entry_price,
+            trigger_level=trigger_level,
+            stop_loss=stop_loss,
+            target_1=target_1,
+            suggested_qty=suggested_qty,
+            sector=instrument.sector,
+            features=candidate_features,
+            gates=candidate_gates,
         )
-        if persisted is None:
-            skip_code = reject_reason or "duplicate_alert"
-            if skip_code in ("daily_signal_cap", "pre_midday_signal_cap", "sector_direction_cap"):
-                logger.info(
-                    "Skipping intraday %s signal for %s: %s reached (day_cap=%d, pre_midday_cap=%d, sector_dir_cap=%d).",
-                    direction.value,
-                    symbol_upper,
-                    skip_code,
-                    self._settings.intraday_max_signals_per_day,
-                    self._settings.intraday_max_signals_before_midday,
-                    self._settings.intraday_max_signals_per_sector_direction,
-                )
-            await _log_candidate(alerted=False, skip_reason=skip_code)
-            if on_skip is not None and skip_code != "duplicate_alert":
-                on_skip(skip_code)
+
+    async def evaluate_completed_candle(
+        self,
+        instrument: Instrument,
+        candle: Candle,
+        baseline: dict[str, Any],
+        index_state: dict[str, Any],
+        sector_state: dict[str, Any],
+        futures_state: dict[str, Any],
+        *,
+        recent_1m_bars: Sequence[Candle] | None = None,
+        current_price: float | None = None,
+        today_open: float | None = None,
+        day_low: float | None = None,
+        day_high: float | None = None,
+        quote_state: dict[str, Any] | None = None,
+        event_blocked_symbols: frozenset[str] | set[str] | None = None,
+        on_skip: Callable[[str], None] | None = None,
+    ) -> Signal | None:
+        """Evaluate a completed 1m candle; persist and return a Signal if triggered."""
+        evaluated = await self.evaluate_candidate(
+            instrument=instrument,
+            candle=candle,
+            baseline=baseline,
+            index_state=index_state,
+            sector_state=sector_state,
+            futures_state=futures_state,
+            recent_1m_bars=recent_1m_bars,
+            current_price=current_price,
+            today_open=today_open,
+            day_low=day_low,
+            day_high=day_high,
+            quote_state=quote_state,
+            event_blocked_symbols=event_blocked_symbols,
+            on_skip=on_skip,
+        )
+        if evaluated is None:
             return None
-        await _log_candidate(alerted=True, skip_reason=None, signal_id=persisted.id)
-        return persisted
+        return await self.persist_evaluated_signal(evaluated, on_skip=on_skip)

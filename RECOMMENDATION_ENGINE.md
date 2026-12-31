@@ -153,10 +153,23 @@ Implemented in [`scanners/intraday.py`](scanners/intraday.py), [`scanners/intrad
 
 ### 2.1 Trigger Cadence & Pre-Checks
 
-- Evaluates **clock-closed `1m` candles** (`timeframe="1m"`, only `NSE_EQ` instruments in `_intraday_candle_handler`).
-- `breakout_ts` is the closed `1m` candle start timestamp; `alert_ts = breakout_ts + 1 minute`.
+- **Default mode (`INTRADAY_INTERVAL_MINUTES=1`):** Evaluates **clock-closed `1m` candles** (`timeframe="1m"`, only `NSE_EQ` instruments in `_intraday_candle_handler`). `breakout_ts` is the closed `1m` candle start timestamp; `alert_ts = breakout_ts + 1 minute`.
+- **Bucket mode (`INTRADAY_INTERVAL_MINUTES=N`, `2..60`):**
+  - Clock-driven asyncio loop in [`jobs/scheduler.py`](jobs/scheduler.py) anchored at `MARKET_OPEN` (`[09:15, 09:15+N)`, `[09:15+N, 09:15+2N)`, ...), waking at `bucket_end + CANDLE_CLOSE_GRACE_SECONDS + 2s` and reading completed `1m` bars from `CandleAggregator` (so quiet stocks and restart-backfilled bars are included). Past buckets are not replayed on restart; each bucket runs at most once; weekends and holidays are skipped.
+  - Preserves per-`1m` detail: records first breakouts from every `1m` bar in the bucket (including outside the emit window and during the midday pause); scores on the last bar in the bucket (close, ATP, cumulative volume, ToD RVOL minute key); requires the breakout to still hold at that close; runs `BREAKOUT_VOLUME` and `CANDLE_QUALITY` on the first `1m` bar in the bucket that broke out in the signal direction (or the last bar if the breakout started earlier); ends the stop lookback at the last bar; sets `alert_ts` and `Signal.timestamp` to `bucket_end`.
+  - Effective max breakout age is `max(base_effective, N)` so breakouts early in a bucket are not rejected as stale.
+  - Evaluates the full bucket before persistence, sorts eligible signals by `(|score|, gates passed, rvol)` descending, then inserts through `insert_intraday_signal_if_allowed` so higher-ranked setups win capped slots.
+  - **Pre-OR signals (`INTRADAY_ALLOW_PRE_OR_SIGNALS`, default `false`):** Only for `N > 1` and `bucket_end <= 09:30`. Uses `PDH`/`PDL` only, does **not** persist `intraday_breakouts` (so later OR breakouts are not marked stale), uses session open for `today_open`, and skips the `missing_opening_range` guard. Gates lacking data (e.g., `CONFIRM_5M`, `MARKET_TREND`, `RELATIVE_STRENGTH`) return `None` as usual and reject in `enforce` mode (logged once at startup).
+  - **Midday pause (`INTRADAY_MIDDAY_PAUSE_ENABLED`, default `true`):** Controls whether `[MIDDAY_START, MIDDAY_END)` suppresses intraday alert emission; first breakouts continue to be recorded during the pause.
+  - **Example (`N=5` with pre-OR signals):**
+    ```env
+    INTRADAY_INTERVAL_MINUTES=5
+    INTRADAY_START=09:20
+    INTRADAY_ALLOW_PRE_OR_SIGNALS=true
+    ```
+    Buckets run at `09:20` (`09:15–09:19`), `09:25` (`09:20–09:24`), `09:30` (`09:25–09:29`), and normal OR + `PDH`/`PDL` from `09:35` onward. Intraday log summary buckets and `TOP_OPPORTUNITIES_DIGEST` follow `N` (grading report buckets stay at `15m`); open-trade advisories and the event-driven F&O handler remain per `1m`.
 - **First-breakout tracking (`intraday_breakouts` table):** Every `1m` close after `09:30 IST` that breaks `close > ORH and close > PDH` (bullish) or `close < ORL and close < PDL` (bearish) persists the earliest breakout timestamp for `(trading_day, instrument_key, direction)` — **including during the midday pause** so breakouts that started during `11:30–13:30` cannot alert later as "fresh" at `13:30`. Mid-day restart backfills also rebuild these timestamps across all fetched `1m` bars.
-- **Active window:** `INTRADAY_START (09:31) <= alert_time <= INTRADAY_END (14:45)`, excluding the midday pause `MIDDAY_START (11:30) <= alert_time < MIDDAY_END (13:30)`.
+- **Active window:** `INTRADAY_START (09:31) <= alert_time <= INTRADAY_END (14:45)`, excluding the midday pause `MIDDAY_START (11:30) <= alert_time < MIDDAY_END (13:30)` when `INTRADAY_MIDDAY_PAUSE_ENABLED=true`.
 - **Hard silent skips before scoring:**
   - `candle.interval != "1m"`, missing/incomplete baseline (`pdh`, `pdl`, `orh`, `orl`, or `candle.vwap`/ATP missing, or `candle_complete is False`).
   - Stale or disconnected WebSocket feed (`not stream_manager.is_intraday_safe()`, stale threshold `FEED_STALE_SECONDS = 5s` during market hours).

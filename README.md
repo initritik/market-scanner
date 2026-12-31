@@ -393,11 +393,22 @@ Read at startup (restart to apply). Disabled sections skip their jobs, REST call
 | `SECTOR_FALLBACK_TO_BENCHMARK` | `true` | Uses `Nifty 50 (fallback)` when no dedicated sector index exists |
 | `INTRADAY_RVOL_LOOKBACK_SESSIONS` | `10` | Prior sessions averaged for ToD cumulative RVOL |
 | `INTRADAY_STOP_LOOKBACK_MINUTES` | `15` | Completed `1m` bars used for stop-loss reference |
+| `INTRADAY_INTERVAL_MINUTES` | `1` | Intraday bucket interval in minutes (`1..60`, anchored at `MARKET_OPEN`). `1` keeps per-`1m`-candle scanning; `>1` runs a clock-driven bucket sweep ranked by `(\|score\|, gates passed, rvol)` before caps |
+| `INTRADAY_ALLOW_PRE_OR_SIGNALS` | `false` | When `true` and `INTRADAY_INTERVAL_MINUTES > 1`, buckets ending at or before `09:30` test `PDH`/`PDL` only without persisting `intraday_breakouts` (missing-data gates return `None` and reject in `enforce` mode) |
+| `INTRADAY_MIDDAY_PAUSE_ENABLED` | `true` | Apply `MIDDAY_START`–`MIDDAY_END` mute to intraday alerts (breakouts are still recorded during the pause) |
 | `INTRADAY_START` / `INTRADAY_END` | `09:31` / `14:45` | Active intraday alert window (IST) |
 | `MIDDAY_START` / `MIDDAY_END` | `11:30` / `13:30` | Midday pause window (IST) |
 | `INTRADAY_SQUAREOFF_TIME` | `15:15` | Grading exit cutoff for untriggered/open signals |
 | `INTRADAY_SLIPPAGE_BPS_PER_SIDE` | `5.0` | Adverse slippage per side (bps) for net R / INR |
 | `INTRADAY_MIN_NET_PROFIT_INR` | `0` | Target profit floor for break-even `min_target` (`0` = break-even) |
+
+> **Example — 5-minute intraday buckets starting at 09:20 IST (with pre-OR PDH/PDL signals):**
+> ```env
+> INTRADAY_INTERVAL_MINUTES=5
+> INTRADAY_START=09:20
+> INTRADAY_ALLOW_PRE_OR_SIGNALS=true
+> ```
+> Buckets are anchored at `MARKET_OPEN` (`[09:15, 09:20)`, `[09:20, 09:25)`, `[09:25, 09:30)`, ...). When `INTRADAY_INTERVAL_MINUTES > 1`, the intraday log summary bucket and `TOP_OPPORTUNITIES_DIGEST` follow `N` (grading report buckets stay at `15m`), while open-trade advisories and the event-driven F&O handler stay per `1m`.
 
 > **Deprecated:** `INTRADAY_CHARGES_BPS_ROUND_TRIP` is retained only for backwards compatibility in `config.py` and is unused by grading; it has been replaced by the itemized `CHARGES_*` variables below.
 

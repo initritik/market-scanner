@@ -15,11 +15,18 @@ def _align_1m_start(ts_ist: datetime) -> datetime:
     return ts_ist.replace(second=0, microsecond=0)
 
 
-def _align_15m_start(ts_ist: datetime, market_open: time) -> datetime:
+def _align_interval_start(ts_ist: datetime, market_open: time, interval_minutes: int) -> datetime:
+    """Align ``ts_ist`` down to the ``interval_minutes`` bucket anchored at ``market_open``."""
+    if interval_minutes < 1:
+        raise ValueError("interval_minutes must be >= 1.")
     anchor = datetime.combine(ts_ist.date(), market_open, tzinfo=IST)
     elapsed_minutes = int((ts_ist - anchor).total_seconds() // 60)
-    slot_index = elapsed_minutes // 15
-    return anchor + timedelta(minutes=slot_index * 15)
+    slot_index = elapsed_minutes // interval_minutes
+    return anchor + timedelta(minutes=slot_index * interval_minutes)
+
+
+def _align_15m_start(ts_ist: datetime, market_open: time) -> datetime:
+    return _align_interval_start(ts_ist, market_open, 15)
 
 
 @dataclass(slots=True)
@@ -631,6 +638,32 @@ class CandleAggregator:
             return []
         bars = list(state.bars_1m)
         return bars[-limit:]
+
+    def get_1m_bars_in_window(
+        self,
+        instrument_key: str,
+        start_ts: datetime,
+        end_ts: datetime,
+    ) -> list[Candle]:
+        """Return completed 1m candles with ``start_ts <= timestamp < end_ts`` (oldest to newest)."""
+        start_ist = to_ist(start_ts)
+        end_ist = to_ist(end_ts)
+        if end_ist <= start_ist:
+            return []
+        state = self._states.get(instrument_key)
+        if state is None:
+            return []
+        source: dict[datetime, Candle] = {}
+        if state.full_session_1m:
+            for ts, bar in state.full_session_1m.items():
+                ts_ist = to_ist(ts)
+                if start_ist <= ts_ist < end_ist:
+                    source[ts_ist] = bar
+        for bar in state.bars_1m:
+            ts_ist = to_ist(bar.timestamp)
+            if start_ist <= ts_ist < end_ist:
+                source[ts_ist] = bar
+        return [source[ts] for ts in sorted(source)]
 
     def get_session_1m(self, instrument_key: str, *, trading_day: date | None = None) -> list[Candle]:
         """Return full-session completed 1m candles for keys enabled via ``enable_full_session_1m``."""

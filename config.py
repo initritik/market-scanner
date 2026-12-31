@@ -184,6 +184,9 @@ class Settings:
     sector_fallback_to_benchmark: bool = True
     intraday_rvol_lookback_sessions: int = 10
     intraday_stop_lookback_minutes: int = 15
+    intraday_interval_minutes: int = 1
+    intraday_allow_pre_or_signals: bool = False
+    intraday_midday_pause_enabled: bool = True
     intraday_start: time = time(9, 31)
     intraday_end: time = time(14, 45)
     intraday_squareoff_time: time = time(15, 15)
@@ -481,6 +484,12 @@ class Settings:
             raise ConfigurationError("intraday_rvol_lookback_sessions must be greater than zero.")
         if self.intraday_stop_lookback_minutes < 1:
             raise ConfigurationError("intraday_stop_lookback_minutes must be greater than zero.")
+        if (
+            isinstance(self.intraday_interval_minutes, bool)
+            or not isinstance(self.intraday_interval_minutes, int)
+            or not (1 <= self.intraday_interval_minutes <= 60)
+        ):
+            raise ConfigurationError("intraday_interval_minutes must be an integer within [1, 60].")
 
         # Intraday quality gate modes and thresholds validation
         for gate_field in (
@@ -859,6 +868,9 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         sector_fallback_to_benchmark=_parse_bool(env, "SECTOR_FALLBACK_TO_BENCHMARK", True),
         intraday_rvol_lookback_sessions=_parse_int(env, "INTRADAY_RVOL_LOOKBACK_SESSIONS", 10),
         intraday_stop_lookback_minutes=_parse_int(env, "INTRADAY_STOP_LOOKBACK_MINUTES", 15),
+        intraday_interval_minutes=_parse_int(env, "INTRADAY_INTERVAL_MINUTES", 1),
+        intraday_allow_pre_or_signals=_parse_bool(env, "INTRADAY_ALLOW_PRE_OR_SIGNALS", False),
+        intraday_midday_pause_enabled=_parse_bool(env, "INTRADAY_MIDDAY_PAUSE_ENABLED", True),
         intraday_start=_parse_time(env, "INTRADAY_START", time(9, 31)),
         intraday_end=_parse_time(env, "INTRADAY_END", time(14, 45)),
         intraday_squareoff_time=_parse_time(env, "INTRADAY_SQUAREOFF_TIME", time(15, 15)),
