@@ -99,7 +99,7 @@ class PreopenService:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._last_digest_text: str | None = None
-        self._last_status: dict[str, Any] = {"enabled": settings.preopen_alerts_enabled}
+        self._last_status: dict[str, Any] = {"enabled": settings.preopen_active}
         self._failed_bootstrap_today: tuple[date | None, set[str]] = (None, set())
 
     async def initialize(self) -> None:
@@ -109,7 +109,7 @@ class PreopenService:
         self._initialized = True
 
     def start(self) -> None:
-        if not self._settings.preopen_alerts_enabled:
+        if not self._settings.preopen_active:
             return
         if self._task is not None and not self._task.done():
             return

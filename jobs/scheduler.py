@@ -68,6 +68,9 @@ class ScannerScheduler:
         backup_job: Callable[[], Awaitable[Any]] | None = None,
         top_opportunities_job: Callable[[], Awaitable[Any]] | None = None,
         intraday_candle_handler: Callable[[Candle], Awaitable[Signal | None]] | None = None,
+        trade_action_handler: Callable[[Candle], Awaitable[None]] | None = None,
+        has_open_positions_checker: Callable[[], Awaitable[bool]] | None = None,
+        stream_needed_for_open_positions: bool = False,
         grader: SignalGrader | None = None,
         telegram_bot: ScannerTelegramBot | None = None,
         holiday_checker: Callable[[date], Awaitable[bool]] | None = None,
@@ -92,6 +95,9 @@ class ScannerScheduler:
         self._backup_job = backup_job
         self._top_opportunities_job = top_opportunities_job
         self._intraday_candle_handler = intraday_candle_handler
+        self._trade_action_handler = trade_action_handler
+        self._has_open_positions_checker = has_open_positions_checker
+        self._stream_needed_for_open_positions = bool(stream_needed_for_open_positions)
         self._alerted_job_failures: set[tuple[str, str]] = set()
         self._grader = grader
         self._telegram_bot = telegram_bot
@@ -123,38 +129,43 @@ class ScannerScheduler:
         )
 
     def configure(self) -> None:
-        """Register all Monday-Friday IST scheduled jobs with max_instances=1."""
+        """Register enabled Monday-Friday IST scheduled jobs with max_instances=1."""
         if self._configured:
             return
 
-        jobs: tuple[tuple[str, int, int, Callable[[], Awaitable[Any]]], ...] = (
-            ("PREMARKET_INGESTION", 8, 45, self._run_premarket),
-            ("FNO_BAN_RETRY_0900", 9, 0, self._run_ban_retry_0900),
+        stream_enabled = self._settings.needs_stream or self._stream_needed_for_open_positions
+        candidates: tuple[tuple[bool, str, int, int, Callable[[], Awaitable[Any]]], ...] = (
+            (self._settings.needs_premarket, "PREMARKET_INGESTION", 8, 45, self._run_premarket),
+            (self._settings.needs_ban_list, "FNO_BAN_RETRY_0900", 9, 0, self._run_ban_retry_0900),
             (
+                stream_enabled,
                 "START_WEBSOCKET_STREAM",
                 self._settings.stream_start_time.hour,
                 self._settings.stream_start_time.minute,
                 self._run_start_stream,
             ),
-            ("FNO_BAN_RETRY_0910", 9, 10, self._run_ban_retry_0910),
-            ("READINESS_CHECK", 9, 12, self._run_readiness_check),
+            (self._settings.needs_ban_list, "FNO_BAN_RETRY_0910", 9, 10, self._run_ban_retry_0910),
+            (True, "READINESS_CHECK", 9, 12, self._run_readiness_check),
             (
+                self._settings.needs_fno_warmup,
                 "FNO_CONTRACT_WARMUP",
                 self._settings.fno_contract_warmup_time.hour,
                 self._settings.fno_contract_warmup_time.minute,
                 self._run_fno_contract_warmup,
             ),
-            ("START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
-            ("SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
-            ("MIS_SQUAREOFF_REMINDER", 15, 5, self._run_squareoff_reminder),
-            ("STOP_MARKET_STREAM", 15, 30, self._run_stop_stream),
-            ("SWING_EOD_SCAN", 15, 45, self._run_swing_eod_scan),
-            ("DAILY_SIGNAL_GRADING_AND_REPORT", 15, 50, self._run_daily_grading_and_report),
-            ("DAILY_DATABASE_BACKUP", 15, 55, self._run_daily_backup),
-            ("FINAL_DATABASE_CHECKPOINT", 16, 25, self._run_final_checkpoint),
+            (self._settings.option_chain_alert_active, "START_FNO_POLLING", 9, 20, self._run_start_fno_polling),
+            (self._settings.swing_alert_active, "SWING_GAP_INVALIDATION", 9, 25, self._run_swing_gap_invalidation),
+            (True, "MIS_SQUAREOFF_REMINDER", 15, 5, self._run_squareoff_reminder),
+            (stream_enabled, "STOP_MARKET_STREAM", 15, 30, self._run_stop_stream),
+            (self._settings.swing_alert_active, "SWING_EOD_SCAN", 15, 45, self._run_swing_eod_scan),
+            (True, "DAILY_SIGNAL_GRADING_AND_REPORT", 15, 50, self._run_daily_grading_and_report),
+            (True, "DAILY_DATABASE_BACKUP", 15, 55, self._run_daily_backup),
+            (True, "FINAL_DATABASE_CHECKPOINT", 16, 25, self._run_final_checkpoint),
         )
 
-        for job_id, hour, minute, handler in jobs:
+        for enabled, job_id, hour, minute, handler in candidates:
+            if not enabled:
+                continue
             self._scheduler.add_job(
                 handler,
                 trigger=self._cron(hour, minute),
@@ -166,23 +177,32 @@ class ScannerScheduler:
                 misfire_grace_time=self._misfire_grace_time,
             )
 
-        self._scheduler.add_job(
-            self._run_top_opportunities,
-            trigger=CronTrigger(
-                day_of_week="mon-fri",
-                hour="9-14",
-                minute="0,15,30,45",
-                timezone=IST_ZONE,
-            ),
-            id="TOP_OPPORTUNITIES_DIGEST",
-            name="TOP_OPPORTUNITIES_DIGEST",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-            misfire_grace_time=self._misfire_grace_time,
-        )
+        if self._settings.intraday_alert_active:
+            self._scheduler.add_job(
+                self._run_top_opportunities,
+                trigger=CronTrigger(
+                    day_of_week="mon-fri",
+                    hour="9-14",
+                    minute="0,15,30,45",
+                    timezone=IST_ZONE,
+                ),
+                id="TOP_OPPORTUNITIES_DIGEST",
+                name="TOP_OPPORTUNITIES_DIGEST",
+                replace_existing=True,
+                max_instances=1,
+                coalesce=True,
+                misfire_grace_time=self._misfire_grace_time,
+            )
 
         self._configured = True
+
+    async def _is_stream_needed(self) -> bool:
+        """Return True if any section or open trade/expiry position needs the WebSocket stream."""
+        if self._settings.needs_stream:
+            return True
+        if self._has_open_positions_checker is not None:
+            return bool(await self._has_open_positions_checker())
+        return self._stream_needed_for_open_positions
 
     def start(self) -> None:
         """Configure (if needed) and start the AsyncIOScheduler."""
@@ -300,15 +320,27 @@ class ScannerScheduler:
         alert_time = alert_ts.timetz().replace(tzinfo=None)
 
         # Event-driven F&O breakout check runs across full 09:20-15:00 IST (incl. midday & indices).
-        if self._fno_candle_handler is not None and _FNO_POLL_START_TIME <= alert_time <= _FNO_POLL_STOP_TIME:
+        if (
+            self._settings.fno_alert_active
+            and self._fno_candle_handler is not None
+            and _FNO_POLL_START_TIME <= alert_time <= _FNO_POLL_STOP_TIME
+        ):
             try:
                 await self._fno_candle_handler(candle)
             except Exception as exc:
                 logger.exception("F&O candle handler failed: %s", redact_secrets(str(exc)))
 
-        if self._intraday_candle_handler is None:
-            return None
         if alert_time < self._settings.intraday_start or alert_time > self._settings.intraday_end:
+            return None
+
+        # Open-trade advisories run regardless of INTRADAY_ALERT_ACTIVE, in the same time window.
+        if self._trade_action_handler is not None:
+            try:
+                await self._trade_action_handler(candle)
+            except Exception as exc:
+                logger.exception("Trade action candle handler failed: %s", redact_secrets(str(exc)))
+
+        if not self._settings.intraday_alert_active or self._intraday_candle_handler is None:
             return None
 
         try:
@@ -332,6 +364,8 @@ class ScannerScheduler:
                 pass
 
     async def _fno_polling_loop(self) -> None:
+        if not self._settings.option_chain_alert_active:
+            return
         interval = max(180, min(300, int(self._settings.fno_poll_interval_seconds)))
         while True:
             cycle_start = to_ist(self._clock())
@@ -369,7 +403,7 @@ class ScannerScheduler:
     # ------------------------------------------------------------------
 
     async def _run_premarket(self) -> Any:
-        if self._premarket_job is None:
+        if not self._settings.needs_premarket or self._premarket_job is None:
             return None
         return await self.run_job_with_guard(
             "PREMARKET_INGESTION",
@@ -385,7 +419,7 @@ class ScannerScheduler:
         return await self._run_ban_retry("FNO_BAN_RETRY_0910")
 
     async def _run_ban_retry(self, job_name: str) -> Any:
-        if self._ban_retry_job is None:
+        if not self._settings.needs_ban_list or self._ban_retry_job is None:
             return None
         trading_day = to_ist(self._clock()).date()
         status = await self._repo.get_fno_ban_status(trading_day)
@@ -398,7 +432,7 @@ class ScannerScheduler:
         return await self.run_job_with_guard(job_name, self._ban_retry_job)
 
     async def _run_start_stream(self, *, allow_restart: bool = False) -> Any:
-        if self._start_stream_job is None:
+        if self._start_stream_job is None or not await self._is_stream_needed():
             return None
         retry = ("FAILED", "COMPLETED") if allow_restart else ("FAILED",)
         return await self.run_job_with_guard(
@@ -408,11 +442,14 @@ class ScannerScheduler:
         )
 
     async def _run_fno_contract_warmup(self) -> Any:
-        if self._fno_contract_warmup_job is None:
+        if not self._settings.needs_fno_warmup or self._fno_contract_warmup_job is None:
             return None
         return await self.run_job_with_guard("FNO_CONTRACT_WARMUP", self._fno_contract_warmup_job)
 
     async def _run_start_fno_polling(self, *, allow_restart: bool = False) -> Any:
+        if not self._settings.option_chain_alert_active:
+            return None
+
         async def _launch() -> None:
             if self._fno_poll_task is not None and not self._fno_poll_task.done():
                 return
@@ -426,7 +463,7 @@ class ScannerScheduler:
         )
 
     async def _run_swing_gap_invalidation(self) -> Any:
-        if self._swing_gap_job is None:
+        if not self._settings.swing_alert_active or self._swing_gap_job is None:
             return None
         return await self.run_job_with_guard("SWING_GAP_INVALIDATION", self._swing_gap_job)
 
@@ -441,6 +478,9 @@ class ScannerScheduler:
         return await self.run_job_with_guard("MIS_SQUAREOFF_REMINDER", _remind)
 
     async def _run_stop_stream(self) -> Any:
+        if not await self._is_stream_needed():
+            return None
+
         async def _stop() -> None:
             await self._stop_fno_polling()
             if self._stop_stream_job is not None:
@@ -449,7 +489,7 @@ class ScannerScheduler:
         return await self.run_job_with_guard("STOP_MARKET_STREAM", _stop)
 
     async def _run_swing_eod_scan(self) -> Any:
-        if self._swing_scan_job is None:
+        if not self._settings.swing_alert_active or self._swing_scan_job is None:
             return None
         return await self.run_job_with_guard("SWING_EOD_SCAN", self._swing_scan_job)
 
@@ -488,7 +528,7 @@ class ScannerScheduler:
         )
 
     async def _run_top_opportunities(self) -> Any:
-        if self._top_opportunities_job is None:
+        if not self._settings.intraday_alert_active or self._top_opportunities_job is None:
             return None
         current_ist = to_ist(self._clock())
         trading_day = current_ist.date()

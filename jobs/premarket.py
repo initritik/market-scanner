@@ -333,6 +333,7 @@ async def run_premarket(
     daily_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
     intraday_candles_fetcher: Callable[..., Awaitable[list[Candle]]] | None = None,
     option_contracts_fetcher: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+    extra_protected_keys: set[str] | frozenset[str] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """Execute the full pre-market ingestion pipeline for ``trading_date`` (IST)."""
@@ -367,6 +368,11 @@ async def run_premarket(
         "fno_enabled": False,
         "elapsed_seconds": 0.0,
     }
+
+    if not settings.needs_premarket:
+        result["skipped_reason"] = "all_sections_disabled"
+        logger.info("Pre-market (%s): skipped — all sections disabled.", effective_date.isoformat())
+        return result
 
     retry_statuses = ("FAILED", "TOKEN_EXPIRED", "COMPLETED") if force else ("FAILED", "TOKEN_EXPIRED")
     job_id = await repository.start_job(
@@ -473,137 +479,152 @@ async def run_premarket(
         rvol_start = history_end - timedelta(days=_MAX_1M_HISTORY_RANGE_DAYS)
         rvol_lookback_sessions = settings.intraday_rvol_lookback_sessions
         tod_rvol_complete_count = 0
-
-        benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50")).casefold()
-        nifty_inst = next(
-            (i for i in universe["index_instruments"] if i.name.casefold() == benchmark_name),
-            None,
-        )
-        nifty_candles: list[Candle] = []
-        if nifty_inst is not None:
-            nifty_candles = await fetch_daily(rest_client, nifty_inst.instrument_key, daily_start, history_end)
-
-        sector_candles_cache: dict[str, list[Candle]] = {}
-        index_keys_present = {i.instrument_key for i in universe["index_instruments"]}
-        for idx_inst in universe["index_instruments"]:
-            if nifty_inst is not None and idx_inst.instrument_key == nifty_inst.instrument_key:
-                sector_candles_cache[idx_inst.instrument_key] = nifty_candles
-            else:
-                try:
-                    sector_candles_cache[idx_inst.instrument_key] = await fetch_daily(
-                        rest_client, idx_inst.instrument_key, daily_start, history_end
-                    )
-                except (UpstoxAPIError, DataValidationError) as exc:
-                    logger.warning("Sector daily candle fetch failed for %s: %s", idx_inst.instrument_key, exc)
-                    sector_candles_cache[idx_inst.instrument_key] = []
-
         baselines_by_eq_key: dict[str, dict[str, Any]] = {}
         baseline_count = 0
 
-        # Persist index baselines (previous-session close for live intraday index/sector state).
-        for idx_inst in universe["index_instruments"]:
-            idx_candles = sector_candles_cache.get(idx_inst.instrument_key) or []
-            if not idx_candles:
-                continue
-            idx_computed = compute_daily_baseline(idx_candles, nifty_candles, None)
-            await repository.upsert_daily_baseline(
-                _baseline_row_from_computed(
-                    idx_computed,
-                    effective_date,
-                    instrument_key=idx_inst.instrument_key,
-                )
+        if settings.needs_daily_baselines:
+            benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50")).casefold()
+            nifty_inst = next(
+                (i for i in universe["index_instruments"] if i.name.casefold() == benchmark_name),
+                None,
             )
+            nifty_candles: list[Candle] = []
+            if nifty_inst is not None:
+                nifty_candles = await fetch_daily(rest_client, nifty_inst.instrument_key, daily_start, history_end)
 
-        for eq in universe["equity_instruments"]:
-            try:
-                stock_daily = await fetch_daily(rest_client, eq.instrument_key, daily_start, history_end)
-            except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning("Daily candle fetch failed for %s: %s", eq.trading_symbol, exc)
-                continue
-
-            try:
-                bars_1m = await fetch_intraday(
-                    rest_client, eq.instrument_key, "minutes", 1, rvol_start, history_end
-                )
-                rvol_info = calculate_tod_cumulative_rvol_baseline(
-                    bars_1m,
-                    sessions=rvol_lookback_sessions,
-                    market_open=settings.market_open,
-                    market_close=settings.market_close,
-                )
-                await repository.upsert_intraday_volume_baseline(
-                    eq.instrument_key,
-                    effective_date,
-                    rvol_info["baseline_by_minute"],
-                    sessions_used=rvol_info["sessions_used"],
-                    is_complete=rvol_info["is_complete"],
-                )
-                if rvol_info["is_complete"]:
-                    tod_rvol_complete_count += 1
+            sector_candles_cache: dict[str, list[Candle]] = {}
+            index_keys_present = {i.instrument_key for i in universe["index_instruments"]}
+            for idx_inst in universe["index_instruments"]:
+                if nifty_inst is not None and idx_inst.instrument_key == nifty_inst.instrument_key:
+                    sector_candles_cache[idx_inst.instrument_key] = nifty_candles
                 else:
-                    logger.info(
-                        "Insufficient 1m time-of-day RVOL history for %s (%d/%d sessions).",
-                        eq.trading_symbol,
-                        rvol_info["sessions_used"],
-                        rvol_lookback_sessions,
-                    )
-            except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning("1m RVOL candle fetch failed for %s: %s", eq.trading_symbol, exc)
+                    try:
+                        sector_candles_cache[idx_inst.instrument_key] = await fetch_daily(
+                            rest_client, idx_inst.instrument_key, daily_start, history_end
+                        )
+                    except (UpstoxAPIError, DataValidationError) as exc:
+                        logger.warning("Sector daily candle fetch failed for %s: %s", idx_inst.instrument_key, exc)
+                        sector_candles_cache[idx_inst.instrument_key] = []
 
-            sector_candles = (
-                sector_candles_cache.get(eq.sector_index_key)
-                if eq.sector_index_key and eq.sector_index_key in index_keys_present
-                else None
-            )
-            computed = compute_daily_baseline(stock_daily, nifty_candles, sector_candles)
-            baseline_row = _baseline_row_from_computed(
-                computed,
-                effective_date,
-                instrument_key=eq.instrument_key,
-                rvol_baseline_volume=None,
-            )
-            baselines_by_eq_key[eq.instrument_key] = baseline_row
-            await repository.upsert_daily_baseline(baseline_row)
-            baseline_count += 1
+            # Persist index baselines (previous-session close for live intraday index/sector state).
+            for idx_inst in universe["index_instruments"]:
+                idx_candles = sector_candles_cache.get(idx_inst.instrument_key) or []
+                if not idx_candles:
+                    continue
+                idx_computed = compute_daily_baseline(idx_candles, nifty_candles, None)
+                await repository.upsert_daily_baseline(
+                    _baseline_row_from_computed(
+                        idx_computed,
+                        effective_date,
+                        instrument_key=idx_inst.instrument_key,
+                    )
+                )
+
+            for eq in universe["equity_instruments"]:
+                try:
+                    stock_daily = await fetch_daily(rest_client, eq.instrument_key, daily_start, history_end)
+                except (UpstoxAPIError, DataValidationError) as exc:
+                    logger.warning("Daily candle fetch failed for %s: %s", eq.trading_symbol, exc)
+                    continue
+
+                if settings.needs_tod_rvol_baselines:
+                    try:
+                        bars_1m = await fetch_intraday(
+                            rest_client, eq.instrument_key, "minutes", 1, rvol_start, history_end
+                        )
+                        rvol_info = calculate_tod_cumulative_rvol_baseline(
+                            bars_1m,
+                            sessions=rvol_lookback_sessions,
+                            market_open=settings.market_open,
+                            market_close=settings.market_close,
+                        )
+                        await repository.upsert_intraday_volume_baseline(
+                            eq.instrument_key,
+                            effective_date,
+                            rvol_info["baseline_by_minute"],
+                            sessions_used=rvol_info["sessions_used"],
+                            is_complete=rvol_info["is_complete"],
+                        )
+                        if rvol_info["is_complete"]:
+                            tod_rvol_complete_count += 1
+                        else:
+                            logger.info(
+                                "Insufficient 1m time-of-day RVOL history for %s (%d/%d sessions).",
+                                eq.trading_symbol,
+                                rvol_info["sessions_used"],
+                                rvol_lookback_sessions,
+                            )
+                    except (UpstoxAPIError, DataValidationError) as exc:
+                        logger.warning("1m RVOL candle fetch failed for %s: %s", eq.trading_symbol, exc)
+
+                sector_candles = (
+                    sector_candles_cache.get(eq.sector_index_key)
+                    if eq.sector_index_key and eq.sector_index_key in index_keys_present
+                    else None
+                )
+                computed = compute_daily_baseline(stock_daily, nifty_candles, sector_candles)
+                baseline_row = _baseline_row_from_computed(
+                    computed,
+                    effective_date,
+                    instrument_key=eq.instrument_key,
+                    rvol_baseline_volume=None,
+                )
+                baselines_by_eq_key[eq.instrument_key] = baseline_row
+                await repository.upsert_daily_baseline(baseline_row)
+                baseline_count += 1
+        else:
+            logger.info("Skipping premarket step 5 (daily baselines & 1m RVOL): not required by active sections.")
 
         # 6. Historical futures OI (near + next month for combined expiry-roll continuity).
-        oi_start = history_end - timedelta(days=_FUTURES_OI_LOOKBACK_DAYS)
-        near_fut_keys = {fut.instrument_key for fut in universe["nearest_futures"]}
-        for fut in [*universe["nearest_futures"], *universe.get("next_futures", ())]:
-            try:
-                fut_candles = await fetch_daily(rest_client, fut.instrument_key, oi_start, history_end)
-            except (UpstoxAPIError, DataValidationError) as exc:
-                logger.warning("Futures daily candle fetch failed for %s: %s", fut.trading_symbol, exc)
-                continue
-
-            last_oi: int | None = None
-            for bar in fut_candles:
-                if bar.oi_close is None or fut.expiry_date is None:
+        if settings.needs_futures_oi:
+            oi_start = history_end - timedelta(days=_FUTURES_OI_LOOKBACK_DAYS)
+            near_fut_keys = {fut.instrument_key for fut in universe["nearest_futures"]}
+            for fut in [*universe["nearest_futures"], *universe.get("next_futures", ())]:
+                try:
+                    fut_candles = await fetch_daily(rest_client, fut.instrument_key, oi_start, history_end)
+                except (UpstoxAPIError, DataValidationError) as exc:
+                    logger.warning("Futures daily candle fetch failed for %s: %s", fut.trading_symbol, exc)
                     continue
-                await repository.save_futures_oi(
-                    instrument_key=fut.instrument_key,
-                    symbol=fut.underlying_symbol or fut.trading_symbol,
-                    expiry_date=fut.expiry_date,
-                    trading_day=to_ist(bar.timestamp).date(),
-                    closing_price=bar.close,
-                    open_interest=bar.oi_close,
-                )
-                last_oi = bar.oi_close
 
-            if fut.instrument_key in near_fut_keys and last_oi is not None and fut.underlying_key in baselines_by_eq_key:
-                baseline_row = baselines_by_eq_key[fut.underlying_key]
-                baseline_row["previous_futures_oi"] = last_oi
-                await repository.upsert_daily_baseline(baseline_row)
+                last_oi: int | None = None
+                for bar in fut_candles:
+                    if bar.oi_close is None or fut.expiry_date is None:
+                        continue
+                    await repository.save_futures_oi(
+                        instrument_key=fut.instrument_key,
+                        symbol=fut.underlying_symbol or fut.trading_symbol,
+                        expiry_date=fut.expiry_date,
+                        trading_day=to_ist(bar.timestamp).date(),
+                        closing_price=bar.close,
+                        open_interest=bar.oi_close,
+                    )
+                    last_oi = bar.oi_close
+
+                if fut.instrument_key in near_fut_keys and last_oi is not None and fut.underlying_key in baselines_by_eq_key:
+                    baseline_row = baselines_by_eq_key[fut.underlying_key]
+                    baseline_row["previous_futures_oi"] = last_oi
+                    await repository.upsert_daily_baseline(baseline_row)
+        else:
+            logger.info("Skipping premarket step 6 (historical futures OI): not required by active sections.")
 
         # 7. F&O contract discovery (actual keys & lot sizes, no assumed expiry weekdays).
+        all_option_underlyings = list(universe["option_chain_underlying_keys"])
+        if settings.needs_all_option_contracts:
+            target_option_underlyings = all_option_underlyings
+        elif settings.expiry_active:
+            index_key_set = {i.instrument_key for i in universe["index_instruments"]}
+            target_option_underlyings = [k for k in all_option_underlyings if k in index_key_set]
+        else:
+            target_option_underlyings = []
+
+        skip_option_deactivation_underlyings: set[str] = set(all_option_underlyings) - set(target_option_underlyings)
         discovered_options: dict[str, Instrument] = {}
-        failed_option_underlyings: set[str] = set()
-        for underlying_key in universe["option_chain_underlying_keys"]:
+        for underlying_key in target_option_underlyings:
             try:
                 contracts = await fetch_contracts(rest_client, underlying_key)
             except (UpstoxAPIError, DataValidationError) as exc:
                 logger.warning("Option contract discovery failed for %s: %s", underlying_key, exc)
-                failed_option_underlyings.add(underlying_key)
+                skip_option_deactivation_underlyings.add(underlying_key)
                 continue
 
             for contract in contracts:
@@ -623,14 +644,16 @@ async def run_premarket(
                     active=True,
                 )
 
-        if discovered_options:
+        if not target_option_underlyings:
+            logger.info("Skipping premarket step 7 (option contract discovery): not required by active sections.")
+        elif discovered_options:
             instrument_count += await repository.upsert_instruments(list(discovered_options.values()))
 
         # Optional BSE SENSEX-only BOD ingestion for the isolated expiry-day module.
-        bse_sensex_keys: set[str] = set()
-        if settings.expiry_alerts_enabled or settings.expiry_shadow_mode:
-            from upstox.instruments import SENSEX_INDEX_KEY, download_bse_bod_file, parse_bse_sensex_bod_file
+        from upstox.instruments import SENSEX_INDEX_KEY, download_bse_bod_file, parse_bse_sensex_bod_file
 
+        bse_sensex_keys: set[str] = set()
+        if settings.needs_bse_sensex:
             try:
                 bse_dest = effective_cache / "BSE.json.gz"
                 bse_path = await download_bse_bod_file(bse_dest, transport=transport)
@@ -640,11 +663,18 @@ async def run_premarket(
                     bse_sensex_keys = {inst.instrument_key for inst in bse_sensex}
                     logger.info("Ingested %d BSE SENSEX instrument(s) for isolated expiry module.", len(bse_sensex))
             except (UpstoxAPIError, DataValidationError) as exc:
-                failed_option_underlyings.add(SENSEX_INDEX_KEY)
+                skip_option_deactivation_underlyings.add(SENSEX_INDEX_KEY)
                 existing_sensex_idx = await repository.get_instrument(SENSEX_INDEX_KEY)
                 if existing_sensex_idx is not None and existing_sensex_idx.active:
                     bse_sensex_keys.add(SENSEX_INDEX_KEY)
                 logger.warning("BSE SENSEX BOD ingestion failed (NSE premarket unaffected): %s", exc)
+        else:
+            # Never deactivate existing unexpired BSE SENSEX options simply because BSE ingestion was skipped.
+            skip_option_deactivation_underlyings.add(SENSEX_INDEX_KEY)
+            existing_sensex_idx = await repository.get_instrument(SENSEX_INDEX_KEY)
+            if existing_sensex_idx is not None and existing_sensex_idx.active:
+                bse_sensex_keys.add(SENSEX_INDEX_KEY)
+            logger.info("Skipping BSE SENSEX BOD ingestion: expiry module is disabled.")
 
         # Reconcile active flags only after BOD, Nifty 50, and universe ingestion succeeded.
         keep_keys = {
@@ -656,11 +686,25 @@ async def run_premarket(
             *bse_sensex_keys,
         }
         protected_keys = await repository.get_open_trade_instrument_keys(include_underlyings=True)
+        if extra_protected_keys is not None:
+            protected_keys = protected_keys | set(extra_protected_keys)
+        elif hasattr(repository, "_db"):
+            try:
+                from scanners.expiry.repository import ExpiryRepository
+
+                for pos in await ExpiryRepository(repository._db).get_open_positions():
+                    protected_keys.add(pos.index_key)
+                    for leg in pos.legs:
+                        if leg.status == "OPEN":
+                            protected_keys.add(leg.instrument_key)
+            except Exception as exc:
+                logger.warning("Could not load open expiry position keys for protection: %s", exc)
+
         deactivated_count = await repository.deactivate_instruments(
             keep_keys=keep_keys,
             protected_keys=protected_keys,
             as_of=effective_date,
-            skip_option_deactivation_for_underlyings=failed_option_underlyings,
+            skip_option_deactivation_for_underlyings=skip_option_deactivation_underlyings,
         )
         if deactivated_count:
             logger.info(
@@ -671,31 +715,36 @@ async def run_premarket(
 
         # 8. NSE F&O ban list (never reuse a previous day's list).
         banned_symbols: list[str] = []
-        fno_enabled = True
+        fno_enabled = False
         ban_warning: str | None = None
-        try:
-            banned_symbols = await fetch_ban(
-                ban_csv_url,
-                trading_day=effective_date,
-                cache_path=effective_cache / f"fno_ban_{effective_date.isoformat()}.json",
-                transport=transport,
-            )
-            await repository.save_fno_ban_status(
-                effective_date,
-                fetched_ok=True,
-                banned_symbols=banned_symbols,
-            )
-        except (UpstoxAPIError, DataValidationError) as exc:
-            fno_enabled = False
-            banned_symbols = []
-            ban_warning = f"F&O ban list unverified ({exc}); fresh stock-F&O signals disabled."
-            logger.error(ban_warning)
-            await repository.save_fno_ban_status(
-                effective_date,
-                fetched_ok=False,
-                banned_symbols=(),
-                error_message=str(exc),
-            )
+        if settings.needs_ban_list:
+            fno_enabled = True
+            try:
+                banned_symbols = await fetch_ban(
+                    ban_csv_url,
+                    trading_day=effective_date,
+                    cache_path=effective_cache / f"fno_ban_{effective_date.isoformat()}.json",
+                    transport=transport,
+                )
+                await repository.save_fno_ban_status(
+                    effective_date,
+                    fetched_ok=True,
+                    banned_symbols=banned_symbols,
+                )
+            except (UpstoxAPIError, DataValidationError) as exc:
+                fno_enabled = False
+                banned_symbols = []
+                ban_warning = f"F&O ban list unverified ({exc}); fresh stock-F&O signals disabled."
+                logger.error(ban_warning)
+                await repository.save_fno_ban_status(
+                    effective_date,
+                    fetched_ok=False,
+                    banned_symbols=(),
+                    error_message=str(exc),
+                )
+        else:
+            result["ban_list_skipped"] = True
+            logger.info("Skipping premarket step 8 (F&O ban list): not required by active sections.")
 
         elapsed_seconds = round(time_mod.monotonic() - started_mono, 2)
         result["instrument_count"] = instrument_count

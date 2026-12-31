@@ -122,8 +122,25 @@ class ExpiryManager:
         self._backfilled_indices_day: dict[str, date] = {}
         self._subscribed_expiry_index_keys: set[str] = set()
         self._resumed_day: date | None = None
+        self._monitor_only: bool = False
+        self._warned_monitor_only_day: date | None = None
         self._task: asyncio.Task[None] | None = None
         self._running = False
+
+    async def has_open_positions(self, trading_day: date | None = None) -> bool:
+        """Return True if any open expiry position exists (for ``trading_day`` or any day)."""
+        return bool(await self._repo.get_open_positions(trading_day))
+
+    async def get_open_position_keys(self, trading_day: date | None = None) -> set[str]:
+        """Return index and open-leg instrument keys for all open expiry positions."""
+        positions = await self._repo.get_open_positions(trading_day)
+        keys: set[str] = set()
+        for pos in positions:
+            keys.add(pos.index_key)
+            for leg in pos.legs:
+                if leg.status == "OPEN":
+                    keys.add(leg.instrument_key)
+        return keys
 
     async def get_expiring_indices(self, trading_day: date) -> list[str]:
         """Inspect DB contracts only (zero REST calls) to determine today's expiring indices."""
@@ -232,15 +249,24 @@ class ExpiryManager:
 
         self._backfilled_indices_day[index_symbol] = trading_day
 
-    async def resume_on_startup(self, trading_day: date) -> dict[str, Any]:
-        """Reload open expiry positions and re-subscribe legs + expiring indices after restart."""
+    async def resume_on_startup(
+        self,
+        trading_day: date,
+        *,
+        monitor_only: bool = False,
+    ) -> dict[str, Any]:
+        """Reload open expiry positions and re-subscribe legs (and expiring indices when active)."""
         self._resumed_day = trading_day
         now_dt = to_ist(self._clock())
-        expiring = await self.get_expiring_indices(trading_day)
-        for idx_sym in expiring:
-            await self._prepare_expiring_index(idx_sym, trading_day, now_dt)
+        effective_monitor_only = bool(monitor_only or not self._settings.expiry_active)
+        if not effective_monitor_only:
+            expiring = await self.get_expiring_indices(trading_day)
+            for idx_sym in expiring:
+                await self._prepare_expiring_index(idx_sym, trading_day, now_dt)
 
         positions = await self._repo.get_open_positions(trading_day)
+        if effective_monitor_only and not positions:
+            positions = await self._repo.get_open_positions()
         keys: set[str] = set()
         for pos in positions:
             keys.add(pos.index_key)
@@ -251,8 +277,11 @@ class ExpiryManager:
             await self._stream_manager.subscribe_active_trade_instruments(sorted(keys))
         return {"open_positions": len(positions), "resubscribed_keys": sorted(keys)}
 
-    def start(self) -> None:
-        if self._running or not (self._settings.expiry_alerts_enabled or self._settings.expiry_shadow_mode):
+    def start(self, *, monitor_only: bool = False) -> None:
+        self._monitor_only = bool(monitor_only)
+        if self._running:
+            return
+        if not self._settings.expiry_active and not self._monitor_only:
             return
         self._running = True
         self._task = asyncio.create_task(self.run_loop(), name="expiry-day-manager")
@@ -408,7 +437,7 @@ class ExpiryManager:
 
         rec_id = f"xrec-{uuid4().hex[:12]}"
         slot_key = now_dt.strftime("%Y-%m-%d:%H:%M")
-        is_shadow = bool(self._settings.expiry_shadow_mode or not self._settings.expiry_alerts_enabled)
+        is_shadow = self._settings.expiry_effective_shadow
         rec["id"] = rec_id
         rec["trading_day"] = trading_day.isoformat()
         rec["alert_key"] = f"EXPIRY:{slot_key}:{index_symbol}"
@@ -830,22 +859,41 @@ class ExpiryManager:
         }
 
     async def tick_once(self) -> dict[str, Any]:
-        """Execute one isolated check cycle (no-op when disabled or on non-expiry days!)."""
-        if not (self._settings.expiry_alerts_enabled or self._settings.expiry_shadow_mode):
-            return {"active": False, "reason": "disabled"}
+        """Execute one isolated check cycle (no-op when disabled w/o open positions or on non-expiry days)."""
         now_dt = to_ist(self._clock())
         trading_day = now_dt.date()
-        if not is_weekday(trading_day):
-            return {"active": False, "reason": "weekend"}
-
-        expiring = await self.get_expiring_indices(trading_day)
-        open_positions = await self._repo.get_open_positions(trading_day)
-        if not expiring and not open_positions:
-            # Non-expiry day: ZERO API calls, ZERO subscriptions, ZERO messages!
-            return {"active": False, "reason": "non_expiry_day"}
+        is_active = self._settings.expiry_active
+        if not is_active:
+            open_positions = await self._repo.get_open_positions(trading_day)
+            if not open_positions:
+                open_positions = await self._repo.get_open_positions()
+            if not open_positions:
+                return {"active": False, "reason": "disabled"}
+            if self._warned_monitor_only_day != trading_day:
+                self._warned_monitor_only_day = trading_day
+                logger.warning(
+                    "Expiry alerts are disabled, but %d open expiry position(s) exist; "
+                    "monitoring open positions only (no new scans or recommendations).",
+                    len(open_positions),
+                )
+            if not is_weekday(trading_day):
+                return {"active": False, "reason": "weekend"}
+            monitor_only = True
+            expiring: list[str] = []
+            send_monitoring_alerts = not self._settings.expiry_shadow_mode
+        else:
+            if not is_weekday(trading_day):
+                return {"active": False, "reason": "weekend"}
+            monitor_only = bool(self._monitor_only)
+            expiring = [] if monitor_only else await self.get_expiring_indices(trading_day)
+            open_positions = await self._repo.get_open_positions(trading_day)
+            if not expiring and not open_positions:
+                # Non-expiry day: ZERO API calls, ZERO subscriptions, ZERO messages!
+                return {"active": False, "reason": "non_expiry_day"}
+            send_monitoring_alerts = not self._settings.expiry_effective_shadow
 
         if self._resumed_day != trading_day:
-            await self.resume_on_startup(trading_day)
+            await self.resume_on_startup(trading_day, monitor_only=monitor_only)
 
         cur_time = now_dt.timetz().replace(tzinfo=None)
         session = await self._repo.get_session(trading_day)
@@ -855,7 +903,8 @@ class ExpiryManager:
         # 1. 15-minute recommendations from 09:30 to 14:45 IST (INCLUDING 11:30-13:30 midday!).
         # Each scan is isolated so a failure never blocks position monitoring or outcomes.
         if (
-            expiring
+            not monitor_only
+            and expiring
             and not session["recommendations_stopped"]
             and self._settings.expiry_scan_start <= cur_time <= self._settings.expiry_scan_end
         ):
@@ -884,7 +933,7 @@ class ExpiryManager:
             try:
                 if after_close:
                     reminded_day = pos.basket.get("post_close_reminded_day")
-                    if reminded_day != trading_day.isoformat() and not self._settings.expiry_shadow_mode:
+                    if reminded_day != trading_day.isoformat() and send_monitoring_alerts:
                         new_basket = dict(pos.basket)
                         new_basket["post_close_reminded_day"] = trading_day.isoformat()
                         await self._repo.update_position(pos.id, {"basket_json": new_basket})
@@ -905,7 +954,7 @@ class ExpiryManager:
                     or (now_dt - pos.last_status_sent_at).total_seconds() >= self._settings.expiry_status_interval_seconds
                 )
                 send_immediate = bool(snap["immediate"]) and pos.last_immediate_key != imm_key
-                if (due_periodic or send_immediate) and self._send_status is not None and not self._settings.expiry_shadow_mode:
+                if (due_periodic or send_immediate) and self._send_status is not None and send_monitoring_alerts:
                     if await self._send_status(snap):
                         statuses_sent += 1
                         updates: dict[str, Any] = {"last_status_sent_at": now_dt}
@@ -923,7 +972,7 @@ class ExpiryManager:
                 await self._alert_error_once(trading_day, exc)
 
         # 3. Record outcomes after 15m, 30m, 60m, and at 15:15 IST.
-        if expiring:
+        if not monitor_only and expiring:
             try:
                 await self._update_outcomes(trading_day, now_dt)
             except asyncio.CancelledError:
@@ -933,6 +982,7 @@ class ExpiryManager:
 
         return {
             "active": True,
+            "monitor_only": monitor_only,
             "expiring": expiring,
             "recommendations": recs_generated,
             "open_positions": len(open_positions),

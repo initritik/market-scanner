@@ -358,6 +358,21 @@ See [`.env.example`](.env.example) for the complete starter template. All defaul
 | `MIN_FREE_DISK_MB` | `500` | Low-disk warning threshold on backup |
 | `LOG_LEVEL` / `LOG_PATH` | `INFO` / `logs/scanner.log` | Log verbosity and file destination |
 
+### Per-Section On/Off Switches
+
+Read at startup (restart to apply). Disabled sections skip their jobs, REST calls, background tasks, and queue work; shared work runs only when at least one active section (or open trade / open expiry position) needs it.
+
+| Variable | Default | Controls |
+| :--- | :--- | :--- |
+| `INTRADAY_ALERT_ACTIVE` | `true` | Intraday `1m` scanner and `TOP_OPPORTUNITIES_DIGEST` (open-trade stop/trail advisories still run in the same window) |
+| `FNO_ALERT_ACTIVE` | `true` | Event-driven F&O breakout path (`_fno_candle_handler`, priority queue, and worker) |
+| `OPTION_CHAIN_ALERT_ACTIVE` | `true` | Periodic option-chain sweep (`_fno_polling_loop` / `FNOScanner.poll_all`) |
+| `SWING_ALERT_ACTIVE` | `true` | `09:25` gap invalidation and `15:45` EOD swing scan |
+| `EXPIRY_ALERT_ACTIVE` | *(unset -> legacy)* | Expiry-day option chain module. If set, wins (`false` = fully off even if legacy keys are `true`). If unset, falls back to `EXPIRY_ALERTS_ENABLED or EXPIRY_SHADOW_MODE`. When `true` and `EXPIRY_ALERTS_ENABLED=false` (or `EXPIRY_SHADOW_MODE=true`), runs in shadow mode; `EXPIRY_MAX_LOSS_*` is required only when live suggestions are sent. Existing open expiry positions stay monitored (with a warning, no new scans). |
+| `PREOPEN_ALERT_ACTIVE` | *(unset -> legacy)* | `09:10 IST` pre-open scanner. If set, wins over `PREOPEN_ALERTS_ENABLED`; otherwise falls back to the legacy key. |
+
+> Trades, history, square-off reminder (`15:05`), grading/daily summary (`15:50`), backup (`15:55`), checkpoint (`16:25`), `/positions`, `/close_trade`, readiness (`09:12`), and `/status` stay active regardless of section switches.
+
 ### Intraday Core & Grading
 
 | Variable | Default | Purpose |

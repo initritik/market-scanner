@@ -52,6 +52,10 @@ def format_recovery_message(report: dict[str, Any]) -> str:
     if already_done:
         lines.append(f"Already completed: {', '.join(already_done)}")
 
+    disabled = report.get("disabled") or []
+    if disabled:
+        lines.append(f"Disabled: {', '.join(disabled)}")
+
     backfill = report.get("backfill")
     if isinstance(backfill, dict):
         lines.append(
@@ -115,6 +119,7 @@ async def run_startup_recovery(
         "interrupted_jobs": [],
         "recovered": [],
         "already_completed": [],
+        "disabled": [],
         "not_recovered": [],
         "restored": {},
         "backfill": None,
@@ -168,11 +173,13 @@ async def run_startup_recovery(
     # 4. Dependency 1: Premarket (due at 08:45 IST).
     premarket_usable = True
     token_expired = False
-    if current_time >= _PREMARKET_TIME:
+    if not settings.needs_premarket:
+        report["disabled"].append("PREMARKET_INGESTION")
+    elif current_time >= _PREMARKET_TIME:
         if pm_sched_status == "COMPLETED" or pm_inner_status == "COMPLETED":
             report["already_completed"].append("PREMARKET_INGESTION")
             # Retry only the F&O ban list once on restart if premarket succeeded earlier without it.
-            if ban_retry_fn is not None:
+            if settings.needs_ban_list and ban_retry_fn is not None:
                 ban_state = await repository.get_fno_ban_status(trading_day)
                 if not ban_state["fetched_ok"]:
                     retry_res = await ban_retry_fn(trading_day)
@@ -211,14 +218,24 @@ async def run_startup_recovery(
 
     has_instruments = bool(await repository.get_active_instruments())
     can_use_market_data = has_instruments and not token_expired
-    if current_time >= _PREMARKET_TIME and not premarket_usable and has_instruments and not token_expired:
+    if (
+        settings.needs_premarket
+        and current_time >= _PREMARKET_TIME
+        and not premarket_usable
+        and has_instruments
+        and not token_expired
+    ):
         logger.warning(
             "Premarket did not complete, but active instruments exist in DB; continuing recovery in degraded mode."
         )
 
     # 6. Dependency 2: WebSocket stream (09:10 - 15:30 IST; live service restarts on crash).
-    if settings.stream_start_time <= current_time < settings.market_close:
-        if can_use_market_data:
+    stream_check = getattr(scheduler, "_is_stream_needed", None)
+    stream_needed = bool(await stream_check()) if callable(stream_check) else settings.needs_stream
+    if not stream_needed:
+        report["disabled"].append("START_WEBSOCKET_STREAM")
+    elif settings.stream_start_time <= current_time < settings.market_close:
+        if (has_instruments or not settings.needs_stream) and not token_expired:
             await scheduler._run_start_stream(allow_restart=True)
             stream_status = await repository.get_job_status(f"START_WEBSOCKET_STREAM:{day_iso}")
             if stream_status == "COMPLETED":
@@ -232,7 +249,9 @@ async def run_startup_recovery(
         report["not_recovered"].append("START_WEBSOCKET_STREAM (market_closed)")
 
     # 7. Mid-day intraday backfill (09:15 - 15:30 IST): rebuild OR and recent 1m bars with zero historical alerts.
-    if settings.market_open <= current_time < settings.market_close:
+    if not settings.needs_startup_backfill:
+        report["disabled"].append("INTRADAY_BACKFILL")
+    elif settings.market_open <= current_time < settings.market_close:
         if can_use_market_data:
             backfill_stats = await backfill_fn(trading_day, now_dt)
             report["backfill"] = backfill_stats
@@ -251,7 +270,9 @@ async def run_startup_recovery(
             report["not_recovered"].append(f"INTRADAY_BACKFILL ({reason})")
 
     # 8. Dependency 3: F&O polling (09:20 - 15:00 IST; live loop restarts on crash).
-    if _FNO_START_TIME <= current_time < _FNO_STOP_TIME:
+    if not settings.option_chain_alert_active:
+        report["disabled"].append("START_FNO_POLLING")
+    elif _FNO_START_TIME <= current_time < _FNO_STOP_TIME:
         if can_use_market_data:
             await scheduler._run_start_fno_polling(allow_restart=True)
             fno_status = await repository.get_job_status(f"START_FNO_POLLING:{day_iso}")
@@ -266,7 +287,9 @@ async def run_startup_recovery(
         report["not_recovered"].append("START_FNO_POLLING (window_ended)")
 
     # 9. Dependency 4: Swing gap invalidation (09:25 - 15:30 IST).
-    if _SWING_GAP_TIME <= current_time < settings.market_close:
+    if not settings.swing_alert_active:
+        report["disabled"].append("SWING_GAP_INVALIDATION")
+    elif _SWING_GAP_TIME <= current_time < settings.market_close:
         gap_status = await repository.get_job_status(f"SWING_GAP_INVALIDATION:{day_iso}")
         if gap_status == "COMPLETED":
             report["already_completed"].append("SWING_GAP_INVALIDATION")
@@ -295,7 +318,9 @@ async def run_startup_recovery(
                 report["not_recovered"].append(f"MIS_SQUAREOFF_REMINDER ({new_sq_status or 'FAILED'})")
 
     # 11. Dependency 5 (post-close): Swing EOD scan (15:45 IST+).
-    if current_time >= _SWING_EOD_TIME:
+    if not settings.swing_alert_active:
+        report["disabled"].append("SWING_EOD_SCAN")
+    elif current_time >= _SWING_EOD_TIME:
         eod_status = await repository.get_job_status(f"SWING_EOD_SCAN:{day_iso}")
         if eod_status == "COMPLETED":
             report["already_completed"].append("SWING_EOD_SCAN")

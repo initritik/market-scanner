@@ -751,23 +751,45 @@ def format_daily_summary(summary: dict[str, Any]) -> str:
 
 def format_status(status: dict[str, Any]) -> str:
     """Format live runtime health and scanner status (never displays secrets)."""
+    stream_disabled = status.get("stream_needed") is False and status.get("connected") is not True
+    ban_disabled = status.get("ban_list_needed") is False
     lines = [
         "<b>SCANNER STATUS</b>",
         "",
-        f"Feed Connected: {_esc(status.get('connected'))}",
-        f"Feed Age: {_fmt_num(status.get('feed_age_seconds'), 1, 's')}",
-        f"Intraday Safe: {_esc(status.get('intraday_safe'))}",
-        f"Subscribed Instruments: {_fmt_int(status.get('subscribed_count'))}",
+        f"Feed Connected: {'disabled' if stream_disabled else _esc(status.get('connected'))}",
+        f"Feed Age: {'disabled' if stream_disabled else _fmt_num(status.get('feed_age_seconds'), 1, 's')}",
+        f"Intraday Safe: {'disabled' if stream_disabled else _esc(status.get('intraday_safe'))}",
+        f"Subscribed Instruments: {'disabled' if stream_disabled else _fmt_int(status.get('subscribed_count'))}",
         f"Open Trades: {_fmt_int(status.get('open_trades_count'))}",
         f"Mute All: {_esc(status.get('mute_all'))}",
         f"Daily Loss Locked: {_esc(status.get('daily_loss_locked'))}",
         f"Token Expiry Warning: {_esc(status.get('token_expiry_warning'))}",
         (
-            f"F&amp;O Ban List: {_esc(status.get('ban_list_status'))} ({_fmt_int(status.get('ban_list_count'))})"
-            if status.get("ban_list_status") is not None
-            else "F&amp;O Ban List: N/A"
+            "F&amp;O Ban List: disabled"
+            if ban_disabled
+            else (
+                f"F&amp;O Ban List: {_esc(status.get('ban_list_status'))} ({_fmt_int(status.get('ban_list_count'))})"
+                if status.get("ban_list_status") is not None
+                else "F&amp;O Ban List: N/A"
+            )
         ),
     ]
+    sections = status.get("sections")
+    if isinstance(sections, dict) and sections:
+        expiry_shadow = bool(status.get("expiry_shadow"))
+        parts: list[str] = []
+        for name, label in (
+            ("intraday", "INTRADAY"),
+            ("fno", "FNO"),
+            ("option_chain", "OPTION_CHAIN"),
+            ("swing", "SWING"),
+            ("expiry", "EXPIRY"),
+            ("preopen", "PREOPEN"),
+        ):
+            enabled = bool(sections.get(name))
+            state_str = "ON (shadow)" if (name == "expiry" and enabled and expiry_shadow) else ("ON" if enabled else "OFF")
+            parts.append(f"{label}={state_str}")
+        lines.append(f"Sections: {', '.join(parts)}")
     return _clamp_for_single_message("\n".join(lines))
 
 

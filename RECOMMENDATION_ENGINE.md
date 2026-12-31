@@ -555,6 +555,19 @@ Restricted strictly to the configured `TELEGRAM_CHAT_ID`:
 
 Defaults sourced from [`config.py`](config.py) and [`.env.example`](.env.example).
 
+### 8.1 Per-Section On/Off Switches
+
+All six flags are read at startup on frozen `Settings` (restart applies changes); shared-work gating is centralized as properties on `Settings` (`needs_premarket`, `needs_daily_baselines`, `needs_tod_rvol_baselines`, `needs_futures_oi`, `needs_all_option_contracts`, `needs_option_contracts`, `needs_bse_sensex`, `needs_fno_context`, `needs_fno_warmup`, `needs_india_vix`, `needs_ban_list`, `needs_full_nse_stream`, `needs_stream`, `needs_startup_backfill`, `needs_eval_pipeline`).
+
+| Variable | Default | Effect when disabled (`false`) |
+| :--- | :--- | :--- |
+| `INTRADAY_ALERT_ACTIVE` | `true` | Skips intraday `1m` evaluation, `TOP_OPPORTUNITIES_DIGEST`, `1m` ToD RVOL baselines, and `intraday_breakouts` backfill. Open-trade advisories (`risk_manager.evaluate_trade_actions`) run in a separate handler in `[INTRADAY_START, INTRADAY_END]`. |
+| `FNO_ALERT_ACTIVE` | `true` | Skips `_fno_candle_handler`, `fno_priority_queue`, and `_fno_priority_worker`. |
+| `OPTION_CHAIN_ALERT_ACTIVE` | `true` | Skips `START_FNO_POLLING`, `_fno_polling_loop`, and `FNOScanner.poll_all`. |
+| `SWING_ALERT_ACTIVE` | `true` | Skips `09:25` `SWING_GAP_INVALIDATION` and `15:45` `SWING_EOD_SCAN`. |
+| `EXPIRY_ALERT_ACTIVE` | *(unset -> legacy)* | Overrides `EXPIRY_ALERTS_ENABLED` and `EXPIRY_SHADOW_MODE` (`false` = fully off; `true` with `EXPIRY_ALERTS_ENABLED=false` or `EXPIRY_SHADOW_MODE=true` = shadow mode). Skips BSE SENSEX BOD ingestion and expiry-only option contracts (without deactivating existing unexpired `BSE_FO` options). `EXPIRY_MAX_LOSS_*` is required only when live suggestions are sent. Open expiry positions remain monitored only (warning logged, no new scans). |
+| `PREOPEN_ALERT_ACTIVE` | *(unset -> legacy)* | Overrides `PREOPEN_ALERTS_ENABLED` to enable/disable the `09:10 IST` `PreopenService` loop. |
+
 | Variable | Default | Subsystem |
 | :--- | :--- | :--- |
 | `INTRADAY_SCORE_THRESHOLD` | `4` | Intraday (`-5` to `+5`) |

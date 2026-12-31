@@ -122,6 +122,13 @@ def _parse_bool(environ: Mapping[str, str], key: str, default: bool) -> bool:
     raise ConfigurationError(f"Invalid boolean value for {key}; expected true/false.")
 
 
+def _parse_optional_bool(environ: Mapping[str, str], key: str) -> bool | None:
+    raw = environ.get(key)
+    if raw is None or not raw.strip():
+        return None
+    return _parse_bool(environ, key, False)
+
+
 _VALID_GATE_MODES = frozenset({"off", "shadow", "enforce"})
 
 
@@ -283,6 +290,14 @@ class Settings:
     preopen_calibration_path: Path = field(
         default_factory=lambda: _resolve_project_path("settings/preopen_calibration.json")
     )
+
+    # Per-section on/off switches (read at startup; restart applies changes)
+    intraday_alert_active: bool = True
+    fno_alert_active: bool = True
+    option_chain_alert_active: bool = True
+    swing_alert_active: bool = True
+    expiry_alert_active: bool | None = None
+    preopen_alert_active: bool | None = None
 
     # Runtime
     timezone: str = IST_TIMEZONE_NAME
@@ -564,14 +579,14 @@ class Settings:
             val = getattr(self, opt_loss_field)
             if val is not None and (isinstance(val, bool) or not math.isfinite(val) or val <= 0):
                 raise ConfigurationError(f"{opt_loss_field} must be a positive finite number when provided.")
-        if self.expiry_alerts_enabled:
+        if self.expiry_sends_suggestions:
             if self.expiry_max_loss_per_trade_inr is None:
                 raise ConfigurationError(
-                    "EXPIRY_MAX_LOSS_PER_TRADE_INR must be set when EXPIRY_ALERTS_ENABLED=true."
+                    "EXPIRY_MAX_LOSS_PER_TRADE_INR must be set when expiry trade suggestions are active."
                 )
             if self.expiry_max_loss_per_day_inr is None:
                 raise ConfigurationError(
-                    "EXPIRY_MAX_LOSS_PER_DAY_INR must be set when EXPIRY_ALERTS_ENABLED=true."
+                    "EXPIRY_MAX_LOSS_PER_DAY_INR must be set when expiry trade suggestions are active."
                 )
         if (
             self.expiry_max_loss_per_trade_inr is not None
@@ -625,6 +640,163 @@ class Settings:
                 f"Invalid log_level '{normalized_level}'. Expected one of: {', '.join(sorted(VALID_LOG_LEVELS))}."
             )
         object.__setattr__(self, "log_level", normalized_level)
+
+    # ------------------------------------------------------------------
+    # Centralized section activation and shared-work dependency flags
+    # ------------------------------------------------------------------
+
+    @property
+    def expiry_active(self) -> bool:
+        """Whether the expiry-day module is active (new key wins; else legacy OR rule)."""
+        if self.expiry_alert_active is not None:
+            return self.expiry_alert_active
+        return self.expiry_alerts_enabled or self.expiry_shadow_mode
+
+    @property
+    def expiry_effective_shadow(self) -> bool:
+        """Whether an active expiry module runs in shadow mode (no trade suggestions sent)."""
+        if not self.expiry_active:
+            return False
+        return self.expiry_shadow_mode or not self.expiry_alerts_enabled
+
+    @property
+    def expiry_sends_suggestions(self) -> bool:
+        """Whether the expiry module will actually send live trade suggestions."""
+        return self.expiry_active and not self.expiry_effective_shadow
+
+    @property
+    def preopen_active(self) -> bool:
+        """Whether the 09:10 IST pre-open scanner is active (new key wins; else legacy key)."""
+        if self.preopen_alert_active is not None:
+            return self.preopen_alert_active
+        return self.preopen_alerts_enabled
+
+    @property
+    def needs_premarket(self) -> bool:
+        """Whether premarket ingestion (calendar, BOD, universe, and enabled data steps) runs."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+            or self.swing_alert_active
+            or self.expiry_active
+            or self.preopen_active
+        )
+
+    @property
+    def needs_daily_baselines(self) -> bool:
+        """Whether premarket step 5 daily candles and daily baselines are needed."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+            or self.expiry_active
+        )
+
+    @property
+    def needs_tod_rvol_baselines(self) -> bool:
+        """Whether premarket step 5 1m time-of-day RVOL baselines are needed."""
+        return self.intraday_alert_active
+
+    @property
+    def needs_futures_oi(self) -> bool:
+        """Whether premarket step 6 historical futures OI is needed."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+        )
+
+    @property
+    def needs_all_option_contracts(self) -> bool:
+        """Whether step 7 fetches option contracts for all underlyings."""
+        return self.fno_alert_active or self.option_chain_alert_active
+
+    @property
+    def needs_option_contracts(self) -> bool:
+        """Whether step 7 option contract discovery runs (all or index-only for expiry)."""
+        return self.needs_all_option_contracts or self.expiry_active
+
+    @property
+    def needs_bse_sensex(self) -> bool:
+        """Whether premarket ingests BSE SENSEX BOD instruments."""
+        return self.expiry_active
+
+    @property
+    def needs_fno_context(self) -> bool:
+        """Whether F&O context loading (_refresh_fno_context) is needed."""
+        return self.fno_alert_active or self.option_chain_alert_active
+
+    @property
+    def needs_fno_warmup(self) -> bool:
+        """Whether the 09:14 FNO_CONTRACT_WARMUP job is needed."""
+        return self.fno_alert_active or self.option_chain_alert_active
+
+    @property
+    def needs_india_vix(self) -> bool:
+        """Whether India VIX quotes are needed by any active section."""
+        return (
+            self.fno_alert_active
+            or self.option_chain_alert_active
+            or self.expiry_active
+        )
+
+    @property
+    def needs_ban_list(self) -> bool:
+        """Whether F&O ban list fetch and retry jobs are needed."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+            or self.swing_alert_active
+            or self.preopen_active
+        )
+
+    @property
+    def needs_full_nse_stream(self) -> bool:
+        """Whether the WebSocket stream needs the full NSE universe subscription."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+        )
+
+    @property
+    def needs_stream(self) -> bool:
+        """Whether any section itself needs the WebSocket stream (ignoring open positions)."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+            or self.swing_alert_active
+            or self.expiry_active
+        )
+
+    @property
+    def needs_startup_backfill(self) -> bool:
+        """Whether startup mid-day 1m backfill is needed."""
+        return (
+            self.intraday_alert_active
+            or self.fno_alert_active
+            or self.option_chain_alert_active
+            or self.expiry_active
+        )
+
+    @property
+    def needs_eval_pipeline(self) -> bool:
+        """Whether completed 1m candles need eval-queue dispatch (ignoring open trades)."""
+        return self.intraday_alert_active or self.fno_alert_active
+
+    def section_states(self) -> dict[str, bool]:
+        """Return effective ON/OFF state for each configurable section."""
+        return {
+            "intraday": self.intraday_alert_active,
+            "fno": self.fno_alert_active,
+            "option_chain": self.option_chain_alert_active,
+            "swing": self.swing_alert_active,
+            "expiry": self.expiry_active,
+            "preopen": self.preopen_active,
+        }
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
@@ -788,6 +960,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
         preopen_calibration_path=_resolve_project_path(
             env.get("PREOPEN_CALIBRATION_PATH") or "settings/preopen_calibration.json"
         ),
+        # Per-section on/off switches
+        intraday_alert_active=_parse_bool(env, "INTRADAY_ALERT_ACTIVE", True),
+        fno_alert_active=_parse_bool(env, "FNO_ALERT_ACTIVE", True),
+        option_chain_alert_active=_parse_bool(env, "OPTION_CHAIN_ALERT_ACTIVE", True),
+        swing_alert_active=_parse_bool(env, "SWING_ALERT_ACTIVE", True),
+        expiry_alert_active=_parse_optional_bool(env, "EXPIRY_ALERT_ACTIVE"),
+        preopen_alert_active=_parse_optional_bool(env, "PREOPEN_ALERT_ACTIVE"),
         # Runtime
         timezone=raw_timezone,
         stream_start_time=_parse_time(env, "STREAM_START_TIME", time(9, 10)),

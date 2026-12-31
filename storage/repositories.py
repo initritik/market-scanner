@@ -428,7 +428,7 @@ class ScannerRepository:
                 continue
 
             if (
-                row["segment"] == "NSE_FO"
+                row["segment"] in ("NSE_FO", "BSE_FO")
                 and row["instrument_type"] in ("CE", "PE")
                 and row["underlying_key"] in skip_option_deactivation_for_underlyings
             ):

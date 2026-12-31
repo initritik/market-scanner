@@ -297,6 +297,8 @@ class FNOScanner:
         fno_enabled: bool | None = None,
     ) -> dict[str, Any] | None:
         """Register a cheap streamed breakout trigger if eligible and outside cooldown."""
+        if not self._settings.fno_alert_active:
+            return None
         current_ist = to_ist(now_ist_dt or self._clock())
         if not self._is_within_trading_window(current_ist):
             return None
@@ -359,6 +361,9 @@ class FNOScanner:
     ) -> Signal | None:
         """Evaluate a queued breakout trigger at high priority using unchanged F&O strategy logic."""
         key = underlying.instrument_key
+        if not self._settings.fno_alert_active:
+            self.release_priority_inflight(key)
+            return None
         first_triggered_at: datetime = to_ist(trigger["first_triggered_at"])
         candle_closed_at: datetime = to_ist(trigger["candle_closed_at"])
         today: date = trigger["trading_day"]
@@ -1321,6 +1326,8 @@ class FNOScanner:
         on_signal: Callable[[Signal], Awaitable[None]] | None = None,
     ) -> list[Signal]:
         """Discover actual expiry dates (DB/day-cached) and sweep all optionable underlyings."""
+        if not self._settings.option_chain_alert_active:
+            return []
         current_ist = to_ist(self._clock())
         if not self._is_within_trading_window(current_ist):
             return []

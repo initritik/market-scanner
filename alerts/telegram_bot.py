@@ -213,6 +213,7 @@ class ScannerTelegramBot:
         status_provider: Callable[[], dict[str, Any]] | None = None,
         price_provider: Callable[[str], float | None] | None = None,
         expiry_manager: Any | None = None,
+        on_open_trades_changed: Callable[[], Awaitable[None]] | None = None,
         application: Application | None = None,
         trading_day_provider: Callable[[], date] = current_trading_date,
         clock: Callable[[], datetime] = now_ist,
@@ -227,6 +228,7 @@ class ScannerTelegramBot:
         self._status_provider = status_provider
         self._price_provider = price_provider
         self._expiry_manager = expiry_manager
+        self._on_open_trades_changed = on_open_trades_changed
         self._trading_day_provider = trading_day_provider
         self._clock = clock
         self._sleep = sleep
@@ -649,10 +651,14 @@ class ScannerTelegramBot:
         )
         await self._repo.create_active_trade(trade)
         context.user_data.pop(_PENDING_SIGNAL_KEY, None)
+        if self._on_open_trades_changed is not None:
+            await self._on_open_trades_changed()
 
         if trade_legs and self._stream_manager is not None:
             leg_keys = [leg.instrument_key for leg in trade_legs]
             await self._stream_manager.subscribe_active_trade_instruments(leg_keys)
+        elif not trade_legs and self._stream_manager is not None and not self._settings.needs_full_nse_stream:
+            await self._stream_manager.subscribe_active_trade_instruments([trade.instrument_key])
 
         confirmation = (
             f"✅ Logged active trade <b>{html.escape(trade.id)}</b> for "
@@ -739,6 +745,10 @@ class ScannerTelegramBot:
         ban_status = await self._repo.get_fno_ban_status(today)
         open_trades = await self._repo.get_active_trades()
         runtime = self._status_provider() if self._status_provider is not None else {}
+        open_expiry_count = 0
+        if self._expiry_manager is not None and hasattr(self._expiry_manager, "get_open_position_keys"):
+            open_expiry_count = len(await self._expiry_manager.get_open_position_keys())
+        stream_needed = self._settings.needs_stream or bool(open_trades) or open_expiry_count > 0
 
         status_payload = {
             "connected": self._stream_manager.is_connected() if self._stream_manager else runtime.get("connected"),
@@ -763,6 +773,10 @@ class ScannerTelegramBot:
             "token_expiry_warning": runtime.get("token_expiry_warning"),
             "ban_list_status": ban_status["status"],
             "ban_list_count": ban_status["count"],
+            "ban_list_needed": self._settings.needs_ban_list,
+            "stream_needed": stream_needed,
+            "sections": self._settings.section_states(),
+            "expiry_shadow": self._settings.expiry_effective_shadow,
         }
         text = format_status(status_payload)
         extras: list[str] = []
@@ -937,6 +951,8 @@ class ScannerTelegramBot:
                 "closed_at": self._clock(),
             },
         )
+        if self._on_open_trades_changed is not None:
+            await self._on_open_trades_changed()
         locked = await self._risk_manager.is_daily_loss_locked()
         lines = [
             f"✅ Closed <b>{html.escape(trade.id)}</b> ({html.escape(trade.symbol)})",

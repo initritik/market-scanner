@@ -99,6 +99,12 @@ def format_readiness_message(
     stream_connected: bool,
     version: str = "unknown",
     active_config: dict[str, Any] | None = None,
+    premarket_needed: bool = True,
+    ban_list_needed: bool = True,
+    baselines_needed: bool = True,
+    stream_needed: bool = True,
+    sections: dict[str, bool] | None = None,
+    expiry_shadow: bool = False,
 ) -> str:
     """Format the 09:12 IST trading-day readiness summary (never includes tokens)."""
     issues: list[str] = []
@@ -107,31 +113,60 @@ def format_readiness_message(
     elif token_days_left <= 7:
         issues.append(f"Upstox token expires soon ({token_days_left} day(s) left).")
 
-    if premarket_status != "COMPLETED":
-        issues.append(f"Premarket status is {premarket_status} (expected COMPLETED).")
-
-    ban_label = str(ban_status.get("status") or "MISSING")
-    if not ban_status.get("fetched_ok"):
-        issues.append(f"F&O ban list unavailable ({ban_label}); stock F&O signals disabled.")
-        ban_text = f"{ban_label} (unverified)"
+    if not premarket_needed:
+        pm_text = "disabled"
     else:
-        ban_text = f"OK ({int(ban_status.get('count', 0))} banned)"
+        pm_text = premarket_status
+        if premarket_status != "COMPLETED":
+            issues.append(f"Premarket status is {premarket_status} (expected COMPLETED).")
 
-    if baseline_count <= 0:
-        issues.append("No daily baselines stored for today.")
+    if not ban_list_needed:
+        ban_text = "disabled"
+    else:
+        ban_label = str(ban_status.get("status") or "MISSING")
+        if not ban_status.get("fetched_ok"):
+            issues.append(f"F&O ban list unavailable ({ban_label}); stock F&O signals disabled.")
+            ban_text = f"{ban_label} (unverified)"
+        else:
+            ban_text = f"OK ({int(ban_status.get('count', 0))} banned)"
 
-    if not stream_connected:
-        issues.append("WebSocket stream is NOT connected.")
+    if not baselines_needed:
+        baseline_text = "disabled"
+    else:
+        baseline_text = str(baseline_count)
+        if baseline_count <= 0:
+            issues.append("No daily baselines stored for today.")
+
+    if not stream_needed and not stream_connected:
+        stream_text = "disabled"
+    else:
+        stream_text = str(stream_connected)
+        if not stream_connected:
+            issues.append("WebSocket stream is NOT connected.")
 
     lines = [
         f"READINESS CHECK ({trading_day.isoformat()} 09:12 IST)",
         f"Version: {version}",
         f"Token Days Left: {token_days_left}",
-        f"Premarket Status: {premarket_status}",
+        f"Premarket Status: {pm_text}",
         f"F&O Ban List: {ban_text}",
-        f"Daily Baselines: {baseline_count}",
-        f"Stream Connected: {stream_connected}",
+        f"Daily Baselines: {baseline_text}",
+        f"Stream Connected: {stream_text}",
     ]
+    if isinstance(sections, dict) and sections:
+        section_parts: list[str] = []
+        for key, label in (
+            ("intraday", "INTRADAY"),
+            ("fno", "FNO"),
+            ("option_chain", "OPTION_CHAIN"),
+            ("swing", "SWING"),
+            ("expiry", "EXPIRY"),
+            ("preopen", "PREOPEN"),
+        ):
+            is_on = bool(sections.get(key))
+            state_str = "ON (shadow)" if (key == "expiry" and is_on and expiry_shadow) else ("ON" if is_on else "OFF")
+            section_parts.append(f"{label}={state_str}")
+        lines.append(f"Sections: {', '.join(section_parts)}")
     if isinstance(active_config, dict):
         lines.append(
             f"Intraday Caps: max_day={active_config.get('max_day')}, "
@@ -501,6 +536,30 @@ async def build_application(settings: Settings) -> ApplicationContext:
     database = Database(db_path)
     await database.initialize()
     repository = ScannerRepository(database)
+    expiry_repo = ExpiryRepository(database)
+
+    async def _get_open_expiry_keys() -> set[str]:
+        keys: set[str] = set()
+        for pos in await expiry_repo.get_open_positions():
+            keys.add(pos.index_key)
+            for leg in pos.legs:
+                if leg.status == "OPEN":
+                    keys.add(leg.instrument_key)
+        return keys
+
+    open_trade_keys_cache: set[str] = await repository.get_open_trade_instrument_keys(include_underlyings=True)
+    open_expiry_keys_initial: set[str] = await _get_open_expiry_keys()
+
+    async def _refresh_open_trade_keys_cache() -> None:
+        fresh = await repository.get_open_trade_instrument_keys(include_underlyings=True)
+        open_trade_keys_cache.clear()
+        open_trade_keys_cache.update(fresh)
+
+    async def _has_open_positions() -> bool:
+        await _refresh_open_trade_keys_cache()
+        if open_trade_keys_cache:
+            return True
+        return bool(await expiry_repo.get_open_positions())
 
     # 3. Shared rate limiter + Upstox REST client (Analytics Token, no OAuth).
     rate_limiter = AsyncRateLimiter(settings.api_min_interval_seconds)
@@ -528,13 +587,15 @@ async def build_application(settings: Settings) -> ApplicationContext:
     )
     app_version = _read_app_version()
     runtime_state: dict[str, Any] = {
-        "premarket_status": "PENDING",
+        "premarket_status": "PENDING" if settings.needs_premarket else "DISABLED",
         "token_expiry_warning": token_warning,
         "upstox_auth_status": initial_auth_status,
-        "fno_freshness": "PENDING",
-        "fno_enabled": not token_expired,
+        "fno_freshness": "PENDING" if settings.option_chain_alert_active else "DISABLED",
+        "fno_enabled": (not token_expired) if settings.needs_ban_list else False,
         "banned_symbols": set(),
         "version": app_version,
+        "sections": settings.section_states(),
+        "expiry_shadow": settings.expiry_effective_shadow,
     }
     shutting_down = False
     pending_tasks: set[asyncio.Task[Any]] = set()
@@ -553,6 +614,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         risk_manager,
         status_provider=lambda: dict(runtime_state),
         price_provider=aggregator.get_latest_price,
+        on_open_trades_changed=_refresh_open_trade_keys_cache,
         trading_day_provider=_today,
     )
 
@@ -704,15 +766,32 @@ async def build_application(settings: Settings) -> ApplicationContext:
             finally:
                 fno_priority_queue.task_done()
 
-    def _ensure_workers_started() -> None:
+    def _ensure_eval_worker_started() -> None:
         if shutting_down:
             return
         if worker_tasks["eval"] is None or worker_tasks["eval"].done():
             worker_tasks["eval"] = asyncio.create_task(_eval_worker(), name="pipeline-eval-worker")
+
+    def _ensure_fno_worker_started() -> None:
+        if shutting_down or not settings.fno_alert_active:
+            return
         if worker_tasks["fno_priority"] is None or worker_tasks["fno_priority"].done():
             worker_tasks["fno_priority"] = asyncio.create_task(_fno_priority_worker(), name="fno-priority-worker")
+
+    def _ensure_alert_worker_started() -> None:
+        if shutting_down:
+            return
         if worker_tasks["alert"] is None or worker_tasks["alert"].done():
             worker_tasks["alert"] = asyncio.create_task(_alert_worker(), name="pipeline-alert-worker")
+
+    def _ensure_workers_started() -> None:
+        if shutting_down:
+            return
+        if settings.needs_eval_pipeline or open_trade_keys_cache:
+            _ensure_eval_worker_started()
+            _ensure_alert_worker_started()
+        if settings.fno_alert_active:
+            _ensure_fno_worker_started()
 
     async def _stop_workers() -> None:
         for key in ("eval", "fno_priority", "alert"):
@@ -726,15 +805,28 @@ async def build_application(settings: Settings) -> ApplicationContext:
                     pass
 
     async def _drain_pipeline() -> None:
-        _ensure_workers_started()
-        await eval_queue.join()
-        await fno_priority_queue.join()
-        await alert_queue.join()
+        if not eval_queue.empty():
+            _ensure_eval_worker_started()
+            await eval_queue.join()
+        elif worker_tasks["eval"] is not None and not worker_tasks["eval"].done():
+            await eval_queue.join()
+
+        if settings.fno_alert_active and not fno_priority_queue.empty():
+            _ensure_fno_worker_started()
+            await fno_priority_queue.join()
+        elif worker_tasks["fno_priority"] is not None and not worker_tasks["fno_priority"].done():
+            await fno_priority_queue.join()
+
+        if not alert_queue.empty():
+            _ensure_alert_worker_started()
+            await alert_queue.join()
+        elif worker_tasks["alert"] is not None and not worker_tasks["alert"].done():
+            await alert_queue.join()
 
     def _enqueue_alert(kind: str, payload: Any, summary_bucket: datetime | None) -> None:
         if shutting_down:
             return
-        _ensure_workers_started()
+        _ensure_alert_worker_started()
         try:
             alert_queue.put_nowait((kind, payload, summary_bucket))
             depth = alert_queue.qsize()
@@ -777,10 +869,14 @@ async def build_application(settings: Settings) -> ApplicationContext:
     def _on_candles_emitted(candles: list[Candle]) -> None:
         if shutting_down:
             return
-        _ensure_workers_started()
+        if not settings.needs_eval_pipeline and not open_trade_keys_cache:
+            return
         for bar in candles:
             if bar.interval != "1m":
                 continue
+            if not settings.needs_eval_pipeline and bar.instrument_key not in open_trade_keys_cache:
+                continue
+            _ensure_eval_worker_started()
             bar_bucket = _align_15m_start(to_ist(bar.timestamp), settings.market_open)
             try:
                 eval_queue.put_nowait(bar)
@@ -867,6 +963,8 @@ async def build_application(settings: Settings) -> ApplicationContext:
     fno_context_lock = asyncio.Lock()
 
     async def _refresh_fno_context(trading_day: date) -> list[Instrument]:
+        if not settings.needs_fno_context:
+            return []
         async with fno_context_lock:
             active_eq = await repository.get_active_instruments(segment="NSE_EQ")
             active_idx = await repository.get_active_instruments(segment="NSE_INDEX")
@@ -910,10 +1008,14 @@ async def build_application(settings: Settings) -> ApplicationContext:
             return underlyings
 
     async def _ensure_fno_context_loaded(trading_day: date) -> None:
+        if not settings.needs_fno_context:
+            return
         if fno_cycle_state["trading_day"] != trading_day:
             await _refresh_fno_context(trading_day)
 
     async def _fetch_fno_india_vix() -> float | None:
+        if not settings.needs_india_vix:
+            return None
         now_dt = to_ist(fno_scanner._clock())
         trading_day = now_dt.date()
         async with fno_vix_lock:
@@ -927,6 +1029,13 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 return fno_vix_cache["value"]
 
             vix_key: str | None = fno_cycle_state.get("vix_key")
+            if vix_key is None and fno_cycle_state.get("vix_key_day") != trading_day:
+                # Resolve India VIX lazily so expiry-only mode does not need full F&O context loading.
+                active_idx = await repository.get_active_instruments(segment="NSE_INDEX")
+                vix_inst = _resolve_india_vix_index(active_idx)
+                vix_key = vix_inst.instrument_key if vix_inst is not None else None
+                fno_cycle_state["vix_key"] = vix_key
+                fno_cycle_state["vix_key_day"] = trading_day
             if vix_key is None:
                 logger.warning(
                     "India VIX instrument from settings/universe.json not found in active NSE_INDEX instruments; "
@@ -1115,6 +1224,9 @@ async def build_application(settings: Settings) -> ApplicationContext:
 
     # 9. Scheduler job callbacks.
     async def _premarket_job() -> dict[str, Any]:
+        if not settings.needs_premarket:
+            return {"market_open": False, "skipped_reason": "all_sections_disabled"}
+        open_expiry_keys = await _get_open_expiry_keys()
         result = await run_premarket(
             settings,
             upstox_client,
@@ -1122,6 +1234,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             telegram_bot.send_notification,
             trading_date=_today(),
             cache_dir=cache_dir,
+            extra_protected_keys=open_expiry_keys,
         )
         _clear_intraday_day_cache()
         runtime_state["premarket_status"] = "COMPLETED" if result.get("market_open") else "CLOSED"
@@ -1132,67 +1245,96 @@ async def build_application(settings: Settings) -> ApplicationContext:
             runtime_state["upstox_auth_status"] = "EXPIRING_SOON"
         else:
             runtime_state["upstox_auth_status"] = "OK"
-        runtime_state["fno_enabled"] = bool(result.get("fno_enabled", False))
-        runtime_state["banned_symbols"] = set(result.get("banned_symbols") or ())
+        if settings.needs_ban_list:
+            runtime_state["fno_enabled"] = bool(result.get("fno_enabled", False))
+            runtime_state["banned_symbols"] = set(result.get("banned_symbols") or ())
         return result
 
     async def _start_stream_job() -> None:
         if shutting_down:
             return
         trading_day = _today()
-        universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
-        streaming_cfg = universe_config.get("streaming") or {}
-        max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
-        benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+        open_trade_keys_subs = await repository.get_open_trade_instrument_keys(include_underlyings=False)
+        await _refresh_open_trade_keys_cache()
+        open_expiry_keys = await _get_open_expiry_keys()
 
-        active_instruments = await repository.get_active_instruments()
-        open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=False)
-        nifty50_isins = _load_cached_nifty50_isins(cache_dir)
+        if not settings.needs_stream and not open_trade_keys_subs and not open_expiry_keys:
+            return
 
-        plan = select_stream_subscriptions(
-            active_instruments,
-            as_of=trading_day,
-            open_trade_keys=open_trade_keys,
-            nifty50_isins=nifty50_isins,
-            max_subscriptions=max_subscriptions,
-            benchmark_name=benchmark_name,
-        )
-        counts = plan["counts"]
-        logger.info(
-            "Starting WebSocket stream with %d/%d keys "
-            "(open_trade_legs=%d, indices=%d, equities=%d, futures=%d, dropped=%d, next_futures=%d).",
-            counts["total"],
-            max_subscriptions,
-            counts["open_trade_legs"],
-            counts["indices"],
-            counts["equities"],
-            counts["futures"],
-            counts["dropped"],
-            counts.get("next_futures", 0),
-        )
-        if plan["dropped_open_trade_legs"]:
-            logger.error(
-                "Dropped %d open trade leg subscription(s) due to limit %d: %s",
-                len(plan["dropped_open_trade_legs"]),
-                max_subscriptions,
-                plan["dropped_open_trade_legs"][:20],
+        if settings.needs_full_nse_stream:
+            universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+            streaming_cfg = universe_config.get("streaming") or {}
+            max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
+            benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+
+            active_instruments = await repository.get_active_instruments()
+            nifty50_isins = _load_cached_nifty50_isins(cache_dir)
+
+            plan = select_stream_subscriptions(
+                active_instruments,
+                as_of=trading_day,
+                open_trade_keys=open_trade_keys_subs,
+                nifty50_isins=nifty50_isins,
+                max_subscriptions=max_subscriptions,
+                benchmark_name=benchmark_name,
             )
-        if plan["dropped_keys"]:
-            preview = plan["dropped_keys"][:20]
-            suffix = f" (+{len(plan['dropped_keys']) - 20} more)" if len(plan["dropped_keys"]) > 20 else ""
-            logger.warning(
-                "Dropped %d instrument(s) from stream subscription due to limit %d: %s%s",
-                len(plan["dropped_keys"]),
+            counts = plan["counts"]
+            logger.info(
+                "Starting WebSocket stream with %d/%d keys "
+                "(open_trade_legs=%d, indices=%d, equities=%d, futures=%d, dropped=%d, next_futures=%d).",
+                counts["total"],
                 max_subscriptions,
-                preview,
-                suffix,
+                counts["open_trade_legs"],
+                counts["indices"],
+                counts["equities"],
+                counts["futures"],
+                counts["dropped"],
+                counts.get("next_futures", 0),
+            )
+            if plan["dropped_open_trade_legs"]:
+                logger.error(
+                    "Dropped %d open trade leg subscription(s) due to limit %d: %s",
+                    len(plan["dropped_open_trade_legs"]),
+                    max_subscriptions,
+                    plan["dropped_open_trade_legs"][:20],
+                )
+            if plan["dropped_keys"]:
+                preview = plan["dropped_keys"][:20]
+                suffix = f" (+{len(plan['dropped_keys']) - 20} more)" if len(plan["dropped_keys"]) > 20 else ""
+                logger.warning(
+                    "Dropped %d instrument(s) from stream subscription due to limit %d: %s%s",
+                    len(plan["dropped_keys"]),
+                    max_subscriptions,
+                    preview,
+                    suffix,
+                )
+            subscription_keys = list(plan["subscription_keys"])
+            active_keys = sorted(set(open_trade_keys_subs) | set(open_expiry_keys))
+        else:
+            minimal_keys: set[str] = set(open_trade_keys_subs) | set(open_expiry_keys)
+            if settings.swing_alert_active:
+                swing_signals = await repository.get_ungraded_signals(Section.SWING)
+                minimal_keys.update(sig.instrument_key for sig in swing_signals)
+            if settings.expiry_active:
+                from scanners.expiry.service import INDEX_SPECS
+
+                expiring_today = await expiry_manager.get_expiring_indices(trading_day)
+                minimal_keys.update(INDEX_SPECS[sym]["key"] for sym in expiring_today if sym in INDEX_SPECS)
+            subscription_keys = sorted(minimal_keys)
+            active_keys = sorted(set(open_trade_keys_subs) | set(open_expiry_keys))
+            logger.info(
+                "Starting minimal WebSocket stream with %d key(s) (open_trades=%d, open_expiry=%d).",
+                len(subscription_keys),
+                len(open_trade_keys_subs),
+                len(open_expiry_keys),
             )
 
-        if open_trade_keys:
-            await stream_manager.subscribe_active_trade_instruments(sorted(open_trade_keys))
-        if plan["subscription_keys"] or open_trade_keys:
-            _ensure_workers_started()
-            await stream_manager.start(plan["subscription_keys"])
+        if active_keys:
+            await stream_manager.subscribe_active_trade_instruments(active_keys)
+        if subscription_keys or active_keys:
+            if settings.needs_eval_pipeline or open_trade_keys_cache:
+                _ensure_workers_started()
+            await stream_manager.start(subscription_keys)
 
     async def _stop_stream_job() -> None:
         await stream_manager.stop()
@@ -1201,7 +1343,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         _flush_intraday_summaries()
 
     async def _fno_contract_warmup_job() -> dict[str, Any]:
-        if shutting_down:
+        if shutting_down or not settings.needs_fno_warmup:
             return {}
         trading_day = _today()
         underlyings = await _refresh_fno_context(trading_day)
@@ -1222,7 +1364,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             raise
 
     async def _fno_candle_handler(candle: Candle) -> None:
-        if shutting_down:
+        if shutting_down or not settings.fno_alert_active:
             return
         candle_ts = to_ist(candle.timestamp)
         trading_day = candle_ts.date()
@@ -1253,7 +1395,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         )
         if trigger is None:
             return
-        _ensure_workers_started()
+        _ensure_fno_worker_started()
         try:
             fno_priority_queue.put_nowait((inst, trigger))
             depth = fno_priority_queue.qsize()
@@ -1269,7 +1411,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             )
 
     async def _fno_poll_job():
-        if shutting_down:
+        if shutting_down or not settings.option_chain_alert_active:
             return []
         trading_day = to_ist(fno_scanner._clock()).date()
         underlyings = await _refresh_fno_context(trading_day)
@@ -1297,7 +1439,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         return signals
 
     async def _swing_gap_job() -> None:
-        if shutting_down:
+        if shutting_down or not settings.swing_alert_active:
             return
         trading_day = _today()
         swing_signals = await repository.get_ungraded_signals(Section.SWING)
@@ -1311,7 +1453,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 await swing_scanner.validate_morning_gap(sig, open_price)
 
     async def _swing_scan_job():
-        if shutting_down:
+        if shutting_down or not settings.swing_alert_active:
             return []
         trading_day = _today()
         active_eq = await repository.get_active_instruments(segment="NSE_EQ")
@@ -1539,8 +1681,20 @@ async def build_application(settings: Settings) -> ApplicationContext:
             interval_context["next_by_symbol"],
         )
 
-    async def _intraday_candle_handler(candle: Candle):
+    async def _trade_action_handler(candle: Candle) -> None:
+        """Evaluate stop-loss / trail advisories for open trades (runs even if intraday is off)."""
         if shutting_down:
+            return
+        latest_price = aggregator.get_latest_price(candle.instrument_key)
+        if latest_price is None:
+            return
+        summary_bucket = _align_15m_start(to_ist(candle.timestamp), settings.market_open)
+        actions = await risk_manager.evaluate_trade_actions({candle.instrument_key: latest_price})
+        for action in actions:
+            _enqueue_alert("trade_action", action, summary_bucket)
+
+    async def _intraday_candle_handler(candle: Candle):
+        if shutting_down or not settings.intraday_alert_active:
             return None
         bucket_start = to_ist(candle.timestamp)
         trading_day = bucket_start.date()
@@ -1564,10 +1718,6 @@ async def build_application(settings: Settings) -> ApplicationContext:
             return None
 
         latest_price = aggregator.get_latest_price(inst.instrument_key)
-        if latest_price is not None:
-            actions = await risk_manager.evaluate_trade_actions({inst.instrument_key: latest_price})
-            for action in actions:
-                _enqueue_alert("trade_action", action, summary_bucket)
 
         if inst.segment != "NSE_EQ":
             return None
@@ -1699,12 +1849,17 @@ async def build_application(settings: Settings) -> ApplicationContext:
         loss_locked = await risk_manager.is_daily_loss_locked()
 
         open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=False)
+        await _refresh_open_trade_keys_cache()
         if open_trade_keys:
             await stream_manager.subscribe_active_trade_instruments(sorted(open_trade_keys))
 
-        ban_status = await _load_ban_status_for_day(trading_day, notify_on_missing=False)
-        if not ban_status["fetched_ok"]:
-            ban_warning_sent_days.add(trading_day)
+        if settings.needs_ban_list:
+            ban_status = await _load_ban_status_for_day(trading_day, notify_on_missing=False)
+            if not ban_status["fetched_ok"]:
+                ban_warning_sent_days.add(trading_day)
+            ban_status_label = ban_status["status"]
+        else:
+            ban_status_label = "DISABLED"
         runtime_state["mute_all"] = bool(daily_control["mute_all"])
         runtime_state["daily_loss_locked"] = bool(loss_locked)
         runtime_state["muted_symbol_count"] = muted_count
@@ -1714,32 +1869,51 @@ async def build_application(settings: Settings) -> ApplicationContext:
             "mute_all": bool(daily_control["mute_all"]),
             "loss_locked": bool(loss_locked),
             "open_trade_keys": len(open_trade_keys),
-            "ban_status": ban_status["status"],
+            "ban_status": ban_status_label,
         }
 
     async def _backfill_intraday_for_day(trading_day: date, now_dt: datetime) -> dict[str, Any]:
-        universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
-        streaming_cfg = universe_config.get("streaming") or {}
-        max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
-        benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+        if not settings.needs_startup_backfill:
+            return {
+                "total": 0,
+                "bars_seeded": 0,
+                "or_rebuilt": 0,
+                "breakouts_recorded": 0,
+                "failed": 0,
+                "auth_expired": False,
+                "skipped": "disabled",
+            }
 
-        active_instruments = await repository.get_active_instruments()
-        open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=True)
-        nifty50_isins = _load_cached_nifty50_isins(cache_dir)
-        plan = select_stream_subscriptions(
-            active_instruments,
-            as_of=trading_day,
-            open_trade_keys=open_trade_keys,
-            nifty50_isins=nifty50_isins,
-            max_subscriptions=max_subscriptions,
-            benchmark_name=benchmark_name,
-        )
-        inst_by_key = {inst.instrument_key: inst for inst in active_instruments}
-        target_keys = [
-            key
-            for key in plan["subscription_keys"]
-            if key in inst_by_key and inst_by_key[key].segment in ("NSE_INDEX", "NSE_EQ")
-        ]
+        if settings.needs_full_nse_stream:
+            universe_config = load_json_settings(PROJECT_ROOT / "settings" / "universe.json")
+            streaming_cfg = universe_config.get("streaming") or {}
+            max_subscriptions = int(streaming_cfg.get("max_stream_subscriptions", 2000))
+            benchmark_name = str(universe_config.get("indices", {}).get("benchmark", "Nifty 50"))
+
+            active_instruments = await repository.get_active_instruments()
+            open_trade_keys = await repository.get_open_trade_instrument_keys(include_underlyings=True)
+            nifty50_isins = _load_cached_nifty50_isins(cache_dir)
+            plan = select_stream_subscriptions(
+                active_instruments,
+                as_of=trading_day,
+                open_trade_keys=open_trade_keys,
+                nifty50_isins=nifty50_isins,
+                max_subscriptions=max_subscriptions,
+                benchmark_name=benchmark_name,
+            )
+            inst_by_key = {inst.instrument_key: inst for inst in active_instruments}
+            target_keys = [
+                key
+                for key in plan["subscription_keys"]
+                if key in inst_by_key and inst_by_key[key].segment in ("NSE_INDEX", "NSE_EQ")
+            ]
+        else:
+            # Expiry-only mode: backfill only today's expiring index keys.
+            from scanners.expiry.service import INDEX_SPECS
+
+            inst_by_key = {inst.instrument_key: inst for inst in await repository.get_active_instruments()}
+            expiring_today = await expiry_manager.get_expiring_indices(trading_day)
+            target_keys = [INDEX_SPECS[sym]["key"] for sym in expiring_today if sym in INDEX_SPECS]
 
         or_start = datetime.combine(trading_day, settings.market_open, tzinfo=to_ist(now_dt).tzinfo)
         or_end = or_start + timedelta(minutes=15)
@@ -1766,7 +1940,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
                 # Rebuild full-day first breakout timestamps across ALL backfilled 1m bars
                 # (not just the 120-bar aggregator deque) so pre-restart breakouts cannot re-alert.
                 inst_obj = inst_by_key.get(key)
-                if inst_obj is not None and inst_obj.segment == "NSE_EQ":
+                if settings.intraday_alert_active and inst_obj is not None and inst_obj.segment == "NSE_EQ":
                     opening_range = aggregator.get_opening_range(key)
                     stored_bl = await repository.get_daily_baseline(key, trading_day)
                     if (
@@ -1822,12 +1996,27 @@ async def build_application(settings: Settings) -> ApplicationContext:
     async def _readiness_check_job() -> dict[str, Any]:
         trading_day = _today()
         token_expired, _token_warning, days_left = _check_token_status(settings, trading_day)
-        pm_sched = await repository.get_job_status(f"PREMARKET_INGESTION:{trading_day.isoformat()}")
-        pm_inner = await repository.get_job_status(f"premarket:{trading_day.isoformat()}")
-        premarket_status = pm_sched or pm_inner or str(runtime_state.get("premarket_status") or "MISSING")
-        ban_status = await repository.get_fno_ban_status(trading_day)
-        baseline_count = await repository.count_daily_baselines(trading_day)
+        premarket_needed = settings.needs_premarket
+        ban_list_needed = settings.needs_ban_list
+        baselines_needed = settings.needs_daily_baselines
+        if premarket_needed:
+            pm_sched = await repository.get_job_status(f"PREMARKET_INGESTION:{trading_day.isoformat()}")
+            pm_inner = await repository.get_job_status(f"premarket:{trading_day.isoformat()}")
+            premarket_status = pm_sched or pm_inner or str(runtime_state.get("premarket_status") or "MISSING")
+        else:
+            premarket_status = "DISABLED"
+        ban_status = (
+            await repository.get_fno_ban_status(trading_day)
+            if ban_list_needed
+            else {"status": "DISABLED", "fetched_ok": False, "count": 0}
+        )
+        baseline_count = await repository.count_daily_baselines(trading_day) if baselines_needed else 0
         stream_connected = stream_manager.is_connected()
+        stream_needed = settings.needs_full_nse_stream or await _has_open_positions()
+        if not stream_needed and settings.swing_alert_active:
+            stream_needed = bool(await repository.get_ungraded_signals(Section.SWING))
+        if not stream_needed and settings.expiry_active:
+            stream_needed = bool(await expiry_manager.get_expiring_indices(trading_day))
         modes = gate_modes_from_settings(settings)
         active_config = {
             "max_day": settings.intraday_max_signals_per_day,
@@ -1838,8 +2027,8 @@ async def build_application(settings: Settings) -> ApplicationContext:
             "gates_shadow": sum(1 for m in modes.values() if m == "shadow"),
             "gates_off": sum(1 for m in modes.values() if m == "off"),
             "fno_max_lot_risk": int(settings.fno_max_lot_risk_inr),
-            "expiry_enabled": settings.expiry_alerts_enabled,
-            "expiry_shadow": settings.expiry_shadow_mode,
+            "expiry_enabled": settings.expiry_active,
+            "expiry_shadow": settings.expiry_effective_shadow,
         }
         message = format_readiness_message(
             trading_day=trading_day,
@@ -1851,6 +2040,12 @@ async def build_application(settings: Settings) -> ApplicationContext:
             stream_connected=stream_connected,
             version=str(runtime_state.get("version") or "unknown"),
             active_config=active_config,
+            premarket_needed=premarket_needed,
+            ban_list_needed=ban_list_needed,
+            baselines_needed=baselines_needed,
+            stream_needed=stream_needed,
+            sections=settings.section_states(),
+            expiry_shadow=settings.expiry_effective_shadow,
         )
         logger.info(message.replace("\n", " | "))
         await telegram_bot.send_notification(message)
@@ -1861,6 +2056,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             "ban_list_status": ban_status["status"],
             "baseline_count": baseline_count,
             "stream_connected": stream_connected,
+            "sections": settings.section_states(),
             "message": message,
         }
 
@@ -1889,6 +2085,8 @@ async def build_application(settings: Settings) -> ApplicationContext:
         return result
 
     async def _ban_retry_job(target_day: date | None = None) -> dict[str, Any]:
+        if not settings.needs_ban_list:
+            return {"retried": False, "fetched_ok": False, "disabled": True}
         eff_day = target_day or _today()
         result = await retry_fno_ban_list(
             repository,
@@ -1930,14 +2128,14 @@ async def build_application(settings: Settings) -> ApplicationContext:
             backfill_fn=_backfill_intraday_for_day,
             clock=lambda: scheduler._clock(),
             holiday_checker=scheduler.is_holiday,
-            ban_retry_fn=_ban_retry_job,
+            ban_retry_fn=_ban_retry_job if settings.needs_ban_list else None,
             was_crash=was_crash,
             suppress_crash_alert=suppress_crash_alert,
             on_crash_alert_sent=_record_crash_alert,
         )
 
     async def _top_opportunities_job() -> dict[str, Any]:
-        if shutting_down:
+        if shutting_down or not settings.intraday_alert_active:
             return {"has_new_signals": False, "items": []}
         now_dt = to_ist(scheduler._clock())
         report = await build_top_opportunities_report(
@@ -1956,19 +2154,22 @@ async def build_application(settings: Settings) -> ApplicationContext:
         settings,
         database,
         repository,
-        premarket_job=_premarket_job,
-        ban_retry_job=_ban_retry_job,
+        premarket_job=_premarket_job if settings.needs_premarket else None,
+        ban_retry_job=_ban_retry_job if settings.needs_ban_list else None,
         start_stream_job=_start_stream_job,
         stop_stream_job=_stop_stream_job,
-        fno_contract_warmup_job=_fno_contract_warmup_job,
-        fno_poll_job=_fno_poll_job,
-        fno_candle_handler=_fno_candle_handler,
-        swing_gap_job=_swing_gap_job,
-        swing_scan_job=_swing_scan_job,
+        fno_contract_warmup_job=_fno_contract_warmup_job if settings.needs_fno_warmup else None,
+        fno_poll_job=_fno_poll_job if settings.option_chain_alert_active else None,
+        fno_candle_handler=_fno_candle_handler if settings.fno_alert_active else None,
+        swing_gap_job=_swing_gap_job if settings.swing_alert_active else None,
+        swing_scan_job=_swing_scan_job if settings.swing_alert_active else None,
         readiness_check_job=_readiness_check_job,
         backup_job=_daily_backup_job,
-        top_opportunities_job=_top_opportunities_job,
-        intraday_candle_handler=_intraday_candle_handler,
+        top_opportunities_job=_top_opportunities_job if settings.intraday_alert_active else None,
+        intraday_candle_handler=_intraday_candle_handler if settings.intraday_alert_active else None,
+        trade_action_handler=_trade_action_handler,
+        has_open_positions_checker=_has_open_positions,
+        stream_needed_for_open_positions=bool(open_trade_keys_cache or open_expiry_keys_initial),
         grader=grader,
         telegram_bot=telegram_bot,
         cache_dir=cache_dir,
@@ -1976,7 +2177,6 @@ async def build_application(settings: Settings) -> ApplicationContext:
     scheduler.configure()
     scheduler_ref["scheduler"] = scheduler
 
-    expiry_repo = ExpiryRepository(database)
     expiry_manager = ExpiryManager(
         settings,
         expiry_repo,
@@ -2005,7 +2205,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             cache_dir=cache_dir,
             clock=lambda: scheduler._clock(),
         )
-        if settings.preopen_alerts_enabled
+        if settings.preopen_active
         else None
     )
 
@@ -2144,7 +2344,14 @@ async def run_application(
         await ctx.telegram_bot.start()
         ctx.scheduler.start()
         if ctx.expiry_manager is not None:
-            ctx.expiry_manager.start()
+            if resolved_settings.expiry_active:
+                ctx.expiry_manager.start()
+            elif hasattr(ctx.expiry_manager, "has_open_positions") and await ctx.expiry_manager.has_open_positions():
+                logger.warning(
+                    "Expiry alerts are disabled, but open expiry positions exist; "
+                    "starting ExpiryManager in monitor-only mode (no new scans or recommendations)."
+                )
+                ctx.expiry_manager.start(monitor_only=True)
         if ctx.preopen_service is not None:
             ctx.preopen_service.start()
         if ctx.recover_on_startup is not None:
