@@ -46,7 +46,11 @@ from jobs.premarket import (
     _MAX_1M_HISTORY_RANGE_DAYS,
 )
 from risk.charges import charges_rates_from_settings
-from scanners.intraday import IntradayScanner
+from scanners.intraday import (
+    IntradayScanner,
+    evaluate_and_persist_intraday_bucket,
+    iter_intraday_buckets,
+)
 from scanners.intraday_gates import GATE_NAMES, load_event_blocklist_with_status
 from storage.db import Database
 from storage.repositories import ScannerRepository
@@ -530,7 +534,332 @@ def _prepare_day_stream(
                 )
             )
 
-    return {"day": day, "events": events}
+    return {"day": day, "mode": "events", "events": events}
+
+
+def _prepare_day_buckets(
+    *,
+    settings: Settings,
+    day: date,
+    equities: Sequence[Instrument],
+    indices: Sequence[Instrument],
+    futures_instruments: Sequence[Instrument],
+    resolved_benchmark_key: str | None,
+    daily_bars_by_key: Mapping[str, Sequence[Candle]],
+    bars_by_key_day: Mapping[str, Mapping[date, Mapping[datetime, Candle]]],
+    sorted_days_by_key: Mapping[str, Sequence[date]],
+    fut_daily_by_key: Mapping[str, Sequence[Candle]] | None,
+    fut_bars_by_key_day: Mapping[str, Mapping[date, Mapping[datetime, Candle]]],
+    fut_by_month: dict[str, dict[str, int]],
+) -> dict[str, Any]:
+    """Precompute strictly causal N-minute bucket snapshots shared across gate configs."""
+    prev_daily_by_key: dict[str, list[Candle]] = {
+        inst.instrument_key: sorted(
+            (b for b in daily_bars_by_key.get(inst.instrument_key, ()) if to_ist(b.timestamp).date() < day),
+            key=lambda b: b.timestamp,
+        )
+        for inst in (*indices, *equities)
+    }
+    nifty_prev_daily = prev_daily_by_key.get(resolved_benchmark_key or "", [])
+
+    idx_pdc: dict[str, float] = {}
+    for idx_inst in indices:
+        hist = prev_daily_by_key.get(idx_inst.instrument_key, [])
+        if hist:
+            idx_pdc[idx_inst.instrument_key] = float(hist[-1].close)
+
+    eq_baselines: dict[str, dict[str, Any]] = {}
+    eq_rvol: dict[str, dict[str, Any]] = {}
+    eq_near_fut: dict[str, Instrument | None] = {}
+    eq_next_fut: dict[str, Instrument | None] = {}
+    eq_prev_fut_bar: dict[str, Candle | None] = {}
+    eq_prev_next_bar: dict[str, Candle | None] = {}
+    sessions_needed = settings.intraday_rvol_lookback_sessions
+
+    for eq in equities:
+        hist = prev_daily_by_key.get(eq.instrument_key, [])
+        if not hist:
+            continue
+        sec_hist = prev_daily_by_key.get(eq.sector_index_key or "", []) or None
+        computed = compute_daily_baseline(hist, nifty_prev_daily, sec_hist)
+        if computed.get("pdh") is None or computed.get("pdl") is None:
+            continue
+        near_fut, next_fut = _select_near_and_next_fut_for_day(eq, futures_instruments, day)
+        eq_near_fut[eq.instrument_key] = near_fut
+        eq_next_fut[eq.instrument_key] = next_fut
+        prev_fut_bar: Candle | None = None
+        if near_fut is not None and fut_daily_by_key:
+            fhist = sorted(
+                (b for b in fut_daily_by_key.get(near_fut.instrument_key, ()) if to_ist(b.timestamp).date() < day),
+                key=lambda b: b.timestamp,
+            )
+            if fhist:
+                prev_fut_bar = fhist[-1]
+        eq_prev_fut_bar[eq.instrument_key] = prev_fut_bar
+        prev_next_bar: Candle | None = None
+        if next_fut is not None and fut_daily_by_key:
+            nhist = sorted(
+                (b for b in fut_daily_by_key.get(next_fut.instrument_key, ()) if to_ist(b.timestamp).date() < day),
+                key=lambda b: b.timestamp,
+            )
+            if nhist:
+                prev_next_bar = nhist[-1]
+        eq_prev_next_bar[eq.instrument_key] = prev_next_bar
+        prev_fut_oi = (
+            prev_fut_bar.oi_close
+            if (
+                prev_fut_bar is not None
+                and prev_fut_bar.oi_close is not None
+                and (day - to_ist(prev_fut_bar.timestamp).date()).days <= _MAX_FUTURES_OI_AGE_DAYS
+            )
+            else None
+        )
+        eq_baselines[eq.instrument_key] = {
+            "pdh": computed["pdh"],
+            "pdl": computed["pdl"],
+            "pdc": computed["pdc"],
+            "sma20_volume": computed["sma20_volume"],
+            "ema20": computed["ema20"],
+            "ema50": computed["ema50"],
+            "sma200": computed["sma200"],
+            "atr14": computed["atr14"],
+            "return20_pct": computed["return20_pct"],
+            "rs_vs_nifty20_pct": computed["rs_vs_nifty20_pct"],
+            "rs_vs_sector20_pct": computed["rs_vs_sector20_pct"],
+            "previous_futures_oi": prev_fut_oi,
+            "is_complete": bool(computed.get("is_complete")),
+        }
+        eq_days = [d for d in sorted_days_by_key.get(eq.instrument_key, ()) if d < day][-sessions_needed:]
+        eq_day_bucket = bars_by_key_day.get(eq.instrument_key, {})
+        past_1m = [bar for prev_d in eq_days for bar in eq_day_bucket[prev_d].values()]
+        eq_rvol[eq.instrument_key] = calculate_tod_cumulative_rvol_baseline(
+            past_1m,
+            sessions=sessions_needed,
+            market_open=settings.market_open,
+            market_close=settings.market_close,
+        )
+
+    idx_day_maps = {i.instrument_key: bars_by_key_day.get(i.instrument_key, {}).get(day, {}) for i in indices}
+    eq_day_maps = {e.instrument_key: bars_by_key_day.get(e.instrument_key, {}).get(day, {}) for e in equities}
+    fut_day_maps = {f.instrument_key: fut_bars_by_key_day.get(f.instrument_key, {}).get(day, {}) for f in futures_instruments}
+    timestamps = sorted({ts for m in (*idx_day_maps.values(), *eq_day_maps.values()) for ts in m})
+    month_key = day.strftime("%Y-%m")
+    if timestamps:
+        fut_by_month.setdefault(month_key, {"available": 0, "unavailable": 0})
+
+    or_start = datetime.combine(day, settings.market_open, tzinfo=IST)
+    or_end = or_start + timedelta(minutes=15)
+    recent_len = settings.intraday_interval_minutes + max(
+        settings.intraday_stop_lookback_minutes,
+        settings.intraday_breakout_vol_lookback + 1,
+        settings.intraday_vwap_slope_minutes + 1,
+        15,
+    )
+
+    latest_idx_price: dict[str, float] = {}
+    latest_idx_ts: dict[str, datetime] = {}
+    latest_idx_open: dict[str, float] = {}
+    latest_fut_bar: dict[str, Candle] = {}
+    latest_fut_ts: dict[str, datetime] = {}
+    cum_vol: dict[str, int] = {eq.instrument_key: 0 for eq in equities}
+    cum_pv: dict[str, float] = {eq.instrument_key: 0.0 for eq in equities}
+    or_open: dict[str, float] = {}
+    or_high: dict[str, float] = {}
+    or_low: dict[str, float] = {}
+    session_open_map: dict[str, float] = {}
+    day_low_map: dict[str, float] = {}
+    day_high_map: dict[str, float] = {}
+    recent_1m: dict[str, deque[Candle]] = {eq.instrument_key: deque(maxlen=recent_len) for eq in equities}
+    eq_by_key = {e.instrument_key: e for e in equities}
+    bucket_snapshots: list[dict[str, Any]] = []
+    ts_idx = 0
+
+    for bucket_start, bucket_end in iter_intraday_buckets(
+        day, settings.market_open, settings.market_close, settings.intraday_interval_minutes
+    ):
+        bucket_bars: dict[str, list[Candle]] = {}
+        while ts_idx < len(timestamps) and timestamps[ts_idx] < bucket_end:
+            ts = timestamps[ts_idx]
+            ts_idx += 1
+            for idx_inst in indices:
+                idx_bar = idx_day_maps[idx_inst.instrument_key].get(ts)
+                if idx_bar is not None:
+                    latest_idx_price[idx_inst.instrument_key] = float(idx_bar.close)
+                    latest_idx_ts[idx_inst.instrument_key] = ts
+                    if idx_inst.instrument_key not in latest_idx_open and or_start <= ts < or_end:
+                        latest_idx_open[idx_inst.instrument_key] = float(idx_bar.open)
+            for fut_inst in futures_instruments:
+                fbar = fut_day_maps[fut_inst.instrument_key].get(ts)
+                if fbar is not None:
+                    latest_fut_bar[fut_inst.instrument_key] = fbar
+                    latest_fut_ts[fut_inst.instrument_key] = ts
+            for eq in equities:
+                key = eq.instrument_key
+                bar = eq_day_maps[key].get(ts)
+                if bar is None:
+                    continue
+                cum_vol[key] += bar.volume
+                typical = (bar.high + bar.low + bar.close) / 3.0
+                cum_pv[key] += typical * bar.volume
+                causal_vwap = (
+                    bar.vwap
+                    if bar.vwap is not None
+                    else ((cum_pv[key] / cum_vol[key]) if cum_vol[key] > 0 else bar.close)
+                )
+                causal_bar = Candle(
+                    instrument_key=key,
+                    timestamp=ts,
+                    interval="1m",
+                    open=bar.open,
+                    high=bar.high,
+                    low=bar.low,
+                    close=bar.close,
+                    volume=bar.volume,
+                    vwap=causal_vwap,
+                    oi_open=bar.oi_open,
+                    oi_close=bar.oi_close,
+                    oi_delta=bar.oi_delta,
+                )
+                if key not in session_open_map:
+                    session_open_map[key] = causal_bar.open
+                if or_start <= ts < or_end:
+                    if key not in or_open:
+                        or_open[key] = causal_bar.open
+                        or_high[key] = causal_bar.high
+                        or_low[key] = causal_bar.low
+                    else:
+                        if causal_bar.high > or_high[key]:
+                            or_high[key] = causal_bar.high
+                        if causal_bar.low < or_low[key]:
+                            or_low[key] = causal_bar.low
+                if key not in day_low_map or causal_bar.low < day_low_map[key]:
+                    day_low_map[key] = causal_bar.low
+                if key not in day_high_map or causal_bar.high > day_high_map[key]:
+                    day_high_map[key] = causal_bar.high
+                recent_1m[key].append(causal_bar)
+                if bucket_start <= ts < bucket_end:
+                    bucket_bars.setdefault(key, []).append(causal_bar)
+
+        if not bucket_bars:
+            continue
+
+        or_complete = bucket_end > or_end
+        contexts: dict[str, dict[str, Any]] = {}
+        or_snap: dict[str, dict[str, Any]] = {}
+        active_eq_in_bucket: list[Instrument] = []
+        for key, b_list in bucket_bars.items():
+            eq = eq_by_key[key]
+            active_eq_in_bucket.append(eq)
+            stored_bl = eq_baselines.get(key)
+            if stored_bl is None:
+                continue
+            if or_complete and key in or_open:
+                or_snap[key] = {
+                    "trading_day": day,
+                    "open": or_open[key],
+                    "high": or_high[key],
+                    "low": or_low[key],
+                }
+            last_bar = b_list[-1]
+            last_bar_ts = to_ist(last_bar.timestamp)
+            nearest_fut = eq_near_fut.get(key)
+            prev_fut_bar = eq_prev_fut_bar.get(key)
+            has_fut = (
+                nearest_fut is not None
+                and prev_fut_bar is not None
+                and (day - to_ist(prev_fut_bar.timestamp).date()).days <= _MAX_FUTURES_OI_AGE_DAYS
+                and nearest_fut.instrument_key in latest_fut_ts
+                and latest_fut_ts[nearest_fut.instrument_key] >= last_bar_ts
+                and prev_fut_bar.oi_close is not None
+                and latest_fut_bar[nearest_fut.instrument_key].oi_close is not None
+            )
+            if has_fut:
+                fut_by_month[month_key]["available"] += 1
+            else:
+                fut_by_month[month_key]["unavailable"] += 1
+            futures_state: dict[str, Any] = {}
+            if has_fut:
+                assert nearest_fut is not None and prev_fut_bar is not None
+                cur_fut_bar = latest_fut_bar[nearest_fut.instrument_key]
+                assert prev_fut_bar.oi_close is not None and cur_fut_bar.oi_close is not None
+                near_oi = int(cur_fut_bar.oi_close)
+                near_prev_oi = int(prev_fut_bar.oi_close)
+                oi_val, prev_oi_val, oi_source = near_oi, near_prev_oi, "near_only"
+                next_fut = eq_next_fut.get(key)
+                prev_next_bar = eq_prev_next_bar.get(key)
+                if (
+                    next_fut is not None
+                    and prev_next_bar is not None
+                    and to_ist(prev_next_bar.timestamp).date() == to_ist(prev_fut_bar.timestamp).date()
+                    and prev_next_bar.oi_close is not None
+                    and next_fut.instrument_key in latest_fut_ts
+                    and latest_fut_ts[next_fut.instrument_key] >= last_bar_ts
+                ):
+                    cur_next_bar = latest_fut_bar[next_fut.instrument_key]
+                    if cur_next_bar.oi_close is not None:
+                        oi_val = near_oi + int(cur_next_bar.oi_close)
+                        prev_oi_val = near_prev_oi + int(prev_next_bar.oi_close)
+                        oi_source = "near_plus_next"
+                futures_state = {
+                    "ltp": float(cur_fut_bar.close),
+                    "previous_close": float(prev_fut_bar.close),
+                    "oi": oi_val,
+                    "previous_oi": prev_oi_val,
+                    "oi_source": oi_source,
+                }
+
+            def _mk_idx(idx_key: str | None) -> dict[str, Any]:
+                if (
+                    not idx_key
+                    or idx_key not in latest_idx_price
+                    or idx_key not in idx_pdc
+                    or latest_idx_ts.get(idx_key) is None
+                    or latest_idx_ts[idx_key] < last_bar_ts
+                ):
+                    return {}
+                st: dict[str, Any] = {
+                    "ltp": latest_idx_price[idx_key],
+                    "previous_close": idx_pdc[idx_key],
+                }
+                if or_complete and idx_key in latest_idx_open:
+                    st["open"] = latest_idx_open[idx_key]
+                return st
+
+            baseline = dict(stored_bl)
+            resolved_open = session_open_map.get(key, b_list[0].open) if not or_complete else or_open.get(key, session_open_map.get(key, b_list[0].open))
+            baseline["today_open"] = resolved_open
+            baseline["cumulative_volume"] = cum_vol[key]
+            rvol_info = eq_rvol.get(key)
+            if rvol_info is not None and rvol_info.get("is_complete"):
+                tod_val = rvol_info["baseline_by_minute"].get(last_bar_ts.strftime("%H:%M"))
+                if tod_val is not None:
+                    baseline["tod_rvol_baseline_volume"] = tod_val
+            contexts[key] = {
+                "baseline": baseline,
+                "index_state": _mk_idx(resolved_benchmark_key),
+                "sector_state": _mk_idx(eq.sector_index_key),
+                "futures_state": futures_state,
+                "recent_1m_bars": list(recent_1m[key]),
+                "current_price": last_bar.close,
+                "today_open": resolved_open,
+                "day_low": day_low_map.get(key),
+                "day_high": day_high_map.get(key),
+                "quote_state": None,
+            }
+
+        bucket_snapshots.append(
+            {
+                "bucket_start": bucket_start,
+                "bucket_end": bucket_end,
+                "instruments": active_eq_in_bucket,
+                "bars": bucket_bars,
+                "baselines": eq_baselines,
+                "opening_ranges": or_snap,
+                "contexts": contexts,
+            }
+        )
+
+    return {"day": day, "mode": "buckets", "buckets": bucket_snapshots}
 
 
 async def _run_single_config(
@@ -567,6 +896,50 @@ async def _run_single_config(
                 settings.intraday_gate_event_block,
                 day.isoformat(),
             )
+        if stream.get("mode") == "buckets":
+            for snap in stream["buckets"]:
+                bucket_start: datetime = snap["bucket_start"]
+                bucket_end: datetime = snap["bucket_end"]
+                sim_sent_at = bucket_end + timedelta(seconds=max(0.0, alert_delay_seconds))
+
+                async def _get_bl(eq: Instrument, _snap: Mapping[str, Any] = snap) -> dict[str, Any] | None:
+                    return _snap["baselines"].get(eq.instrument_key)
+
+                async def _build_ctx(
+                    eq: Instrument,
+                    bars_in_b: Sequence[Candle],
+                    last_bar: Candle,
+                    pre_or_mode: bool,
+                    _snap: Mapping[str, Any] = snap,
+                ) -> dict[str, Any]:
+                    ctx = dict(_snap["contexts"][eq.instrument_key])
+                    ctx["event_blocked_symbols"] = day_event_blocked
+                    return ctx
+
+                def _on_sig(sig: Signal, _sent_at: datetime = sim_sent_at) -> None:
+                    day_list = repo._signals_by_day[day]
+                    for idx_s in range(len(day_list) - 1, -1, -1):
+                        if day_list[idx_s].id == sig.id:
+                            day_list[idx_s] = replace(sig, alert_sent_at=_sent_at)
+                            break
+
+                await evaluate_and_persist_intraday_bucket(
+                    settings=settings,
+                    scanner=scanner,
+                    repository=repo,
+                    trading_day=day,
+                    bucket_start=bucket_start,
+                    bucket_end=bucket_end,
+                    instruments=snap["instruments"],
+                    get_bars=lambda eq, _snap=snap: _snap["bars"].get(eq.instrument_key, ()),
+                    get_baseline=_get_bl,
+                    get_opening_range=lambda eq, _snap=snap: _snap["opening_ranges"].get(eq.instrument_key),
+                    build_eval_context=_build_ctx,
+                    is_stream_safe=lambda: True,
+                    on_signal=_on_sig,
+                )
+            continue
+
         alerted_today: set[str] = set()
         for (
             alert_ts,
@@ -685,8 +1058,9 @@ async def run_phase4_validation(
     t_prep = time_mod.monotonic()
     day_streams: list[dict[str, Any]] = []
     for d_idx, day in enumerate(ordered_days, start=1):
+        prep_fn = _prepare_day_buckets if settings.intraday_interval_minutes > 1 else _prepare_day_stream
         day_streams.append(
-            _prepare_day_stream(
+            prep_fn(
                 settings=settings,
                 day=day,
                 equities=equities,
@@ -702,9 +1076,12 @@ async def run_phase4_validation(
             )
         )
         if d_idx % 25 == 0 or d_idx == len(ordered_days):
+            item_count = sum(
+                len(s["buckets"]) if s.get("mode") == "buckets" else len(s["events"]) for s in day_streams
+            )
             print(
                 f"[prepare] {d_idx}/{len(ordered_days)} days in {time_mod.monotonic() - t_prep:.1f}s "
-                f"(events={sum(len(s['events']) for s in day_streams)})",
+                f"(items={item_count})",
                 flush=True,
             )
     futures_by_month = dict(sorted(fut_by_month.items()))

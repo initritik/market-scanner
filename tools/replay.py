@@ -35,7 +35,11 @@ from jobs.premarket import (
     _MAX_1M_HISTORY_RANGE_DAYS,
 )
 from risk.portfolio import PortfolioRiskManager
-from scanners.intraday import IntradayScanner
+from scanners.intraday import (
+    IntradayScanner,
+    evaluate_and_persist_intraday_bucket,
+    iter_intraday_buckets,
+)
 from scanners.intraday_gates import load_event_blocklist_with_status
 from storage.db import Database
 from storage.repositories import ScannerRepository
@@ -369,183 +373,418 @@ async def replay_days(
             or_end = or_start + timedelta(minutes=15)
 
             latest_idx_price: dict[str, float] = {}
+            latest_idx_ts: dict[str, datetime] = {}
             latest_idx_open: dict[str, float] = {}
             latest_fut_bar: dict[str, Candle] = {}
+            latest_fut_ts: dict[str, datetime] = {}
             cum_vol: dict[str, int] = {eq.instrument_key: 0 for eq in equities}
             cum_pv: dict[str, float] = {eq.instrument_key: 0.0 for eq in equities}
             or_bars: dict[str, list[Candle]] = {eq.instrument_key: [] for eq in equities}
+            session_open_map: dict[str, float] = {}
             day_low_map: dict[str, float] = {}
             day_high_map: dict[str, float] = {}
-            recent_len = max(
+            base_lookback = max(
                 replay_settings.intraday_stop_lookback_minutes,
                 replay_settings.intraday_breakout_vol_lookback + 1,
                 replay_settings.intraday_vwap_slope_minutes + 1,
-                10,
+                10 if replay_settings.intraday_interval_minutes == 1 else 15,
+            )
+            recent_len = (
+                replay_settings.intraday_interval_minutes + base_lookback
+                if replay_settings.intraday_interval_minutes > 1
+                else base_lookback
             )
             recent_1m: dict[str, deque[Candle]] = {
                 eq.instrument_key: deque(maxlen=recent_len) for eq in equities
             }
 
-            # 3. Minute-by-minute causal replay.
-            for ts in timestamps:
-                alert_ts = ts + timedelta(minutes=1)
-                sim_sent_at = alert_ts + timedelta(seconds=max(0.0, alert_delay_seconds))
-
-                for idx_inst in indices:
-                    idx_bar = bars_by_key_day.get(idx_inst.instrument_key, {}).get(day, {}).get(ts)
-                    if idx_bar is not None:
-                        latest_idx_price[idx_inst.instrument_key] = float(idx_bar.close)
-                        if idx_inst.instrument_key not in latest_idx_open and or_start <= ts < or_end:
-                            latest_idx_open[idx_inst.instrument_key] = float(idx_bar.open)
-
-                for fut_inst in futures_instruments:
-                    fbar = fut_bars_by_key_day.get(fut_inst.instrument_key, {}).get(day, {}).get(ts)
-                    if fbar is not None:
-                        latest_fut_bar[fut_inst.instrument_key] = fbar
-
-                index_state: dict[str, Any] = {}
-                if resolved_benchmark_key and resolved_benchmark_key in latest_idx_price and resolved_benchmark_key in idx_pdc:
-                    index_state = {
-                        "ltp": latest_idx_price[resolved_benchmark_key],
-                        "previous_close": idx_pdc[resolved_benchmark_key],
-                    }
-                    if resolved_benchmark_key in latest_idx_open:
-                        index_state["open"] = latest_idx_open[resolved_benchmark_key]
-
-                for eq in equities:
-                    bar = bars_by_key_day.get(eq.instrument_key, {}).get(day, {}).get(ts)
-                    if bar is None:
-                        continue
-                    key = eq.instrument_key
-                    cum_vol[key] += bar.volume
-                    typical = (bar.high + bar.low + bar.close) / 3.0
-                    cum_pv[key] += typical * bar.volume
-                    causal_vwap = (
-                        bar.vwap
-                        if bar.vwap is not None
-                        else ((cum_pv[key] / cum_vol[key]) if cum_vol[key] > 0 else bar.close)
-                    )
-                    causal_bar = Candle(
-                        instrument_key=key,
-                        timestamp=ts,
-                        interval="1m",
-                        open=bar.open,
-                        high=bar.high,
-                        low=bar.low,
-                        close=bar.close,
-                        volume=bar.volume,
-                        vwap=causal_vwap,
-                        oi_open=bar.oi_open,
-                        oi_close=bar.oi_close,
-                        oi_delta=bar.oi_delta,
-                    )
-                    if or_start <= ts < or_end:
-                        or_bars[key].append(causal_bar)
-                    day_low_map[key] = min(day_low_map[key], causal_bar.low) if key in day_low_map else causal_bar.low
-                    day_high_map[key] = max(day_high_map[key], causal_bar.high) if key in day_high_map else causal_bar.high
-                    recent_1m[key].append(causal_bar)
-
-                    # Opening range is only visible after 09:30 IST.
-                    if alert_ts < or_end or not or_bars[key]:
-                        continue
-                    stored_bl = eq_stored_baselines.get(key)
-                    if stored_bl is None:
-                        continue
-
-                    rvol_info = eq_rvol_baselines.get(key)
-                    tod_val: float | None = None
-                    if rvol_info is not None and rvol_info.get("is_complete"):
-                        tod_val = rvol_info["baseline_by_minute"].get(ts.strftime("%H:%M"))
-
-                    # Pass the exact same baseline fields that live passes.
-                    baseline = dict(stored_bl)
-                    baseline["orh"] = max(b.high for b in or_bars[key])
-                    baseline["orl"] = min(b.low for b in or_bars[key])
-                    baseline["today_open"] = or_bars[key][0].open
-                    baseline["cumulative_volume"] = cum_vol[key]
-                    if tod_val is not None:
-                        baseline["tod_rvol_baseline_volume"] = tod_val
-
-                    sec_key = eq.sector_index_key
-                    sector_state: dict[str, Any] = {}
-                    if sec_key and sec_key in latest_idx_price and sec_key in idx_pdc:
-                        sector_state = {
-                            "ltp": latest_idx_price[sec_key],
-                            "previous_close": idx_pdc[sec_key],
-                        }
-                        if sec_key in latest_idx_open:
-                            sector_state["open"] = latest_idx_open[sec_key]
-
-                    # Causal futures state (price + combined near+next OI when both exist).
+            if replay_settings.intraday_interval_minutes > 1:
+                # 3b. Strictly causal bucket replay reusing the exact live bucket engine.
+                def _build_replay_futures_state(
+                    key: str,
+                    last_bar_ts: datetime,
+                ) -> dict[str, Any]:
                     stock_day_key = (day, key)
                     stock_day_futures_seen.setdefault(stock_day_key, False)
+                    nonlocal fut_evaluated, fut_available
                     fut_evaluated += 1
-                    futures_state: dict[str, Any] = {}
                     nearest_fut = eq_nearest_fut.get(key)
                     next_fut = eq_next_fut.get(key)
                     prev_fut_bar = eq_prev_fut_daily.get(key)
                     prev_next_bar = eq_prev_next_fut_daily.get(key)
                     if nearest_fut is None:
                         _record_fut_unavailable("expired_contract_unavailable")
-                    elif prev_fut_bar is None:
+                        return {}
+                    if prev_fut_bar is None:
                         _record_fut_unavailable("missing_prev_daily")
-                    elif (day - to_ist(prev_fut_bar.timestamp).date()).days > _MAX_FUTURES_OI_AGE_DAYS:
+                        return {}
+                    if (day - to_ist(prev_fut_bar.timestamp).date()).days > _MAX_FUTURES_OI_AGE_DAYS:
                         _record_fut_unavailable("stale_prev_daily")
-                    elif nearest_fut.instrument_key not in latest_fut_bar:
+                        return {}
+                    if nearest_fut.instrument_key not in latest_fut_bar:
                         _record_fut_unavailable("missing_bar")
-                    else:
-                        cur_fut_bar = latest_fut_bar[nearest_fut.instrument_key]
-                        if to_ist(cur_fut_bar.timestamp) < ts:
-                            _record_fut_unavailable("stale_bar")
-                        elif prev_fut_bar.oi_close is None:
-                            _record_fut_unavailable("missing_prev_oi")
-                        elif cur_fut_bar.oi_close is None:
-                            _record_fut_unavailable("missing_bar_oi")
-                        else:
-                            near_oi = int(cur_fut_bar.oi_close)
-                            near_prev_oi = int(prev_fut_bar.oi_close)
-                            oi_val = near_oi
-                            prev_oi_val = near_prev_oi
-                            oi_source = "near_only"
-                            if (
-                                next_fut is not None
-                                and prev_next_bar is not None
-                                and to_ist(prev_next_bar.timestamp).date() == to_ist(prev_fut_bar.timestamp).date()
-                                and prev_next_bar.oi_close is not None
-                                and next_fut.instrument_key in latest_fut_bar
-                            ):
-                                cur_next_bar = latest_fut_bar[next_fut.instrument_key]
-                                if to_ist(cur_next_bar.timestamp) >= ts and cur_next_bar.oi_close is not None:
-                                    oi_val = near_oi + int(cur_next_bar.oi_close)
-                                    prev_oi_val = near_prev_oi + int(prev_next_bar.oi_close)
-                                    oi_source = "near_plus_next"
-                            futures_state = {
-                                "ltp": float(cur_fut_bar.close),
-                                "previous_close": float(prev_fut_bar.close),
-                                "oi": oi_val,
-                                "previous_oi": prev_oi_val,
-                                "oi_source": oi_source,
-                            }
-                            fut_available += 1
-                            stock_day_futures_seen[stock_day_key] = True
+                        return {}
+                    cur_fut_bar = latest_fut_bar[nearest_fut.instrument_key]
+                    if latest_fut_ts[nearest_fut.instrument_key] < last_bar_ts:
+                        _record_fut_unavailable("stale_bar")
+                        return {}
+                    if prev_fut_bar.oi_close is None:
+                        _record_fut_unavailable("missing_prev_oi")
+                        return {}
+                    if cur_fut_bar.oi_close is None:
+                        _record_fut_unavailable("missing_bar_oi")
+                        return {}
+                    near_oi = int(cur_fut_bar.oi_close)
+                    near_prev_oi = int(prev_fut_bar.oi_close)
+                    oi_val = near_oi
+                    prev_oi_val = near_prev_oi
+                    oi_source = "near_only"
+                    if (
+                        next_fut is not None
+                        and prev_next_bar is not None
+                        and to_ist(prev_next_bar.timestamp).date() == to_ist(prev_fut_bar.timestamp).date()
+                        and prev_next_bar.oi_close is not None
+                        and next_fut.instrument_key in latest_fut_bar
+                        and latest_fut_ts[next_fut.instrument_key] >= last_bar_ts
+                    ):
+                        cur_next_bar = latest_fut_bar[next_fut.instrument_key]
+                        if cur_next_bar.oi_close is not None:
+                            oi_val = near_oi + int(cur_next_bar.oi_close)
+                            prev_oi_val = near_prev_oi + int(prev_next_bar.oi_close)
+                            oi_source = "near_plus_next"
+                    fut_available += 1
+                    stock_day_futures_seen[stock_day_key] = True
+                    return {
+                        "ltp": float(cur_fut_bar.close),
+                        "previous_close": float(prev_fut_bar.close),
+                        "oi": oi_val,
+                        "previous_oi": prev_oi_val,
+                        "oi_source": oi_source,
+                    }
 
-                    sig = await scanner.evaluate_completed_candle(
-                        instrument=eq,
-                        candle=causal_bar,
-                        baseline=baseline,
-                        index_state=index_state,
-                        sector_state=sector_state,
-                        futures_state=futures_state,
-                        recent_1m_bars=list(recent_1m[key]),
-                        current_price=causal_bar.close,
-                        today_open=or_bars[key][0].open,
-                        day_low=day_low_map.get(key),
-                        day_high=day_high_map.get(key),
-                        quote_state=None,
-                        event_blocked_symbols=day_event_blocked,
+                buckets = iter_intraday_buckets(
+                    day,
+                    replay_settings.market_open,
+                    replay_settings.market_close,
+                    replay_settings.intraday_interval_minutes,
+                )
+                ts_idx = 0
+                for bucket_start, bucket_end in buckets:
+                    bucket_bars: dict[str, list[Candle]] = {}
+                    # Advance causal state strictly for bars with timestamp < bucket_end.
+                    while ts_idx < len(timestamps) and timestamps[ts_idx] < bucket_end:
+                        ts = timestamps[ts_idx]
+                        ts_idx += 1
+                        for idx_inst in indices:
+                            idx_bar = bars_by_key_day.get(idx_inst.instrument_key, {}).get(day, {}).get(ts)
+                            if idx_bar is not None:
+                                latest_idx_price[idx_inst.instrument_key] = float(idx_bar.close)
+                                latest_idx_ts[idx_inst.instrument_key] = ts
+                                if idx_inst.instrument_key not in latest_idx_open and or_start <= ts < or_end:
+                                    latest_idx_open[idx_inst.instrument_key] = float(idx_bar.open)
+                        for fut_inst in futures_instruments:
+                            fbar = fut_bars_by_key_day.get(fut_inst.instrument_key, {}).get(day, {}).get(ts)
+                            if fbar is not None:
+                                latest_fut_bar[fut_inst.instrument_key] = fbar
+                                latest_fut_ts[fut_inst.instrument_key] = ts
+                        for eq in equities:
+                            bar = bars_by_key_day.get(eq.instrument_key, {}).get(day, {}).get(ts)
+                            if bar is None:
+                                continue
+                            key = eq.instrument_key
+                            cum_vol[key] += bar.volume
+                            typical = (bar.high + bar.low + bar.close) / 3.0
+                            cum_pv[key] += typical * bar.volume
+                            causal_vwap = (
+                                bar.vwap
+                                if bar.vwap is not None
+                                else ((cum_pv[key] / cum_vol[key]) if cum_vol[key] > 0 else bar.close)
+                            )
+                            causal_bar = Candle(
+                                instrument_key=key,
+                                timestamp=ts,
+                                interval="1m",
+                                open=bar.open,
+                                high=bar.high,
+                                low=bar.low,
+                                close=bar.close,
+                                volume=bar.volume,
+                                vwap=causal_vwap,
+                                oi_open=bar.oi_open,
+                                oi_close=bar.oi_close,
+                                oi_delta=bar.oi_delta,
+                            )
+                            if key not in session_open_map:
+                                session_open_map[key] = causal_bar.open
+                            if or_start <= ts < or_end:
+                                or_bars[key].append(causal_bar)
+                            day_low_map[key] = (
+                                min(day_low_map[key], causal_bar.low) if key in day_low_map else causal_bar.low
+                            )
+                            day_high_map[key] = (
+                                max(day_high_map[key], causal_bar.high) if key in day_high_map else causal_bar.high
+                            )
+                            recent_1m[key].append(causal_bar)
+                            if bucket_start <= ts < bucket_end:
+                                bucket_bars.setdefault(key, []).append(causal_bar)
+
+                    if not bucket_bars:
+                        continue
+
+                    or_complete = bucket_end > or_end
+                    sim_sent_at = bucket_end + timedelta(seconds=max(0.0, alert_delay_seconds))
+
+                    async def _get_bl(eq: Instrument) -> dict[str, Any] | None:
+                        return eq_stored_baselines.get(eq.instrument_key)
+
+                    def _get_or(eq: Instrument, *, _or_ok: bool = or_complete) -> dict[str, Any] | None:
+                        if not _or_ok:
+                            return None
+                        bars_or = or_bars.get(eq.instrument_key)
+                        if not bars_or:
+                            return None
+                        return {
+                            "trading_day": day,
+                            "open": bars_or[0].open,
+                            "high": max(b.high for b in bars_or),
+                            "low": min(b.low for b in bars_or),
+                        }
+
+                    def _idx_state(idx_key: str | None, last_bar_ts: datetime, _or_ok: bool) -> dict[str, Any]:
+                        if (
+                            not idx_key
+                            or idx_key not in latest_idx_price
+                            or idx_key not in idx_pdc
+                            or latest_idx_ts.get(idx_key) is None
+                            or latest_idx_ts[idx_key] < last_bar_ts
+                        ):
+                            return {}
+                        st: dict[str, Any] = {
+                            "ltp": latest_idx_price[idx_key],
+                            "previous_close": idx_pdc[idx_key],
+                        }
+                        # Match live _build_live_index_state: index "open" comes from completed OR (> 09:30).
+                        if _or_ok and idx_key in latest_idx_open:
+                            st["open"] = latest_idx_open[idx_key]
+                        return st
+
+                    async def _build_ctx(
+                        eq: Instrument,
+                        bars_in_b: Sequence[Candle],
+                        last_bar: Candle,
+                        pre_or_mode: bool,
+                        *,
+                        _or_ok: bool = or_complete,
+                    ) -> dict[str, Any]:
+                        key = eq.instrument_key
+                        last_bar_ts = to_ist(last_bar.timestamp)
+                        stored_bl = eq_stored_baselines[key]
+                        baseline = dict(stored_bl)
+                        resolved_open = (
+                            session_open_map.get(key, bars_in_b[0].open)
+                            if pre_or_mode
+                            else or_bars[key][0].open
+                        )
+                        baseline["today_open"] = resolved_open
+                        baseline["cumulative_volume"] = cum_vol[key]
+                        rvol_info = eq_rvol_baselines.get(key)
+                        if rvol_info is not None and rvol_info.get("is_complete"):
+                            tod_val = rvol_info["baseline_by_minute"].get(last_bar_ts.strftime("%H:%M"))
+                            if tod_val is not None:
+                                baseline["tod_rvol_baseline_volume"] = tod_val
+                        return {
+                            "baseline": baseline,
+                            "index_state": _idx_state(resolved_benchmark_key, last_bar_ts, _or_ok),
+                            "sector_state": _idx_state(eq.sector_index_key, last_bar_ts, _or_ok),
+                            "futures_state": _build_replay_futures_state(key, last_bar_ts),
+                            "recent_1m_bars": list(recent_1m[key]),
+                            "current_price": last_bar.close,
+                            "today_open": resolved_open,
+                            "day_low": day_low_map.get(key),
+                            "day_high": day_high_map.get(key),
+                            "quote_state": None,
+                            "event_blocked_symbols": day_event_blocked,
+                        }
+
+                    async def _mark_sent(sig: Any, *, _sent_at: datetime = sim_sent_at) -> None:
+                        await repo.record_signal_alert_sent(sig.id, _sent_at)
+
+                    await evaluate_and_persist_intraday_bucket(
+                        settings=replay_settings,
+                        scanner=scanner,
+                        repository=repo,
+                        trading_day=day,
+                        bucket_start=bucket_start,
+                        bucket_end=bucket_end,
+                        instruments=equities,
+                        get_bars=lambda eq, _bb=bucket_bars: _bb.get(eq.instrument_key, ()),
+                        get_baseline=_get_bl,
+                        get_opening_range=_get_or,
+                        build_eval_context=_build_ctx,
+                        is_stream_safe=lambda: True,
+                        on_signal=_mark_sent,
                     )
-                    if sig is not None:
-                        await repo.record_signal_alert_sent(sig.id, sim_sent_at)
+            else:
+                # 3. Minute-by-minute causal replay (N=1 unchanged).
+                for ts in timestamps:
+                    alert_ts = ts + timedelta(minutes=1)
+                    sim_sent_at = alert_ts + timedelta(seconds=max(0.0, alert_delay_seconds))
+
+                    for idx_inst in indices:
+                        idx_bar = bars_by_key_day.get(idx_inst.instrument_key, {}).get(day, {}).get(ts)
+                        if idx_bar is not None:
+                            latest_idx_price[idx_inst.instrument_key] = float(idx_bar.close)
+                            if idx_inst.instrument_key not in latest_idx_open and or_start <= ts < or_end:
+                                latest_idx_open[idx_inst.instrument_key] = float(idx_bar.open)
+
+                    for fut_inst in futures_instruments:
+                        fbar = fut_bars_by_key_day.get(fut_inst.instrument_key, {}).get(day, {}).get(ts)
+                        if fbar is not None:
+                            latest_fut_bar[fut_inst.instrument_key] = fbar
+
+                    index_state: dict[str, Any] = {}
+                    if resolved_benchmark_key and resolved_benchmark_key in latest_idx_price and resolved_benchmark_key in idx_pdc:
+                        index_state = {
+                            "ltp": latest_idx_price[resolved_benchmark_key],
+                            "previous_close": idx_pdc[resolved_benchmark_key],
+                        }
+                        if resolved_benchmark_key in latest_idx_open:
+                            index_state["open"] = latest_idx_open[resolved_benchmark_key]
+
+                    for eq in equities:
+                        bar = bars_by_key_day.get(eq.instrument_key, {}).get(day, {}).get(ts)
+                        if bar is None:
+                            continue
+                        key = eq.instrument_key
+                        cum_vol[key] += bar.volume
+                        typical = (bar.high + bar.low + bar.close) / 3.0
+                        cum_pv[key] += typical * bar.volume
+                        causal_vwap = (
+                            bar.vwap
+                            if bar.vwap is not None
+                            else ((cum_pv[key] / cum_vol[key]) if cum_vol[key] > 0 else bar.close)
+                        )
+                        causal_bar = Candle(
+                            instrument_key=key,
+                            timestamp=ts,
+                            interval="1m",
+                            open=bar.open,
+                            high=bar.high,
+                            low=bar.low,
+                            close=bar.close,
+                            volume=bar.volume,
+                            vwap=causal_vwap,
+                            oi_open=bar.oi_open,
+                            oi_close=bar.oi_close,
+                            oi_delta=bar.oi_delta,
+                        )
+                        if or_start <= ts < or_end:
+                            or_bars[key].append(causal_bar)
+                        day_low_map[key] = min(day_low_map[key], causal_bar.low) if key in day_low_map else causal_bar.low
+                        day_high_map[key] = max(day_high_map[key], causal_bar.high) if key in day_high_map else causal_bar.high
+                        recent_1m[key].append(causal_bar)
+
+                        # Opening range is only visible after 09:30 IST.
+                        if alert_ts < or_end or not or_bars[key]:
+                            continue
+                        stored_bl = eq_stored_baselines.get(key)
+                        if stored_bl is None:
+                            continue
+
+                        rvol_info = eq_rvol_baselines.get(key)
+                        tod_val: float | None = None
+                        if rvol_info is not None and rvol_info.get("is_complete"):
+                            tod_val = rvol_info["baseline_by_minute"].get(ts.strftime("%H:%M"))
+
+                        # Pass the exact same baseline fields that live passes.
+                        baseline = dict(stored_bl)
+                        baseline["orh"] = max(b.high for b in or_bars[key])
+                        baseline["orl"] = min(b.low for b in or_bars[key])
+                        baseline["today_open"] = or_bars[key][0].open
+                        baseline["cumulative_volume"] = cum_vol[key]
+                        if tod_val is not None:
+                            baseline["tod_rvol_baseline_volume"] = tod_val
+
+                        sec_key = eq.sector_index_key
+                        sector_state: dict[str, Any] = {}
+                        if sec_key and sec_key in latest_idx_price and sec_key in idx_pdc:
+                            sector_state = {
+                                "ltp": latest_idx_price[sec_key],
+                                "previous_close": idx_pdc[sec_key],
+                            }
+                            if sec_key in latest_idx_open:
+                                sector_state["open"] = latest_idx_open[sec_key]
+
+                        # Causal futures state (price + combined near+next OI when both exist).
+                        stock_day_key = (day, key)
+                        stock_day_futures_seen.setdefault(stock_day_key, False)
+                        fut_evaluated += 1
+                        futures_state: dict[str, Any] = {}
+                        nearest_fut = eq_nearest_fut.get(key)
+                        next_fut = eq_next_fut.get(key)
+                        prev_fut_bar = eq_prev_fut_daily.get(key)
+                        prev_next_bar = eq_prev_next_fut_daily.get(key)
+                        if nearest_fut is None:
+                            _record_fut_unavailable("expired_contract_unavailable")
+                        elif prev_fut_bar is None:
+                            _record_fut_unavailable("missing_prev_daily")
+                        elif (day - to_ist(prev_fut_bar.timestamp).date()).days > _MAX_FUTURES_OI_AGE_DAYS:
+                            _record_fut_unavailable("stale_prev_daily")
+                        elif nearest_fut.instrument_key not in latest_fut_bar:
+                            _record_fut_unavailable("missing_bar")
+                        else:
+                            cur_fut_bar = latest_fut_bar[nearest_fut.instrument_key]
+                            if to_ist(cur_fut_bar.timestamp) < ts:
+                                _record_fut_unavailable("stale_bar")
+                            elif prev_fut_bar.oi_close is None:
+                                _record_fut_unavailable("missing_prev_oi")
+                            elif cur_fut_bar.oi_close is None:
+                                _record_fut_unavailable("missing_bar_oi")
+                            else:
+                                near_oi = int(cur_fut_bar.oi_close)
+                                near_prev_oi = int(prev_fut_bar.oi_close)
+                                oi_val = near_oi
+                                prev_oi_val = near_prev_oi
+                                oi_source = "near_only"
+                                if (
+                                    next_fut is not None
+                                    and prev_next_bar is not None
+                                    and to_ist(prev_next_bar.timestamp).date() == to_ist(prev_fut_bar.timestamp).date()
+                                    and prev_next_bar.oi_close is not None
+                                    and next_fut.instrument_key in latest_fut_bar
+                                ):
+                                    cur_next_bar = latest_fut_bar[next_fut.instrument_key]
+                                    if to_ist(cur_next_bar.timestamp) >= ts and cur_next_bar.oi_close is not None:
+                                        oi_val = near_oi + int(cur_next_bar.oi_close)
+                                        prev_oi_val = near_prev_oi + int(prev_next_bar.oi_close)
+                                        oi_source = "near_plus_next"
+                                futures_state = {
+                                    "ltp": float(cur_fut_bar.close),
+                                    "previous_close": float(prev_fut_bar.close),
+                                    "oi": oi_val,
+                                    "previous_oi": prev_oi_val,
+                                    "oi_source": oi_source,
+                                }
+                                fut_available += 1
+                                stock_day_futures_seen[stock_day_key] = True
+
+                        sig = await scanner.evaluate_completed_candle(
+                            instrument=eq,
+                            candle=causal_bar,
+                            baseline=baseline,
+                            index_state=index_state,
+                            sector_state=sector_state,
+                            futures_state=futures_state,
+                            recent_1m_bars=list(recent_1m[key]),
+                            current_price=causal_bar.close,
+                            today_open=or_bars[key][0].open,
+                            day_low=day_low_map.get(key),
+                            day_high=day_high_map.get(key),
+                            quote_state=None,
+                            event_blocked_symbols=day_event_blocked,
+                        )
+                        if sig is not None:
+                            await repo.record_signal_alert_sent(sig.id, sim_sent_at)
 
             # 4. Grade day D's replay signals with the exact same SignalGrader (slippage + charges + rules).
             async def _fetch_day_1m(sig: Any, d: date) -> list[Candle]:
@@ -576,6 +815,9 @@ async def replay_days(
         return {
             "replay_db_path": str(target_db),
             "trading_days": [d.isoformat() for d in trading_days if is_weekday(d)],
+            "interval_minutes": replay_settings.intraday_interval_minutes,
+            "allow_pre_or_signals": replay_settings.intraday_allow_pre_or_signals,
+            "midday_pause_enabled": replay_settings.intraday_midday_pause_enabled,
             "daily_reports": daily_reports,
             "overall_stats": build_performance_stats(all_replay_signals, market_open=replay_settings.market_open),
             "stats_by_futures_coverage": {
@@ -731,6 +973,7 @@ def format_replay_report(report: dict[str, Any]) -> str:
 
     lines = [
         f"Replay DB: {report['replay_db_path']}",
+        f"Interval: {report.get('interval_minutes', 1)}m (pre_or={report.get('allow_pre_or_signals', False)}, midday_pause={report.get('midday_pause_enabled', True)})",
         f"Trading days: {', '.join(report['trading_days']) or 'none'}",
     ]
     if ov["triggered"] < MIN_SIGNIFICANT_SAMPLE:

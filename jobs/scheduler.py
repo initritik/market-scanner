@@ -21,6 +21,7 @@ from common.logging_config import redact_secrets
 from common.models import Candle, Section, Signal
 from config import PROJECT_ROOT, Settings
 from jobs.grading import SignalGrader
+from scanners.intraday import get_bucket_window_info
 from storage.db import Database
 from storage.repositories import ScannerRepository
 
@@ -422,21 +423,11 @@ class ScannerScheduler:
                 pass
 
     def _is_bucket_emit_window(self, bucket_end: datetime) -> bool:
-        bucket_end_time = to_ist(bucket_end).timetz().replace(tzinfo=None)
-        if bucket_end_time < self._settings.intraday_start or bucket_end_time > self._settings.intraday_end:
-            return False
-        if (
-            self._settings.intraday_midday_pause_enabled
-            and self._settings.midday_start <= bucket_end_time < self._settings.midday_end
-        ):
-            return False
-        or_end_time = (
-            datetime.combine(bucket_end.date(), self._settings.market_open, tzinfo=IST_ZONE)
-            + timedelta(minutes=15)
-        ).timetz().replace(tzinfo=None)
-        if bucket_end_time <= or_end_time and not self._settings.intraday_allow_pre_or_signals:
-            return False
-        return True
+        bucket_end_ist = to_ist(bucket_end)
+        bucket_start_ist = bucket_end_ist - timedelta(minutes=self._settings.intraday_interval_minutes)
+        return get_bucket_window_info(
+            self._settings, bucket_end_ist.date(), bucket_start_ist, bucket_end_ist
+        ).in_emit_window
 
     async def _intraday_bucket_loop(self) -> None:
         if not self._settings.intraday_alert_active or self._settings.intraday_interval_minutes <= 1:

@@ -38,7 +38,12 @@ from risk.portfolio import PortfolioRiskManager
 from risk.ranking import build_top_opportunities_report
 from scanners.expiry import ExpiryManager, ExpiryRepository
 from scanners.fno import FNOScanner
-from scanners.intraday import EvaluatedIntradaySignal, IntradayScanner
+from scanners.intraday import (
+    EvaluatedIntradaySignal,
+    IntradayScanner,
+    evaluate_and_persist_intraday_bucket,
+    get_bucket_window_info,
+)
 from scanners.intraday_gates import gate_modes_from_settings, load_event_blocklist_with_status
 from scanners.preopen import PreopenService
 from scanners.swing import SwingScanner
@@ -1747,22 +1752,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
         bucket_start_ist = to_ist(bucket_start)
         bucket_end_ist = to_ist(bucket_end)
         trading_day = bucket_start_ist.date()
-        bucket_end_time = bucket_end_ist.timetz().replace(tzinfo=None)
-        or_end_dt = (
-            datetime.combine(trading_day, settings.market_open, tzinfo=bucket_start_ist.tzinfo)
-            + timedelta(minutes=15)
-        )
-        or_end_time = or_end_dt.timetz().replace(tzinfo=None)
-        pre_or_bucket = bucket_end_time <= or_end_time
-        pre_or_mode = settings.intraday_allow_pre_or_signals and pre_or_bucket
-        in_emit_window = (
-            settings.intraday_start <= bucket_end_time <= settings.intraday_end
-            and (
-                not settings.intraday_midday_pause_enabled
-                or not (settings.midday_start <= bucket_end_time < settings.midday_end)
-            )
-            and (not pre_or_bucket or pre_or_mode)
-        )
+        window = get_bucket_window_info(settings, trading_day, bucket_start_ist, bucket_end_ist)
 
         summary_bucket = _intraday_summary_bucket(bucket_start_ist)
         _flush_intraday_summaries(before=summary_bucket)
@@ -1778,94 +1768,49 @@ async def build_application(settings: Settings) -> ApplicationContext:
         for inst in active_eq:
             inst_cache[inst.instrument_key] = inst
 
-        stream_safe = stream_manager.is_intraday_safe()
-        if in_emit_window and not stream_safe:
-            _inc_counter(stats["skipped_by_reason"], "stale_feed")
-
-        ban_status = await _load_ban_status_for_day(trading_day) if in_emit_window else None
-        event_blocked = _get_event_blocked_symbols(trading_day) if in_emit_window else None
+        stream_safe_initial = stream_manager.is_intraday_safe()
+        ban_status = await _load_ban_status_for_day(trading_day) if window.in_emit_window else None
+        event_blocked = _get_event_blocked_symbols(trading_day) if window.in_emit_window else None
         nifty_key, nearest_by_key, nearest_by_symbol, next_by_key, next_by_symbol = (
             await _get_interval_lookup(summary_bucket, trading_day)
-            if in_emit_window and stream_safe
+            if window.in_emit_window and stream_safe_initial
             else (None, {}, {}, {}, {})
         )
         recent_1m_limit = settings.intraday_interval_minutes + largest_gate_lookback
 
-        evaluated_count = 0
-        signals_emitted = 0
-        pending_candidates: list[EvaluatedIntradaySignal] = []
-
-        for inst in active_eq:
-            bars = aggregator.get_1m_bars_in_window(inst.instrument_key, bucket_start_ist, bucket_end_ist)
-            if not bars:
-                continue
-
+        async def _get_cached_baseline(inst: Instrument) -> dict[str, Any] | None:
             if inst.instrument_key in baseline_cache:
-                stored_baseline = baseline_cache[inst.instrument_key]
-            else:
-                stored_baseline = await repository.get_daily_baseline(inst.instrument_key, trading_day)
-                if _is_cacheable_baseline(stored_baseline):
-                    baseline_cache[inst.instrument_key] = stored_baseline
-            if (
-                stored_baseline is None
-                or stored_baseline.get("pdh") is None
-                or stored_baseline.get("pdl") is None
-            ):
-                if in_emit_window:
-                    _inc_counter(stats["skipped_by_reason"], "missing_baseline")
-                continue
+                return baseline_cache[inst.instrument_key]
+            stored = await repository.get_daily_baseline(inst.instrument_key, trading_day)
+            if _is_cacheable_baseline(stored):
+                baseline_cache[inst.instrument_key] = stored
+            return stored
 
-            pdh = float(stored_baseline["pdh"])
-            pdl = float(stored_baseline["pdl"])
+        def _get_valid_or(inst: Instrument) -> dict[str, Any] | None:
             opening_range = aggregator.get_opening_range(inst.instrument_key)
-            has_valid_or = opening_range is not None and opening_range.get("trading_day") == trading_day
+            if opening_range is not None and opening_range.get("trading_day") == trading_day:
+                return opening_range
+            return None
 
-            first_bull_ts: datetime | None = None
-            first_bear_ts: datetime | None = None
-            if not pre_or_bucket and has_valid_or:
-                assert opening_range is not None
-                orh = float(opening_range["high"])
-                orl = float(opening_range["low"])
-                # Record first breakouts from every 1m bar in the bucket (including midday pause / pre-start).
-                for bar in bars:
-                    b_ts = to_ist(bar.timestamp)
-                    if b_ts < or_end_dt:
-                        continue
-                    if bar.close > orh and bar.close > pdh:
-                        rec_bull = await repository.record_first_breakout(
-                            trading_day, inst.instrument_key, Direction.BULLISH, b_ts
-                        )
-                        if first_bull_ts is None:
-                            first_bull_ts = rec_bull
-                    if bar.close < orl and bar.close < pdl:
-                        rec_bear = await repository.record_first_breakout(
-                            trading_day, inst.instrument_key, Direction.BEARISH, b_ts
-                        )
-                        if first_bear_ts is None:
-                            first_bear_ts = rec_bear
-
-            if not in_emit_window or not stream_safe:
-                continue
-
-            if not pre_or_mode and not has_valid_or:
-                _inc_counter(stats["skipped_by_reason"], "missing_opening_range")
-                continue
-
-            last_bar = bars[-1]
+        async def _build_eval_context(
+            inst: Instrument,
+            bars: Sequence[Candle],
+            last_bar: Candle,
+            pre_or_mode: bool,
+        ) -> dict[str, Any]:
             last_bar_ts = to_ist(last_bar.timestamp)
+            stored_baseline = await _get_cached_baseline(inst)
+            assert stored_baseline is not None
             session_range = aggregator.get_session_range(inst.instrument_key, trading_day=trading_day)
             baseline = dict(stored_baseline)
+            resolved_open: float | None = None
             if pre_or_mode:
                 resolved_open = float(session_range["open"]) if session_range is not None else float(bars[0].open)
                 baseline["today_open"] = resolved_open
             else:
-                assert opening_range is not None
-                orh = float(opening_range["high"])
-                orl = float(opening_range["low"])
-                resolved_open = float(opening_range["open"])
-                baseline["orh"] = orh
-                baseline["orl"] = orl
-                baseline["today_open"] = resolved_open
+                or_obj = _get_valid_or(inst)
+                if or_obj is not None:
+                    resolved_open = float(or_obj["open"])
 
             if (
                 ban_status is not None
@@ -1919,95 +1864,56 @@ async def build_application(settings: Settings) -> ApplicationContext:
             if fut_issue is not None:
                 _inc_counter(stats["degraded_inputs"], f"futures_{fut_issue}")
 
-            # Select the first 1m bar in the bucket that broke out in the signal direction
-            # (or last_bar if the breakout started in an earlier bucket).
-            if pre_or_mode:
-                last_dir: Direction | None = (
-                    Direction.BULLISH if last_bar.close > pdh else (Direction.BEARISH if last_bar.close < pdl else None)
-                )
-                breakout_bar = last_bar
-                if last_dir == Direction.BULLISH:
-                    breakout_bar = next((b for b in bars if b.close > pdh), last_bar)
-                elif last_dir == Direction.BEARISH:
-                    breakout_bar = next((b for b in bars if b.close < pdl), last_bar)
-                first_breakout_override: datetime | None = None
-            else:
-                assert opening_range is not None
-                orh = float(opening_range["high"])
-                orl = float(opening_range["low"])
-                last_dir = (
-                    Direction.BULLISH
-                    if (last_bar.close > orh and last_bar.close > pdh)
-                    else (Direction.BEARISH if (last_bar.close < orl and last_bar.close < pdl) else None)
-                )
-                breakout_bar = last_bar
-                first_breakout_override = None
-                if last_dir is not None:
-                    persisted_first = first_bull_ts if last_dir == Direction.BULLISH else first_bear_ts
-                    first_breakout_override = persisted_first
-                    if persisted_first is not None and to_ist(persisted_first) < bucket_start_ist:
-                        breakout_bar = last_bar
-                    elif last_dir == Direction.BULLISH:
-                        breakout_bar = next(
-                            (b for b in bars if to_ist(b.timestamp) >= or_end_dt and b.close > orh and b.close > pdh),
-                            last_bar,
-                        )
-                    else:
-                        breakout_bar = next(
-                            (b for b in bars if to_ist(b.timestamp) >= or_end_dt and b.close < orl and b.close < pdl),
-                            last_bar,
-                        )
+            return {
+                "baseline": baseline,
+                "index_state": index_state,
+                "sector_state": sector_state,
+                "futures_state": futures_state,
+                "recent_1m_bars": aggregator.get_recent_1m(inst.instrument_key, limit=recent_1m_limit),
+                "current_price": aggregator.get_latest_price(inst.instrument_key),
+                "today_open": resolved_open,
+                "day_low": session_range["low"] if session_range is not None else None,
+                "day_high": session_range["high"] if session_range is not None else None,
+                "quote_state": aggregator.get_latest_quote(inst.instrument_key),
+                "event_blocked_symbols": event_blocked,
+            }
 
-            all_recent = aggregator.get_recent_1m(inst.instrument_key, limit=recent_1m_limit)
-            recent_1m_bars = [b for b in all_recent if to_ist(b.timestamp) <= last_bar_ts]
-            quote_state = aggregator.get_latest_quote(inst.instrument_key)
-            latest_price = aggregator.get_latest_price(inst.instrument_key)
-            skip_reasons: list[str] = []
-            evaluated = await intraday_scanner.evaluate_candidate(
-                instrument=inst,
-                candle=last_bar,
-                baseline=baseline,
-                index_state=index_state,
-                sector_state=sector_state,
-                futures_state=futures_state,
-                recent_1m_bars=recent_1m_bars,
-                current_price=latest_price,
-                today_open=resolved_open,
-                day_low=session_range["low"] if session_range is not None else None,
-                day_high=session_range["high"] if session_range is not None else None,
-                quote_state=quote_state,
-                event_blocked_symbols=event_blocked,
-                on_skip=skip_reasons.append,
-                alert_ts=bucket_end_ist,
-                breakout_candle=breakout_bar,
-                pre_or_mode=pre_or_mode,
-                record_breakout=False,
-                first_breakout_override=first_breakout_override,
-            )
-            evaluated_count += 1
+        def _on_evaluated() -> None:
             stats["evaluated"] += 1
-            for reason in skip_reasons:
-                _inc_counter(stats["skipped_by_reason"], reason)
-            if evaluated is not None:
-                pending_candidates.append(evaluated)
 
-        # Rank before enforcing daily/sector caps: (|score|, gates passed, rvol) descending.
-        pending_candidates.sort(
-            key=lambda item: (-item.rank_key[0], -item.rank_key[1], -item.rank_key[2], item.symbol)
-        )
-        if pending_candidates and not stream_manager.is_intraday_safe():
-            for _ in pending_candidates:
+        def _on_skip(reason: str) -> None:
+            _inc_counter(stats["skipped_by_reason"], reason)
+
+        def _on_stale_pending(count: int) -> None:
+            for _ in range(count):
                 _inc_counter(stats["skipped_by_reason"], "stale_feed")
-        else:
-            for cand in pending_candidates:
-                cap_skips: list[str] = []
-                signal = await intraday_scanner.persist_evaluated_signal(cand, on_skip=cap_skips.append)
-                for reason in cap_skips:
-                    _inc_counter(stats["skipped_by_reason"], reason)
-                if signal is not None:
-                    signals_emitted += 1
-                    stats["signals"] += 1
-                    _enqueue_alert("signal", signal, summary_bucket)
+
+        def _on_signal(signal: Signal) -> None:
+            stats["signals"] += 1
+            _enqueue_alert("signal", signal, summary_bucket)
+
+        bucket_res = await evaluate_and_persist_intraday_bucket(
+            settings=settings,
+            scanner=intraday_scanner,
+            repository=repository,
+            trading_day=trading_day,
+            bucket_start=bucket_start_ist,
+            bucket_end=bucket_end_ist,
+            instruments=active_eq,
+            get_bars=lambda inst: aggregator.get_1m_bars_in_window(
+                inst.instrument_key, bucket_start_ist, bucket_end_ist
+            ),
+            get_baseline=_get_cached_baseline,
+            get_opening_range=_get_valid_or,
+            build_eval_context=_build_eval_context,
+            is_stream_safe=stream_manager.is_intraday_safe,
+            on_skip=_on_skip,
+            on_signal=_on_signal,
+            on_evaluated=_on_evaluated,
+            on_stale_pending=_on_stale_pending,
+        )
+        evaluated_count = int(bucket_res["evaluated"])
+        signals_emitted = int(bucket_res["signals"])
 
         elapsed_s = time_mod.monotonic() - start_mono
         bucket_age_s = (to_ist(scheduler._clock()) - bucket_end_ist).total_seconds()
@@ -2022,7 +1928,7 @@ async def build_application(settings: Settings) -> ApplicationContext:
             bucket_age_s,
         )
         warn_threshold = 0.75 * settings.intraday_max_alert_age_seconds
-        if elapsed_s >= warn_threshold or (in_emit_window and bucket_age_s >= warn_threshold):
+        if elapsed_s >= warn_threshold or (window.in_emit_window and bucket_age_s >= warn_threshold):
             logger.warning(
                 "Intraday %dm bucket %s-%s approaching INTRADAY_MAX_ALERT_AGE_SECONDS "
                 "(processing_s=%.3f, bucket_age_s=%.3f, max_age_s=%.1f).",
